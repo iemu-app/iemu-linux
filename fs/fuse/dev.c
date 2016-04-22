@@ -24,6 +24,7 @@
 #include <linux/splice.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
+#include <linux/namei.h>
 
 #include "fuse_trace.h"
 
@@ -2284,6 +2285,19 @@ static ssize_t fuse_dev_do_write(struct fuse_dev *fud,
 	else
 		err = fuse_copy_out_args(cs, req->args, nbytes);
 	fuse_copy_finish(cs);
+
+#ifdef CONFIG_FUSE_CANONICAL_PATH
+	if (!err && req->in.h.opcode == FUSE_CANONICAL_PATH && !oh.error) {
+		char *path = (char *)req->args->out_args[0].value;
+		unsigned int size = req->args->out_args[0].size;
+
+		/* The buffer is zeroed, so an empty reply is an empty path */
+		if (size)
+			path[size - 1] = 0;
+		req->out.h.error =
+			kern_path(path, 0, req->args->canonical_path);
+	}
+#endif
 
 	spin_lock(&fpq->lock);
 	clear_bit(FR_LOCKED, &req->flags);
