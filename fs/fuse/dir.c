@@ -340,12 +340,60 @@ static struct vfsmount *fuse_dentry_automount(struct path *path)
 	return mnt;
 }
 
+#ifdef CONFIG_FUSE_CANONICAL_PATH
+/*
+ * Get the canonical path. Since we must translate to a path, this must be done
+ * in the context of the userspace daemon, however, the userspace daemon cannot
+ * look up paths on its own. Instead, we handle the lookup as a special case
+ * inside of the write request.
+ *
+ * -ENOSYS means the daemon has no canonical path to report, and the caller
+ * keeps the dentry's own path.
+ */
+static int fuse_dentry_canonical_path(const struct path *path,
+				      struct path *canonical_path)
+{
+	struct inode *inode = d_inode(path->dentry);
+	struct fuse_mount *fm = get_fuse_mount_super(path->mnt->mnt_sb);
+	FUSE_ARGS(args);
+	char *path_name;
+	int err;
+
+	if (fm->fc->no_dentry_canonical_path)
+		return -ENOSYS;
+
+	path_name = (char *)get_zeroed_page(GFP_KERNEL);
+	if (!path_name)
+		return -ENOMEM;
+
+	args.opcode = FUSE_CANONICAL_PATH;
+	args.nodeid = get_node_id(inode);
+	args.in_numargs = 0;
+	args.out_numargs = 1;
+	args.out_args[0].size = PATH_MAX;
+	args.out_args[0].value = path_name;
+	args.canonical_path = canonical_path;
+	args.out_argvar = 1;
+
+	err = fuse_simple_request(fm, &args);
+	free_page((unsigned long)path_name);
+	if (err > 0)
+		return 0;
+	if (err == -ENOSYS)
+		fm->fc->no_dentry_canonical_path = 1;
+	return err;
+}
+#endif
+
 const struct dentry_operations fuse_dentry_operations = {
 	.d_revalidate	= fuse_dentry_revalidate,
 	.d_delete	= fuse_dentry_delete,
 	.d_init		= fuse_dentry_init,
 	.d_release	= fuse_dentry_release,
 	.d_automount	= fuse_dentry_automount,
+#ifdef CONFIG_FUSE_CANONICAL_PATH
+	.d_canonical_path = fuse_dentry_canonical_path,
+#endif
 };
 
 int fuse_valid_type(int m)

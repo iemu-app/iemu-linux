@@ -6,6 +6,7 @@
 #include <linux/types.h>
 
 struct fuse_mount;
+struct path;
 
 /** One input argument of a request */
 struct fuse_in_arg {
@@ -47,6 +48,10 @@ struct fuse_args {
 	void (*end)(struct fuse_args *args, int error);
 	/* Used for kvec iter backed by vmalloc address */
 	void *vmap_base;
+#ifdef CONFIG_FUSE_CANONICAL_PATH
+	/* Path the reply to FUSE_CANONICAL_PATH resolves to */
+	struct path *canonical_path;
+#endif
 };
 
 /** FUSE folio descriptor */

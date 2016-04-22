@@ -664,6 +664,9 @@ enum fuse_opcode {
 	FUSE_STATX		= 52,
 	FUSE_COPY_FILE_RANGE_64	= 53,
 
+	/* Android: the path of the file a FUSE file wraps, for inotify */
+	FUSE_CANONICAL_PATH	= 2016,
+
 	/* CUSE specific operations */
 	CUSE_INIT		= 4096,
 
