@@ -845,6 +845,11 @@ struct fuse_conn {
 	/* Is statx not implemented by fs? */
 	unsigned int no_statx:1;
 
+#ifdef CONFIG_FUSE_CANONICAL_PATH
+	/* Is d_canonical_path not implemented by fs? */
+	unsigned int no_dentry_canonical_path:1;
+#endif
+
 	/** Passthrough support for read/write IO */
 	unsigned int passthrough:1;
 

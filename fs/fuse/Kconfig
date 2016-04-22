@@ -65,6 +65,24 @@ config FUSE_PASSTHROUGH
 
 	  If you want to allow passthrough operations, answer Y.
 
+config FUSE_CANONICAL_PATH
+	bool "FUSE canonical paths for inotify"
+	depends on FUSE_FS
+	depends on INOTIFY_USER
+	select DCACHE_CANONICAL_PATH
+	help
+	  This lets a FUSE server that implements FUSE_CANONICAL_PATH tell
+	  the kernel which file of another filesystem a FUSE file stands for.
+	  inotify then watches that file instead of the FUSE one, and so sees
+	  the changes made to it outside the FUSE mount, and an open of the
+	  FUSE file is reported to the watchers of that file as well.
+
+	  Android's MediaProvider serves shared storage this way, and its apps
+	  rely on it for FileObserver. A server without the operation is asked
+	  once.
+
+	  Say N unless the guest is Android.
+
 config FUSE_IO_URING
 	bool "FUSE communication over io-uring"
 	default y
