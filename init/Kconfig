@@ -1031,6 +1031,21 @@ config CGROUP_FAVOR_DYNMODS
 
           Say N if unsure.
 
+config CGROUP_V1_ATTACH_SYS_NICE
+	bool "Let CAP_SYS_NICE move other users' tasks between v1 cgroups"
+	help
+	  A process may move another user's task into a cgroup of a v1
+	  hierarchy only if it is root or has the task's user ID. This option
+	  also lets a process whose file credentials hold CAP_SYS_NICE in the
+	  task's user namespace do it.
+
+	  Android's system_server moves apps between the cpu, cpuset and blkio
+	  groups of its scheduling classes without running as root. Without
+	  the option every such move fails with EACCES, and an app keeps the
+	  groups its zygote child gave it at startup.
+
+	  Say N unless the guest is Android.
+
 config MEMCG
 	bool "Memory controller"
 	select PAGE_COUNTER
