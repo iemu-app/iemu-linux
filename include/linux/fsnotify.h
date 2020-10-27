@@ -124,6 +124,29 @@ static inline int fsnotify_file(struct file *file, __u32 mask)
 	if (FMODE_FSNOTIFY_NONE(file->f_mode))
 		return 0;
 
+	/*
+	 * Open calls notify early on, so lower file system must be notified
+	 */
+	if (IS_ENABLED(CONFIG_DCACHE_CANONICAL_PATH) && (mask & FS_OPEN) &&
+	    file->f_path.dentry->d_op &&
+	    file->f_path.dentry->d_op->d_canonical_path) {
+		struct path lower_path;
+		int ret;
+
+		ret = file->f_path.dentry->d_op->d_canonical_path(&file->f_path,
+								   &lower_path);
+		if (ret != -ENOSYS) {
+			if (ret)
+				return ret;
+
+			ret = fsnotify_path(&lower_path, mask);
+			path_put(&lower_path);
+
+			if (ret)
+				return ret;
+		}
+	}
+
 	return fsnotify_path(&file->f_path, mask);
 }
 
