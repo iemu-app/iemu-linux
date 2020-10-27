@@ -22,6 +22,11 @@ config FS_IOMAP
 config FS_STACK
 	bool
 
+# A filesystem that wraps files of another one maps a dentry to the path of the
+# file it wraps, so that inotify watches and open events reach that file.
+config DCACHE_CANONICAL_PATH
+	bool
+
 config BUFFER_HEAD
 	bool
 

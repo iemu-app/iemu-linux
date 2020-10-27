@@ -720,6 +720,8 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
 	struct fsnotify_group *group;
 	struct inode *inode;
 	struct path path;
+	struct path alteredpath;
+	struct path *canonical_path = &path;
 	int ret;
 	unsigned flags = 0;
 
@@ -761,13 +763,26 @@ SYSCALL_DEFINE3(inotify_add_watch, int, fd, const char __user *, pathname,
 	if (ret)
 		return ret;
 
+	/* support stacked filesystems */
+	if (IS_ENABLED(CONFIG_DCACHE_CANONICAL_PATH) && path.dentry->d_op &&
+	    path.dentry->d_op->d_canonical_path) {
+		ret = path.dentry->d_op->d_canonical_path(&path, &alteredpath);
+		if (ret != -ENOSYS) {
+			if (ret)
+				goto path_put_and_out;
+			canonical_path = &alteredpath;
+			path_put(&path);
+		}
+	}
+
 	/* inode held in place by reference to path; group by fget on fd */
-	inode = path.dentry->d_inode;
+	inode = canonical_path->dentry->d_inode;
 	group = fd_file(f)->private_data;
 
 	/* create/update an inode mark */
 	ret = inotify_update_watch(group, inode, mask);
-	path_put(&path);
+path_put_and_out:
+	path_put(canonical_path);
 	return ret;
 }
 
