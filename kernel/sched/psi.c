@@ -1351,8 +1351,11 @@ struct psi_trigger *psi_trigger_create(struct psi_group *group, char *buf,
 	/*
 	 * Checking the privilege here on file->f_cred implies that a privileged user
 	 * could open the file and delegate the write to an unprivileged one.
+	 * With SELinux as the default security module every writer counts as
+	 * privileged, and the policy decides who may write the file.
 	 */
-	privileged = cap_raised(file->f_cred->cap_effective, CAP_SYS_RESOURCE);
+	privileged = cap_raised(file->f_cred->cap_effective, CAP_SYS_RESOURCE) ||
+		IS_ENABLED(CONFIG_DEFAULT_SECURITY_SELINUX);
 
 	if (sscanf(buf, "some %u %u", &threshold_us, &window_us) == 2)
 		state = PSI_IO_SOME + res * 2;
