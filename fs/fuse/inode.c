@@ -193,6 +193,9 @@ static void fuse_evict_inode(struct inode *inode)
 	}
 	if (S_ISREG(inode->i_mode) && !fuse_is_bad(inode)) {
 		WARN_ON(fi->iocachectr != 0);
+#ifdef CONFIG_FUSE_PASSTHROUGH_ANDROID
+		WARN_ON(fi->iopassctr != 0);
+#endif
 		WARN_ON(!list_empty(&fi->write_files));
 		WARN_ON(!list_empty(&fi->queued_writes));
 	}
@@ -1430,13 +1433,15 @@ static void process_init_reply(struct fuse_args *args, int error)
 			 *
 			 * Also don't allow the combination of FUSE_PASSTHROUGH
 			 * and FUSE_WRITEBACK_CACHE, current design doesn't handle
-			 * them together.
+			 * them together, except for Android's MediaProvider,
+			 * which asks for both.
 			 */
 			if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) &&
 			    (flags & FUSE_PASSTHROUGH) &&
 			    arg->max_stack_depth > 0 &&
 			    arg->max_stack_depth <= FILESYSTEM_MAX_STACK_DEPTH &&
-			    !(flags & FUSE_WRITEBACK_CACHE))  {
+			    (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH_ANDROID) ||
+			     !(flags & FUSE_WRITEBACK_CACHE)))  {
 				fc->passthrough = 1;
 				fc->max_stack_depth = arg->max_stack_depth;
 				fm->sb->s_stack_depth = arg->max_stack_depth;
@@ -2244,6 +2249,32 @@ static void fuse_fs_cleanup(void)
 
 static struct kobject *fuse_kobj;
 
+#ifdef CONFIG_FUSE_PASSTHROUGH_ANDROID
+static ssize_t fuse_passthrough_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buff)
+{
+	return sysfs_emit(buff, "supported\n");
+}
+
+static struct kobj_attribute fuse_passthrough_attr =
+		__ATTR_RO(fuse_passthrough);
+
+static struct attribute *fuse_features[] = {
+	&fuse_passthrough_attr.attr,
+	NULL,
+};
+
+static const struct attribute_group fuse_features_group = {
+	.name = "features",
+	.attrs = fuse_features,
+};
+
+static const struct attribute_group *attribute_groups[] = {
+	&fuse_features_group,
+	NULL
+};
+#endif
+
 static int fuse_sysfs_init(void)
 {
 	int err;
@@ -2258,8 +2289,17 @@ static int fuse_sysfs_init(void)
 	if (err)
 		goto out_fuse_unregister;
 
+#ifdef CONFIG_FUSE_PASSTHROUGH_ANDROID
+	err = sysfs_create_groups(fuse_kobj, attribute_groups);
+	if (err)
+		goto out_fuse_remove_mount_point;
+#endif
 	return 0;
 
+#ifdef CONFIG_FUSE_PASSTHROUGH_ANDROID
+out_fuse_remove_mount_point:
+	sysfs_remove_mount_point(fuse_kobj, "connections");
+#endif
  out_fuse_unregister:
 	kobject_put(fuse_kobj);
  out_err:
@@ -2268,6 +2308,9 @@ static int fuse_sysfs_init(void)
 
 static void fuse_sysfs_cleanup(void)
 {
+#ifdef CONFIG_FUSE_PASSTHROUGH_ANDROID
+	sysfs_remove_groups(fuse_kobj, attribute_groups);
+#endif
 	sysfs_remove_mount_point(fuse_kobj, "connections");
 	kobject_put(fuse_kobj);
 }

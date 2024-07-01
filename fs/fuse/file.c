@@ -2341,10 +2341,20 @@ static int fuse_file_mmap(struct file *file, struct vm_area_struct *vma)
 	 * If inode is in passthrough io mode, because it has some file open
 	 * in passthrough mode, either mmap to backing file or fail mmap,
 	 * because mixing cached mmap and passthrough io mode is not allowed.
+	 *
+	 * Android's MediaProvider opens one inode in both modes and maps both,
+	 * so there a cached mmap is allowed next to passthrough opens. A shared
+	 * mapping of both kinds is not coherent between them. A passthrough
+	 * read or write first flushes the dirty pages of the cached opens and
+	 * a passthrough write then invalidates the range it wrote, so it sees
+	 * the cached writes that completed before it and the cached opens see
+	 * its write afterwards. A cached write racing with a passthrough write
+	 * has no order.
 	 */
 	if (fuse_file_passthrough(ff))
 		return fuse_passthrough_mmap(file, vma);
-	else if (fuse_inode_backing(get_fuse_inode(inode)))
+	else if (!IS_ENABLED(CONFIG_FUSE_PASSTHROUGH_ANDROID) &&
+		 fuse_inode_backing(get_fuse_inode(inode)))
 		return -ENODEV;
 
 	/*
@@ -3169,6 +3179,9 @@ void fuse_init_file_inode(struct inode *inode, unsigned int flags)
 	INIT_LIST_HEAD(&fi->queued_writes);
 	fi->writectr = 0;
 	fi->iocachectr = 0;
+#ifdef CONFIG_FUSE_PASSTHROUGH_ANDROID
+	fi->iopassctr = 0;
+#endif
 	init_waitqueue_head(&fi->page_waitq);
 	init_waitqueue_head(&fi->direct_io_waitq);
 

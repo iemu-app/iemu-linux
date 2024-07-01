@@ -89,8 +89,18 @@ int fuse_backing_open(struct fuse_conn *fc, struct fuse_backing_map *map)
 	pr_debug("%s: fd=%d flags=0x%x\n", __func__, map->fd, map->flags);
 
 	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
+	/*
+	 * Android's SELinux policy keeps every app but the media provider off
+	 * /dev/fuse, and of the domains that may issue ioctls on it only the
+	 * media provider and system_server run without CAP_SYS_ADMIN. The
+	 * AppFuse of system_server never negotiates passthrough, which the
+	 * check below refuses, and the media provider is not to be given
+	 * CAP_SYS_ADMIN.
+	 */
 	res = -EPERM;
-	if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
+	if (!fc->passthrough ||
+	    (!IS_ENABLED(CONFIG_FUSE_PASSTHROUGH_ANDROID) &&
+	     !capable(CAP_SYS_ADMIN)))
 		goto out;
 
 	res = -EINVAL;
@@ -146,7 +156,9 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
 
 	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
 	err = -EPERM;
-	if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
+	if (!fc->passthrough ||
+	    (!IS_ENABLED(CONFIG_FUSE_PASSTHROUGH_ANDROID) &&
+	     !capable(CAP_SYS_ADMIN)))
 		goto out;
 
 	err = -EINVAL;

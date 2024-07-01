@@ -83,6 +83,28 @@ config FUSE_CANONICAL_PATH
 
 	  Say N unless the guest is Android.
 
+config FUSE_PASSTHROUGH_ANDROID
+	bool "FUSE passthrough as Android's MediaProvider uses it"
+	depends on FUSE_PASSTHROUGH
+	help
+	  This lets a FUSE server without CAP_SYS_ADMIN register backing
+	  files, keeps passthrough on when the server also asks for the
+	  writeback cache, and lets one inode have passthrough and cached
+	  opens at the same time. Upstream refuses all three.
+
+	  Android's MediaProvider serves shared storage with all three, and
+	  tells that the kernel provides them by the file
+	  /sys/fs/fuse/features/fuse_passthrough, which this option adds.
+
+	  Registering a backing file then needs no CAP_SYS_ADMIN. Android's
+	  SELinux policy keeps every app but MediaProvider off /dev/fuse, and
+	  of the domains that may issue ioctls on it only MediaProvider and
+	  system_server run without CAP_SYS_ADMIN. The AppFuse of system_server
+	  never negotiates passthrough, which a connection needs to register a
+	  backing file.
+
+	  Say N unless the guest is Android.
+
 config FUSE_IO_URING
 	bool "FUSE communication over io-uring"
 	default y
