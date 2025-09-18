@@ -13,6 +13,8 @@ static inline int memfd_check_seals_mode(unsigned int seals, umode_t old_mode,
 	return 0;
 }
 
+#define MEMFD_ANON_NAME "[memfd]"
+
 #ifdef CONFIG_MEMFD_CREATE
 extern long memfd_fcntl(struct file *file, unsigned int cmd, unsigned int arg);
 struct folio *memfd_alloc_folio(struct file *memfd, pgoff_t idx);
