@@ -4692,13 +4692,24 @@ SYSCALL_DEFINE4(cachestat, unsigned int, fd,
 	if (flags != 0)
 		return -EINVAL;
 
-	first_index = csr.off >> PAGE_SHIFT;
-	last_index =
-		csr.len == 0 ? ULONG_MAX : (csr.off + csr.len - 1) >> PAGE_SHIFT;
 	memset(&cs, 0, sizeof(struct cachestat));
+	first_index = csr.off >> PAGE_SHIFT;
+	if (csr.len == 0) {
+		loff_t size = i_size_read(file_inode(fd_file(f)));
+
+		/* A zero length means from csr.off to the current end of file. */
+		if (csr.off >= size)
+			goto copy_stat;
+
+		last_index = (size - 1) >> PAGE_SHIFT;
+	} else {
+		last_index = (csr.off + csr.len - 1) >> PAGE_SHIFT;
+	}
+
 	mapping = fd_file(f)->f_mapping;
 	filemap_cachestat(mapping, first_index, last_index, &cs);
 
+copy_stat:
 	if (copy_to_user(cstat, &cs, sizeof(struct cachestat)))
 		return -EFAULT;
 
