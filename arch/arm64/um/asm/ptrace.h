@@ -1,0 +1,50 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef _ASM_UM_ARM64_PTRACE_H
+#define _ASM_UM_ARM64_PTRACE_H
+
+enum {
+	REGSET_GENERAL,
+	REGSET_FP,
+};
+
+#include <linux/errno.h>
+#include <linux/types.h>
+#include <asm/ptrace-generic.h>
+
+#define user_mode(state) UPT_IS_USER(&(state)->regs)
+
+#define PT_REGS_X(state, n) UPT_X(&(state)->regs, n)
+#define PT_REGS_FP(state) UPT_FP(&(state)->regs)
+#define PT_REGS_LR(state) UPT_LR(&(state)->regs)
+#define PT_REGS_PSTATE(state) UPT_PSTATE(&(state)->regs)
+#define PT_REGS_ORIG_SYSCALL(state) PT_REGS_X(state, 8)
+#define PT_REGS_SYSCALL_RET(state) PT_REGS_X(state, 0)
+
+#define PT_REGS_SET_SYSCALL_RETURN(state, result) \
+	(PT_REGS_SYSCALL_RET(state) = (result))
+
+#define profile_pc(state) PT_REGS_IP(state)
+#define user_stack_pointer(state) PT_REGS_SP(state)
+
+static inline long regs_return_value(struct pt_regs *regs)
+{
+	return PT_REGS_SYSCALL_RET(regs);
+}
+
+static inline int ptrace_get_thread_area(struct task_struct *child, int index,
+					 void __user *address)
+{
+	return -EIO;
+}
+
+static inline int ptrace_set_thread_area(struct task_struct *child, int index,
+					 void __user *address)
+{
+	return -EIO;
+}
+
+extern void arch_switch_to(struct task_struct *to);
+
+extern bool uml_arm64_valid_user_pstate(unsigned long *pstate);
+
+#endif
