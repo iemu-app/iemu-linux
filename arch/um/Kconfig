@@ -11,6 +11,7 @@ config UML
 	select ARCH_HAS_CACHE_LINE_SIZE
 	select ARCH_HAS_CPU_FINALIZE_INIT
 	select ARCH_HAS_FORTIFY_SOURCE
+	select ARCH_HAS_GIGANTIC_PAGE if 64BIT
 	select ARCH_HAS_GCOV_PROFILE_ALL
 	select ARCH_HAS_KCOV
 	select ARCH_HAS_STRNCPY_FROM_USER
@@ -29,6 +30,7 @@ config UML
 	select OF_EARLY_FLATTREE if OF
 	select GENERIC_IRQ_SHOW
 	select GENERIC_CPU_DEVICES
+	select GENERIC_SMP_IDLE_THREAD
 	select HAVE_GCC_PLUGINS
 	select ARCH_SUPPORTS_LTO_CLANG
 	select ARCH_SUPPORTS_LTO_CLANG_THIN
@@ -38,9 +40,12 @@ config UML
 	select HAVE_RUST
 	select ARCH_HAS_UBSAN
 	select HAVE_ARCH_TRACEHOOK
+	select HAVE_ARCH_USERFAULTFD_WP if USERFAULTFD && 64BIT
+	select HAVE_ARCH_USERFAULTFD_MINOR if USERFAULTFD && 64BIT
 	select HAVE_SYSCALL_TRACEPOINTS
 	select THREAD_INFO_IN_TASK
 	select SPARSE_IRQ
+	select MMU_GATHER_RCU_TABLE_FREE
 
 config MMU
 	bool
@@ -79,13 +84,52 @@ config GENERIC_CALIBRATE_DELAY
 	default y
 
 config HZ
-	int
+	int "Timer frequency"
+	range 100 1000
 	default 100
 
-config NR_CPUS
+config UML_SUBARCH_SUPPORTS_SMP
+	bool
+
+config SMP
+	bool "Symmetric multi-processing support"
+	default y
+	depends on UML_SUBARCH_SUPPORTS_SMP
+	help
+	  Start multiple virtual processors, each backed by a Darwin host
+	  thread.  Kernel work and distinct guest tasks can execute in
+	  parallel on different host CPU cores.
+
+config HOTPLUG_CPU
+	bool "Support for hot-pluggable virtual CPUs"
+	depends on SMP
+	select GENERIC_IRQ_MIGRATION
+	select HOTPLUG_CORE_SYNC_DEAD
+	help
+	  Allow a UML virtual CPU to be taken offline and brought online through
+	  sysfs.  The host carrier for the CPU's idle task is parked while the
+	  virtual CPU is offline and replaced with a clean Darwin thread before
+	  the normal Linux CPU startup state machine runs again.
+
+config NR_CPUS_RANGE_BEGIN
 	int
-	range 1 1
-	default 1
+	default 1 if !SMP
+	default 2
+
+config NR_CPUS_RANGE_END
+	int
+	default 1 if !SMP
+	default 64
+
+config NR_CPUS_DEFAULT
+	int
+	default 1 if !SMP
+	default 64
+
+config NR_CPUS
+	int "Maximum number of CPUs" if SMP
+	range NR_CPUS_RANGE_BEGIN NR_CPUS_RANGE_END
+	default NR_CPUS_DEFAULT
 
 source "arch/$(HEADER_ARCH)/um/Kconfig"
 
@@ -212,6 +256,10 @@ config PGTABLE_LEVELS
 	default 4 if 64BIT
 	default 2 if !64BIT
 
+config ARCH_FORCE_MAX_ORDER
+	int
+	default 10
+
 config UML_TIME_TRAVEL_SUPPORT
 	bool
 	prompt "Support time-travel mode (e.g. for test execution)"
@@ -261,6 +309,7 @@ source "arch/um/drivers/Kconfig"
 
 config ARCH_SUSPEND_POSSIBLE
 	def_bool y
+	depends on !SMP
 
 menu "Power management options"
 

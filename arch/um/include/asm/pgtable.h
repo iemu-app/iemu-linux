@@ -13,6 +13,8 @@
 
 #define _PAGE_PRESENT	0x001
 #define _PAGE_NEEDSYNC	0x002
+#define _PAGE_UFFD_WP	0x004
+#define _PAGE_SWP_UFFD_WP 0x008
 #define _PAGE_RW	0x020
 #define _PAGE_USER	0x040
 #define _PAGE_ACCESSED	0x080
@@ -49,13 +51,19 @@ extern unsigned long end_iomem;
 
 #define VMALLOC_OFFSET	(__va_space)
 #define VMALLOC_START ((end_iomem + VMALLOC_OFFSET) & ~(VMALLOC_OFFSET-1))
+#ifdef UML_HOST_DARWIN
+extern unsigned long host_task_size;
+#define VMALLOC_END	(host_task_size - 2 * PAGE_SIZE)
+#else
 #define VMALLOC_END	(TASK_SIZE-2*PAGE_SIZE)
+#endif
 #define MODULES_VADDR	VMALLOC_START
 #define MODULES_END	VMALLOC_END
 
 #define _PAGE_TABLE	(_PAGE_PRESENT | _PAGE_RW | _PAGE_USER | _PAGE_ACCESSED | _PAGE_DIRTY)
 #define _KERNPG_TABLE	(_PAGE_PRESENT | _PAGE_RW | _PAGE_ACCESSED | _PAGE_DIRTY)
-#define _PAGE_CHG_MASK	(PAGE_MASK | _PAGE_ACCESSED | _PAGE_DIRTY)
+#define _PAGE_CHG_MASK	(PAGE_MASK | _PAGE_ACCESSED | _PAGE_DIRTY | \
+			 _PAGE_UFFD_WP)
 #define __PAGE_KERNEL_EXEC                                              \
 	 (_PAGE_PRESENT | _PAGE_RW | _PAGE_DIRTY | _PAGE_ACCESSED)
 #define PAGE_NONE	__pgprot(_PAGE_PROTNONE | _PAGE_ACCESSED)
@@ -64,7 +72,6 @@ extern unsigned long end_iomem;
 #define PAGE_READONLY	__pgprot(_PAGE_PRESENT | _PAGE_USER | _PAGE_ACCESSED)
 #define PAGE_KERNEL	__pgprot(_PAGE_PRESENT | _PAGE_RW | _PAGE_DIRTY | _PAGE_ACCESSED)
 #define PAGE_KERNEL_EXEC	__pgprot(__PAGE_KERNEL_EXEC)
-
 /*
  * The i386 can't do page protection for execute, and considers that the same
  * are read.
@@ -197,6 +204,59 @@ static inline pte_t pte_mkwrite_novma(pte_t pte)
 	return pte;
 }
 
+#ifdef CONFIG_HAVE_ARCH_USERFAULTFD_WP
+static inline int pte_uffd_wp(pte_t pte)
+{
+	return !!pte_get_bits(pte, _PAGE_UFFD_WP);
+}
+
+static inline pte_t pte_mkuffd_wp(pte_t pte)
+{
+	pte_set_bits(pte, _PAGE_UFFD_WP);
+	return pte_wrprotect(pte);
+}
+
+static inline pte_t pte_clear_uffd_wp(pte_t pte)
+{
+	pte_clear_bits(pte, _PAGE_UFFD_WP);
+	return pte;
+}
+
+/* UML maps no PMD leaves and implements no PMD swap entries. */
+static inline int pmd_uffd_wp(pmd_t pmd)
+{
+	return !!(pmd_val(pmd) & _PAGE_UFFD_WP);
+}
+
+static inline pmd_t pmd_mkuffd_wp(pmd_t pmd)
+{
+	pmd_val(pmd) |= _PAGE_UFFD_WP;
+	pmd_val(pmd) &= ~_PAGE_RW;
+	return pmd;
+}
+
+static inline pmd_t pmd_clear_uffd_wp(pmd_t pmd)
+{
+	pmd_val(pmd) &= ~_PAGE_UFFD_WP;
+	return pmd;
+}
+
+static inline pmd_t pmd_swp_mkuffd_wp(pmd_t pmd)
+{
+	return pmd;
+}
+
+static inline int pmd_swp_uffd_wp(pmd_t pmd)
+{
+	return 0;
+}
+
+static inline pmd_t pmd_swp_clear_uffd_wp(pmd_t pmd)
+{
+	return pmd;
+}
+#endif
+
 static inline pte_t pte_mkuptodate(pte_t pte)
 {
 	pte_clear_bits(pte, _PAGE_NEEDSYNC);
@@ -225,6 +285,30 @@ static inline void set_pte(pte_t *pteptr, pte_t pteval)
 static inline void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start,
 				    unsigned long end)
 {
+#ifdef UML_HOST_DARWIN
+	struct uml_tlb_sync_range *ranges = mm->context.sync_tlb_ranges;
+	unsigned int count;
+	unsigned long slot_size = 16UL * 1024;
+#endif
+
+	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+
+#ifdef UML_HOST_DARWIN
+	count = mm->context.sync_tlb_range_count;
+	/*
+	 * Darwin commits complete 16 KiB host slots. Keep
+	 * unrelated slots disjoint instead of expanding one global envelope
+	 * across per-thread stacks, heaps, and shared libraries.  Ten sibling
+	 * faults otherwise make one walker replay every PTE in the gaps while
+	 * all other vCPUs queue behind it.
+	 */
+	start &= ~(slot_size - 1);
+	end = ALIGN(end, slot_size);
+	if (end <= start)
+		return;
+	mm->context.sync_tlb_range_count =
+		uml_tlb_sync_ranges_add(ranges, count, start, end);
+#else
 	if (!mm->context.sync_tlb_range_to) {
 		mm->context.sync_tlb_range_from = start;
 		mm->context.sync_tlb_range_to = end;
@@ -234,11 +318,12 @@ static inline void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start,
 		if (end > mm->context.sync_tlb_range_to)
 			mm->context.sync_tlb_range_to = end;
 	}
+#endif
 }
 
 #define set_ptes set_ptes
 static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
-			    pte_t *ptep, pte_t pte, int nr)
+			    pte_t *ptep, pte_t pte, unsigned int nr)
 {
 	/* Basically the default implementation */
 	size_t length = nr * PAGE_SIZE;
@@ -248,7 +333,7 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 		if (--nr == 0)
 			break;
 		ptep++;
-		pte = __pte(pte_val(pte) + (nr << PFN_PTE_SHIFT));
+		pte = __pte(pte_val(pte) + (1UL << PFN_PTE_SHIFT));
 	}
 
 	um_tlb_mark_sync(mm, addr, addr + length);
@@ -286,11 +371,23 @@ static inline pte_t pte_modify(pte_t pte, pgprot_t newprot)
  */
 #define pmd_page_vaddr(pmd) ((unsigned long) __va(pmd_val(pmd) & PAGE_MASK))
 
-struct mm_struct;
-extern pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr);
+#ifdef UML_HOST_DARWIN
+/* The host maps a user page from its backing page, so migration and swap
+ * need only its mapping removed, at the generic hook, before the page moves.
+ * A kernel alias is different under 4 KiB pages: init_mm shares memory with
+ * the other aliases of its frames only where its 16 KiB host slot maps one
+ * aligned group of four consecutive frames.  Any other slot is a private
+ * copy, which flush_kernel_vmap_range() and invalidate_kernel_vmap_range()
+ * keep in step.
+ */
+#define __HAVE_ARCH_UNMAP_ONE
+int arch_unmap_one(struct mm_struct *mm, struct vm_area_struct *vma,
+		   unsigned long addr, pte_t orig_pte);
+#endif
 
 #define update_mmu_cache(vma,address,ptep) do {} while (0)
 #define update_mmu_cache_range(vmf, vma, address, ptep, nr) do {} while (0)
+#define update_mmu_cache_pmd(vma, address, pmdp) do {} while (0)
 
 /*
  * Encode/decode swap entries and swap PTEs. Swap PTEs are all PTEs that
@@ -303,6 +400,7 @@ extern pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr);
  *   <--------------- offset ----------------> E < type -> 0 0 0 1 0
  *
  *   E is the exclusive marker that is not stored in swap entries.
+ *   _PAGE_SWP_UFFD_WP (bit 3) records userfaultfd write protection.
  *   _PAGE_NEEDSYNC (bit 1) is always set to 1 in set_pte().
  */
 #define __swp_type(x)			(((x).val >> 5) & 0x1f)
@@ -330,5 +428,24 @@ static inline pte_t pte_swp_clear_exclusive(pte_t pte)
 	pte_clear_bits(pte, _PAGE_SWP_EXCLUSIVE);
 	return pte;
 }
+
+#ifdef CONFIG_HAVE_ARCH_USERFAULTFD_WP
+static inline pte_t pte_swp_mkuffd_wp(pte_t pte)
+{
+	pte_set_bits(pte, _PAGE_SWP_UFFD_WP);
+	return pte;
+}
+
+static inline int pte_swp_uffd_wp(pte_t pte)
+{
+	return !!pte_get_bits(pte, _PAGE_SWP_UFFD_WP);
+}
+
+static inline pte_t pte_swp_clear_uffd_wp(pte_t pte)
+{
+	pte_clear_bits(pte, _PAGE_SWP_UFFD_WP);
+	return pte;
+}
+#endif
 
 #endif

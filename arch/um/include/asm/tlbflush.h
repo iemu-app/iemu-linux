@@ -32,6 +32,14 @@
 
 extern int um_tlb_sync(struct mm_struct *mm);
 
+#ifdef UML_HOST_DARWIN
+extern bool um_tlb_sync_pending(struct mm_struct *mm);
+extern int um_tlb_sync_locked(struct mm_struct *mm);
+extern void darwin_tlb_invalidate_range(struct mm_struct *mm,
+					unsigned long start,
+					unsigned long end);
+#endif
+
 extern void flush_tlb_all(void);
 extern void flush_tlb_mm(struct mm_struct *mm);
 
@@ -39,12 +47,19 @@ static inline void flush_tlb_page(struct vm_area_struct *vma,
 				  unsigned long address)
 {
 	um_tlb_mark_sync(vma->vm_mm, address, address + PAGE_SIZE);
+#ifdef UML_HOST_DARWIN
+	darwin_tlb_invalidate_range(vma->vm_mm, address,
+				    address + PAGE_SIZE);
+#endif
 }
 
 static inline void flush_tlb_range(struct vm_area_struct *vma,
 				   unsigned long start, unsigned long end)
 {
 	um_tlb_mark_sync(vma->vm_mm, start, end);
+#ifdef UML_HOST_DARWIN
+	darwin_tlb_invalidate_range(vma->vm_mm, start, end);
+#endif
 }
 
 static inline void flush_tlb_kernel_range(unsigned long start,

@@ -15,6 +15,20 @@
 #include <linux/sched.h>
 #include <sysdep/ptrace.h>
 
+#ifndef UPT_SYSCALL_ROLLBACK
+#define UPT_SYSCALL_ROLLBACK(regs) do { } while (0)
+#endif
+
+/*
+ * The first argument as the task passed it.  A port whose first argument
+ * register is also its return register (arm64's x0) keeps that copy apart,
+ * because the register itself holds what a tracer wrote or what the call
+ * returned by the time anyone asks.
+ */
+#ifndef UPT_SYSCALL_ENTRY_ARG1
+#define UPT_SYSCALL_ENTRY_ARG1(regs) UPT_SYSCALL_ARG1(regs)
+#endif
+
 static inline int syscall_get_nr(struct task_struct *task, struct pt_regs *regs)
 {
 
@@ -29,7 +43,7 @@ static inline void syscall_set_nr(struct task_struct *task, struct pt_regs *regs
 static inline void syscall_rollback(struct task_struct *task,
 				    struct pt_regs *regs)
 {
-	/* do nothing */
+	UPT_SYSCALL_ROLLBACK(&regs->regs);
 }
 
 static inline long syscall_get_error(struct task_struct *task,
@@ -59,7 +73,7 @@ static inline void syscall_get_arguments(struct task_struct *task,
 {
 	const struct uml_pt_regs *r = &regs->regs;
 
-	*args++ = UPT_SYSCALL_ARG1(r);
+	*args++ = UPT_SYSCALL_ENTRY_ARG1(r);
 	*args++ = UPT_SYSCALL_ARG2(r);
 	*args++ = UPT_SYSCALL_ARG3(r);
 	*args++ = UPT_SYSCALL_ARG4(r);
@@ -73,7 +87,9 @@ static inline void syscall_set_arguments(struct task_struct *task,
 {
 	struct uml_pt_regs *r = &regs->regs;
 
-	UPT_SYSCALL_ARG1(r) = *args++;
+	/* The call dispatches from the register, its reports from the copy. */
+	UPT_SYSCALL_ARG1(r) = *args;
+	UPT_SYSCALL_ENTRY_ARG1(r) = *args++;
 	UPT_SYSCALL_ARG2(r) = *args++;
 	UPT_SYSCALL_ARG3(r) = *args++;
 	UPT_SYSCALL_ARG4(r) = *args++;
