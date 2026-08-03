@@ -4062,6 +4062,14 @@ static int smack_socket_sendmsg(struct socket *sock, struct msghdr *msg,
 	if (sip == NULL)
 		return 0;
 
+	/*
+	 * A destination supplied to sendmsg(2) is ignored for an already
+	 * connected stream socket.  The peer was checked by socket_connect(),
+	 * so validating the ignored address here can only change send semantics.
+	 */
+	if (sock->type == SOCK_STREAM && sock->state == SS_CONNECTED)
+		return 0;
+
 	switch (sock->sk->sk_family) {
 	case AF_INET:
 		if (msg->msg_namelen < sizeof(struct sockaddr_in) ||
