@@ -12,6 +12,9 @@
 #include <linux/module.h>
 #include <linux/uaccess.h>
 #include <asm/stacktrace.h>
+#ifdef UML_HOST_DARWIN
+#include <os.h>
+#endif
 
 void dump_trace(struct task_struct *tsk,
 		const struct stacktrace_ops *ops,
@@ -19,6 +22,7 @@ void dump_trace(struct task_struct *tsk,
 {
 	int reliable = 0;
 	unsigned long *sp, bp, addr;
+	unsigned long stack_top;
 	struct pt_regs *segv_regs = tsk->thread.segv_regs;
 	struct stack_frame *frame;
 
@@ -26,7 +30,14 @@ void dump_trace(struct task_struct *tsk,
 	sp = get_stack_pointer(tsk, segv_regs);
 
 	frame = (struct stack_frame *)bp;
-	while (((long) sp & (THREAD_SIZE-1)) != 0) {
+#ifdef UML_HOST_DARWIN
+	if ((!tsk || tsk == current) && !segv_regs)
+		stack_top = os_current_thread_stack_top();
+	else
+#endif
+		stack_top = ((unsigned long)sp + THREAD_SIZE - 1) &
+			~(THREAD_SIZE - 1);
+	while ((unsigned long)sp < stack_top) {
 		addr = READ_ONCE_NOCHECK(*sp);
 		if (__kernel_text_address(addr)) {
 			reliable = 0;

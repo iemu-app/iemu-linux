@@ -19,6 +19,7 @@
 #include <linux/kmsg_dump.h>
 #include <linux/suspend.h>
 #include <linux/random.h>
+#include <linux/smp-internal.h>
 
 #include <asm/processor.h>
 #include <asm/cpufeature.h>
@@ -32,6 +33,7 @@
 #include <kern_util.h>
 #include <mem_user.h>
 #include <os.h>
+#include <skas.h>
 
 #include "um_arch.h"
 
@@ -71,6 +73,12 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 {
 	int i = 0;
 
+#if IS_ENABLED(CONFIG_SMP)
+	i = (uintptr_t) v - 1;
+	if (!cpu_online(i))
+		return 0;
+#endif
+
 	seq_printf(m, "processor\t: %d\n", i);
 	seq_printf(m, "vendor_id\t: User Mode Linux\n");
 	seq_printf(m, "model name\t: UML\n");
@@ -87,13 +95,14 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 		   loops_per_jiffy/(500000/HZ),
 		   (loops_per_jiffy/(5000/HZ)) % 100);
 
-
 	return 0;
 }
 
 static void *c_start(struct seq_file *m, loff_t *pos)
 {
-	return *pos < nr_cpu_ids ? &boot_cpu_data + *pos : NULL;
+	if (*pos < nr_cpu_ids)
+		return (void *)(uintptr_t)(*pos + 1);
+	return NULL;
 }
 
 static void *c_next(struct seq_file *m, void *v, loff_t *pos)
@@ -223,6 +232,10 @@ static void __init uml_postsetup(void)
 static int panic_exit(struct notifier_block *self, unsigned long unused1,
 		      void *unused2)
 {
+	const char *message = unused2;
+
+	os_warn("Darwin UML panic: %s\n",
+		message == NULL ? "(no panic message)" : message);
 	kmsg_dump(KMSG_DUMP_PANIC);
 	bust_spinlocks(1);
 	bust_spinlocks(0);
@@ -287,6 +300,15 @@ static void __init parse_cache_line(char *line)
 
 static unsigned long __init get_top_address(char **envp)
 {
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Darwin places the initial pthread stack near 6 GiB, below the linked
+	 * UML kernel.  Use an explicit free high window for kernel vmalloc; guest
+	 * mappings are capped below the kernel separately.
+	 */
+	(void)envp;
+	return 0x700000000000UL;
+#else
 	unsigned long top_addr = (unsigned long) &top_addr;
 	int i;
 
@@ -300,6 +322,7 @@ static unsigned long __init get_top_address(char **envp)
 	top_addr += UM_KERN_PAGE_SIZE;
 
 	return top_addr;
+#endif
 }
 
 int __init linux_main(int argc, char **argv, char **envp)
@@ -331,6 +354,10 @@ int __init linux_main(int argc, char **argv, char **envp)
 
 	/* Limit TASK_SIZE to what is addressable by the page table */
 	task_size = host_task_size;
+#ifdef UML_HOST_DARWIN
+	/* Keep every same-process guest mapping below the kernel ELF window. */
+	task_size = 0x400000000000UL;
+#endif
 	if (task_size > (unsigned long long) PTRS_PER_PGD * PGDIR_SIZE)
 		task_size = PTRS_PER_PGD * PGDIR_SIZE;
 
@@ -346,6 +373,10 @@ int __init linux_main(int argc, char **argv, char **envp)
 	get_host_cpu_features(parse_host_cpu_flags, parse_cache_line);
 
 	brk_start = (unsigned long) sbrk(0);
+#ifdef UML_HOST_DARWIN
+	/* libSystem's brk is unrelated to the embedded high-address ELF. */
+	brk_start = UML_ROUND_UP((unsigned long)&_end);
+#endif
 
 	/*
 	 * Increase physical memory size for exec-shield users
@@ -371,6 +402,9 @@ int __init linux_main(int argc, char **argv, char **envp)
 	iomem_size = (iomem_size + PAGE_SIZE - 1) & PAGE_MASK;
 
 	max_physmem = TASK_SIZE - uml_physmem - iomem_size - MIN_VMALLOC;
+#ifdef UML_HOST_DARWIN
+	max_physmem = host_task_size - uml_physmem - iomem_size - MIN_VMALLOC;
+#endif
 	if (physmem_size > max_physmem) {
 		physmem_size = max_physmem;
 		os_info("Physical memory size shrunk to %llu bytes\n",
@@ -386,6 +420,9 @@ int __init linux_main(int argc, char **argv, char **envp)
 	stack = (unsigned long) argv;
 	stack &= ~(1024 * 1024 - 1);
 	avail = stack - start_vm;
+#ifdef UML_HOST_DARWIN
+	avail = host_task_size - start_vm;
+#endif
 	if (physmem_size > avail)
 		virtmem_size = avail;
 	end_vm = start_vm + virtmem_size;
@@ -419,6 +456,7 @@ void __init setup_arch(char **cmdline_p)
 	strscpy(boot_command_line, command_line, COMMAND_LINE_SIZE);
 	*cmdline_p = command_line;
 	setup_hostinfo(host_info, sizeof host_info);
+	prefill_possible_map();
 
 	if (os_getrandom(rng_seed, sizeof(rng_seed), 0) == sizeof(rng_seed)) {
 		add_bootloader_randomness(rng_seed, sizeof(rng_seed));
@@ -430,6 +468,14 @@ void __init arch_cpu_finalize_init(void)
 {
 	arch_check_bugs();
 	os_check_bugs();
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Calibration is the last early-boot user of the process-wide signal
+	 * timer. Switch to guest-boundary polling from UML's architecture hook,
+	 * rather than adding host policy to init/main.c.
+	 */
+	darwin_enable_cooperative_timers();
+#endif
 }
 
 void apply_seal_endbr(s32 *start, s32 *end)
