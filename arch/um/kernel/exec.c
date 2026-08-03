@@ -26,6 +26,15 @@ void flush_thread(void)
 
 	get_safe_registers(current_pt_regs()->regs.gp,
 			   current_pt_regs()->regs.fp);
+#ifdef UML_HOST_DARWIN
+	/* These emulator-only architectural slots are outside both fixed
+	 * user_pt_regs and the FPSIMD image zeroed by get_safe_registers().
+	 */
+	current_pt_regs()->regs.fpmr = 0;
+	current_pt_regs()->regs.svcr = 0;
+	memset(current_pt_regs()->regs.pointer_auth_keys, 0,
+	       sizeof(current_pt_regs()->regs.pointer_auth_keys));
+#endif
 }
 
 void start_thread(struct pt_regs *regs, unsigned long eip, unsigned long esp)

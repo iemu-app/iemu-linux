@@ -75,7 +75,12 @@ struct task_struct *__switch_to(struct task_struct *from, struct task_struct *to
 	to->thread.prev_sched = from;
 	set_current(to);
 
+#ifdef UML_HOST_DARWIN
+	switch_threads_dead(&from->thread.switch_buf, &to->thread.switch_buf,
+			    READ_ONCE(from->__state) == TASK_DEAD);
+#else
 	switch_threads(&from->thread.switch_buf, &to->thread.switch_buf);
+#endif
 	arch_switch_to(current);
 
 	return current->thread.prev_sched;
@@ -112,8 +117,19 @@ void new_thread_handler(void)
 	int (*fn)(void *);
 	void *arg;
 
-	if (current->thread.prev_sched != NULL)
+	if (current->thread.prev_sched != NULL) {
 		schedule_tail(current->thread.prev_sched);
+#ifdef UML_HOST_DARWIN
+		/*
+		 * A first-run task has no suspended schedule() frame to perform the
+		 * matching local_irq_enable().  The runqueue lock is gone after
+		 * schedule_tail(), and the task now owns its selected fixed vCPU carrier,
+		 * so it must enter kernel-thread code or userspace with local interrupts
+		 * enabled.
+		 */
+		local_irq_enable();
+#endif
+	}
 	current->thread.prev_sched = NULL;
 
 	fn = current->thread.request.thread.proc;
@@ -130,6 +146,10 @@ void new_thread_handler(void)
 static void fork_handler(void)
 {
 	schedule_tail(current->thread.prev_sched);
+#ifdef UML_HOST_DARWIN
+	/* See new_thread_handler(): this is the task's first carrier activation. */
+	local_irq_enable();
+#endif
 
 	/*
 	 * XXX: if interrupt_end() calls schedule, this call to
@@ -156,6 +176,12 @@ int copy_thread(struct task_struct * p, const struct kernel_clone_args *args)
 	if (!args->fn) {
 	  	memcpy(&p->thread.regs.regs, current_pt_regs(),
 		       sizeof(p->thread.regs.regs));
+		/* The variable-sized FP/SIMD area follows uml_pt_regs and is not
+		 * included in the fixed structure copy above.  Linux preserves it
+		 * across fork just like the general register image.
+		 */
+		memcpy(p->thread.regs.regs.fp,
+		       current_pt_regs()->regs.fp, host_fp_size);
 		PT_REGS_SET_SYSCALL_RETURN(&p->thread.regs, 0);
 		if (sp != 0)
 			REGS_SP(p->thread.regs.regs.gp) = sp;
@@ -187,11 +213,7 @@ int copy_thread(struct task_struct * p, const struct kernel_clone_args *args)
 
 void initial_thread_cb(void (*proc)(void *), void *arg)
 {
-	int save_kmalloc_ok = kmalloc_ok;
-
-	kmalloc_ok = 0;
 	initial_thread_cb_skas(proc, arg);
-	kmalloc_ok = save_kmalloc_ok;
 }
 
 int arch_dup_task_struct(struct task_struct *dst,
@@ -222,9 +244,19 @@ void arch_cpu_idle(void)
 	um_idle_sleep();
 }
 
+void arch_cpu_idle_prepare(void)
+{
+	os_idle_prepare();
+}
+
 int __uml_cant_sleep(void) {
 	return in_atomic() || irqs_disabled() || in_interrupt();
 	/* Is in_interrupt() really needed? */
+}
+
+int uml_need_resched(void)
+{
+	return need_resched();
 }
 
 extern exitcall_t __uml_exitcall_begin, __uml_exitcall_end;
