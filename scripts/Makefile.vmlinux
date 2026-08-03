@@ -112,8 +112,13 @@ vmlinux: vmlinux.unstripped FORCE
 # Strip the trailing padding bytes after extracting .modinfo to comply with
 # what kmod expects to parse.
 quiet_cmd_modules_builtin_modinfo = GEN     $@
+ifeq ($(UML_HOST_OS),Darwin)
+      cmd_trim_modinfo_padding = perl -0777 -pi -e 's/\x00+\z/\x00/' $@
+else
+      cmd_trim_modinfo_padding = sed -i 's/\x00\+$$/\x00/g' $@
+endif
       cmd_modules_builtin_modinfo = $(cmd_objcopy); \
-                                    sed -i 's/\x00\+$$/\x00/g' $@; \
+				    $(cmd_trim_modinfo_padding); \
                                     chmod -x $@
 
 OBJCOPYFLAGS_modules.builtin.modinfo := -j .modinfo -O binary

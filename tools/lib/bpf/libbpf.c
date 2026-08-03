@@ -8960,8 +8960,10 @@ int bpf_map__set_pin_path(struct bpf_map *map, const char *path)
 	return 0;
 }
 
-__alias(bpf_map__pin_path)
-const char *bpf_map__get_pin_path(const struct bpf_map *map);
+const char *bpf_map__get_pin_path(const struct bpf_map *map)
+{
+	return bpf_map__pin_path(map);
+}
 
 const char *bpf_map__pin_path(const struct bpf_map *map)
 {
@@ -9422,8 +9424,10 @@ int bpf_program__fd(const struct bpf_program *prog)
 	return prog->fd;
 }
 
-__alias(bpf_program__type)
-enum bpf_prog_type bpf_program__get_type(const struct bpf_program *prog);
+enum bpf_prog_type bpf_program__get_type(const struct bpf_program *prog)
+{
+	return bpf_program__type(prog);
+}
 
 enum bpf_prog_type bpf_program__type(const struct bpf_program *prog)
 {
@@ -9458,8 +9462,10 @@ int bpf_program__set_type(struct bpf_program *prog, enum bpf_prog_type type)
 	return 0;
 }
 
-__alias(bpf_program__expected_attach_type)
-enum bpf_attach_type bpf_program__get_expected_attach_type(const struct bpf_program *prog);
+enum bpf_attach_type bpf_program__get_expected_attach_type(const struct bpf_program *prog)
+{
+	return bpf_program__expected_attach_type(prog);
+}
 
 enum bpf_attach_type bpf_program__expected_attach_type(const struct bpf_program *prog)
 {

@@ -1604,8 +1604,10 @@ const void *btf__raw_data(const struct btf *btf_ro, __u32 *size)
 	return data;
 }
 
-__attribute__((alias("btf__raw_data")))
-const void *btf__get_raw_data(const struct btf *btf, __u32 *size);
+const void *btf__get_raw_data(const struct btf *btf, __u32 *size)
+{
+	return btf__raw_data(btf, size);
+}
 
 const char *btf__str_by_offset(const struct btf *btf, __u32 offset)
 {
@@ -3375,8 +3377,10 @@ const void *btf_ext__raw_data(const struct btf_ext *btf_ext, __u32 *size)
 	return data;
 }
 
-__attribute__((alias("btf_ext__raw_data")))
-const void *btf_ext__get_raw_data(const struct btf_ext *btf_ext, __u32 *size);
+const void *btf_ext__get_raw_data(const struct btf_ext *btf_ext, __u32 *size)
+{
+	return btf_ext__raw_data(btf_ext, size);
+}
 
 enum btf_endianness btf_ext__endianness(const struct btf_ext *btf_ext)
 {
@@ -5415,7 +5419,10 @@ struct btf *btf__load_vmlinux_btf(void)
 	return libbpf_err_ptr(-ESRCH);
 }
 
-struct btf *libbpf_find_kernel_btf(void) __attribute__((alias("btf__load_vmlinux_btf")));
+struct btf *libbpf_find_kernel_btf(void)
+{
+	return btf__load_vmlinux_btf();
+}
 
 struct btf *btf__load_module_btf(const char *module_name, struct btf *vmlinux_btf)
 {
