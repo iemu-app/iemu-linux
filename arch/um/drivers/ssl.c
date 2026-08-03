@@ -19,7 +19,7 @@
 
 static const int ssl_version = 1;
 
-#define NR_PORTS 64
+#define NR_PORTS CONFIG_SSL_PORTS
 
 static void ssl_announce(char *dev_name, int dev)
 {

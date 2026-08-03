@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-2.0
+
+#include <linux/etherdevice.h>
+#include <linux/init.h>
+#include <linux/interrupt.h>
+#include <linux/netdevice.h>
+#include <linux/skbuff.h>
+#include <darwin_net.h>
+#include <irq_kern.h>
+
+#define DARWIN_NET_FRAME_SIZE 2048
+#define DARWIN_NET_RX_BUDGET 64
+
+struct darwin_net_private {
+	struct net_device *device;
+	int backend_ready;
+	int receive_irq;
+	unsigned char receive_frame[DARWIN_NET_FRAME_SIZE];
+};
+
+static void darwin_net_receive(struct net_device *device)
+{
+	struct darwin_net_private *private = netdev_priv(device);
+	int budget;
+
+	if (!private->backend_ready || !netif_running(device))
+		return;
+	for (budget = 0; budget < DARWIN_NET_RX_BUDGET; budget++) {
+		struct sk_buff *buffer;
+		int length = darwin_uml_net_read(private->receive_frame,
+						 sizeof(private->receive_frame));
+
+		if (length <= 0)
+			break;
+		buffer = netdev_alloc_skb_ip_align(device, length);
+		if (buffer == NULL) {
+			device->stats.rx_dropped++;
+			continue;
+		}
+		skb_put_data(buffer, private->receive_frame, length);
+		buffer->protocol = eth_type_trans(buffer, device);
+		device->stats.rx_packets++;
+		device->stats.rx_bytes += length;
+		netif_rx(buffer);
+	}
+}
+
+static irqreturn_t darwin_net_interrupt(int irq, void *data)
+{
+	struct net_device *device = data;
+
+	(void)irq;
+	if (!netif_running(device))
+		return IRQ_NONE;
+	darwin_net_receive(device);
+	return IRQ_HANDLED;
+}
+
+static netdev_tx_t darwin_net_transmit(struct sk_buff *buffer,
+				       struct net_device *device)
+{
+	struct darwin_net_private *private = netdev_priv(device);
+	int result;
+
+	if (!private->backend_ready) {
+		device->stats.tx_dropped++;
+		dev_kfree_skb(buffer);
+		return NETDEV_TX_OK;
+	}
+	result = darwin_uml_net_write(buffer->data, buffer->len);
+	if (result == 0) {
+		device->stats.tx_packets++;
+		device->stats.tx_bytes += buffer->len;
+	} else {
+		device->stats.tx_dropped++;
+		device->stats.tx_errors++;
+	}
+	dev_kfree_skb(buffer);
+	return NETDEV_TX_OK;
+}
+
+static int darwin_net_open_device(struct net_device *device)
+{
+	struct darwin_net_private *private = netdev_priv(device);
+	int descriptor;
+	int irq;
+
+	if (!private->backend_ready)
+		return -ENETDOWN;
+	descriptor = darwin_uml_net_irq_fd();
+	if (descriptor < 0)
+		return -ENODEV;
+	irq = um_request_irq(UM_IRQ_ALLOC, descriptor, IRQ_READ,
+			     darwin_net_interrupt, 0, device->name, device);
+	if (irq < 0)
+		return irq;
+	private->receive_irq = irq;
+	device->irq = irq;
+	netif_carrier_on(device);
+	netif_start_queue(device);
+	return 0;
+}
+
+static int darwin_net_close_device(struct net_device *device)
+{
+	struct darwin_net_private *private = netdev_priv(device);
+
+	netif_stop_queue(device);
+	if (private->receive_irq >= 0) {
+		um_free_irq(private->receive_irq, device);
+		private->receive_irq = -1;
+	}
+	return 0;
+}
+
+static const struct net_device_ops darwin_net_device_ops = {
+	.ndo_open = darwin_net_open_device,
+	.ndo_stop = darwin_net_close_device,
+	.ndo_start_xmit = darwin_net_transmit,
+	.ndo_set_mac_address = eth_mac_addr,
+	.ndo_validate_addr = eth_validate_addr,
+};
+
+static int __init darwin_net_init(void)
+{
+	struct darwin_net_private *private;
+	struct net_device *device;
+	unsigned char mac[ETH_ALEN] = { };
+	unsigned int mtu = ETH_DATA_LEN;
+	int backend_result;
+	int result;
+
+	device = alloc_etherdev(sizeof(*private));
+	if (device == NULL)
+		return -ENOMEM;
+	private = netdev_priv(device);
+	private->device = device;
+	private->receive_irq = -1;
+	backend_result = darwin_uml_net_open(mac, &mtu);
+	private->backend_ready = backend_result == 0;
+	device->netdev_ops = &darwin_net_device_ops;
+	device->min_mtu = ETH_MIN_MTU;
+	device->max_mtu = DARWIN_NET_FRAME_SIZE - ETH_HLEN;
+	if (mtu >= device->min_mtu && mtu <= device->max_mtu)
+		device->mtu = mtu;
+	if (private->backend_ready && is_valid_ether_addr(mac))
+		eth_hw_addr_set(device, mac);
+	else
+		eth_hw_addr_random(device);
+	if (!private->backend_ready)
+		netif_carrier_off(device);
+	result = register_netdev(device);
+	if (result != 0) {
+		free_netdev(device);
+		return result;
+	}
+	if (private->backend_ready)
+		pr_info("Darwin user network: registered %s with user-mode NAT\n",
+			device->name);
+	else
+		pr_warn("Darwin user network: %s registered without host carrier "
+			"(%d)\n",
+			device->name, backend_result);
+	return 0;
+}
+late_initcall(darwin_net_init);

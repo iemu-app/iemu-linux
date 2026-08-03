@@ -191,6 +191,11 @@ extern void get_host_cpu_features(
 	void (*flags_helper_func)(char *line),
 	void (*cache_helper_func)(char *line));
 
+#ifdef UML_HOST_DARWIN
+/* drivers/rtc_user.c */
+extern void uml_rtc_stop_alarm_thread(void);
+#endif
+
 /* mem.c */
 extern int create_mem_file(unsigned long long len);
 

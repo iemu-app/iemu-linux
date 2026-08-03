@@ -36,6 +36,7 @@
 #include <linux/vmalloc.h>
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
+#include <linux/workqueue.h>
 #include <kern_util.h>
 #include "mconsole_kern.h"
 #include <init.h>
@@ -57,6 +58,9 @@ struct io_desc {
 
 struct io_thread_req {
 	struct request *req;
+#ifdef UML_HOST_DARWIN
+	struct work_struct work;
+#endif
 	int fds[2];
 	unsigned long offsets[2];
 	unsigned long long offset;
@@ -67,6 +71,8 @@ struct io_thread_req {
 	/* io_desc has to be the last element of the struct */
 	struct io_desc io_desc[];
 };
+
+static void do_io(struct io_thread_req *req, struct io_desc *desc);
 
 
 static struct io_thread_req * (*irq_req_buffer)[];
@@ -476,10 +482,45 @@ static irqreturn_t ubd_intr(int irq, void *dev)
 /* Only changed by ubd_init, which is an initcall. */
 static struct os_helper_thread *io_td;
 
+#ifdef UML_HOST_DARWIN
+static struct workqueue_struct *darwin_ubd_wq;
+/* Set under ubd_lock once the exitcall has quiesced every disk. */
+static bool darwin_ubd_stopped;
+
+/*
+ * UML runs its exitcalls from machine_power_off() and machine_restart()
+ * while the other virtual CPUs still run tasks: they stop only when the run
+ * ends afterwards, and `poweroff -f` leaves every task running.  Quiesce
+ * every disk first, so that no ->queue_rq() runs or starts again, and then
+ * let destroy_workqueue() complete the requests already handed to it.  A
+ * request submitted later waits in its queue until the run ends, as it
+ * would on a machine that has stopped, instead of reaching a workqueue
+ * that is draining or gone.
+ */
+static void darwin_ubd_stop(void)
+{
+	int i;
+
+	mutex_lock(&ubd_lock);
+	darwin_ubd_stopped = true;
+	for (i = 0; i < MAX_DEV; i++)
+		if (ubd_devs[i].disk)
+			blk_mq_quiesce_queue(ubd_devs[i].disk->queue);
+	mutex_unlock(&ubd_lock);
+	if (darwin_ubd_wq) {
+		destroy_workqueue(darwin_ubd_wq);
+		darwin_ubd_wq = NULL;
+	}
+}
+#endif
+
 static void kill_io_thread(void)
 {
 	if (io_td)
 		os_kill_helper_thread(io_td);
+#ifdef UML_HOST_DARWIN
+	darwin_ubd_stop();
+#endif
 }
 
 __uml_exitcall(kill_io_thread);
@@ -840,6 +881,15 @@ static int ubd_add(int n, char **error_out)
 	if(ubd_dev->file == NULL)
 		goto out;
 
+#ifdef UML_HOST_DARWIN
+	/* A disk added after the exitcall would have no workqueue. */
+	if (darwin_ubd_stopped) {
+		*error_out = "ubd is shut down";
+		err = -ESHUTDOWN;
+		goto out;
+	}
+#endif
+
 	if (ubd_dev->cow.file)
 		lim.max_hw_sectors = 8 * sizeof(long);
 	if (!ubd_dev->no_trim) {
@@ -1108,6 +1158,19 @@ static int __init ubd_driver_init(void)
 {
 	int err;
 
+#ifdef UML_HOST_DARWIN
+	/*
+	 * queue_rq() must return before blk_mq_end_request().  An ordered
+	 * workqueue also preserves the single helper's request ordering without
+	 * creating a second Darwin process.
+	 */
+	darwin_ubd_wq = alloc_ordered_workqueue("ubd-darwin",
+						WQ_MEM_RECLAIM);
+	if (!darwin_ubd_wq)
+		return -ENOMEM;
+	return 0;
+#endif
+
 	/* Set by CONFIG_BLK_DEV_UBD_SYNC or ubd=sync.*/
 	if(global_openflags.s){
 		printk(KERN_INFO "ubd: Synchronous mode\n");
@@ -1257,11 +1320,29 @@ static struct io_thread_req *ubd_alloc_req(struct ubd *dev, struct request *req,
 	return io_req;
 }
 
+#ifdef UML_HOST_DARWIN
+static void darwin_ubd_work(struct work_struct *work)
+{
+	struct io_thread_req *io_req =
+		container_of(work, struct io_thread_req, work);
+	int i;
+
+	if (io_req->desc_cnt == 0)
+		do_io(io_req, NULL);
+	else
+		for (i = 0; i < io_req->desc_cnt && !io_req->error; i++)
+			do_io(io_req, &io_req->io_desc[i]);
+	ubd_end_request(io_req);
+}
+#endif
+
 static int ubd_submit_request(struct ubd *dev, struct request *req)
 {
 	int segs = 0;
 	struct io_thread_req *io_req;
+#ifndef UML_HOST_DARWIN
 	int ret;
+#endif
 	enum req_op op = req_op(req);
 
 	if (op == REQ_OP_FLUSH)
@@ -1279,6 +1360,19 @@ static int ubd_submit_request(struct ubd *dev, struct request *req)
 	if (segs)
 		ubd_map_req(dev, io_req, req);
 
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Host I/O still runs inside the UML process, but completion has to be
+	 * deferred until after queue_rq() returns.  Completing synchronously here
+	 * re-enters blk-mq dispatch while it still owns the request.
+	 */
+	INIT_WORK(&io_req->work, darwin_ubd_work);
+	if (!queue_work(darwin_ubd_wq, &io_req->work)) {
+		kfree(io_req);
+		return -EIO;
+	}
+	return sizeof(io_req);
+#else
 	ret = os_write_file(thread_fd, &io_req, sizeof(io_req));
 	if (ret != sizeof(io_req)) {
 		if (ret != -EAGAIN)
@@ -1286,6 +1380,7 @@ static int ubd_submit_request(struct ubd *dev, struct request *req)
 		kfree(io_req);
 	}
 	return ret;
+#endif
 }
 
 static blk_status_t ubd_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -1297,7 +1392,9 @@ static blk_status_t ubd_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	blk_mq_start_request(req);
 
+#ifndef UML_HOST_DARWIN
 	spin_lock_irq(&ubd_dev->lock);
+#endif
 
 	switch (req_op(req)) {
 	case REQ_OP_FLUSH:
@@ -1312,7 +1409,9 @@ static blk_status_t ubd_queue_rq(struct blk_mq_hw_ctx *hctx,
 		res = BLK_STS_NOTSUPP;
 	}
 
+#ifndef UML_HOST_DARWIN
 	spin_unlock_irq(&ubd_dev->lock);
+#endif
 
 	if (ret < 0) {
 		if (ret == -ENOMEM)
@@ -1393,6 +1492,48 @@ static int map_error(int error_code)
  * will result in unpredictable behaviour and/or crashes.
  */
 
+static int ubd_pread_full(int fd, void *buffer, int length, __u64 offset)
+{
+	int completed = 0;
+
+	while (completed < length) {
+		int count = os_pread_file(fd, (char *)buffer + completed,
+					 length - completed, offset + completed);
+
+		if (count == -EINTR)
+			continue;
+		if (count < 0)
+			return count;
+		if (count == 0) {
+			memset((char *)buffer + completed, 0,
+			       length - completed);
+			return length;
+		}
+		completed += count;
+	}
+	return completed;
+}
+
+static int ubd_pwrite_full(int fd, const void *buffer, int length,
+			   __u64 offset)
+{
+	int completed = 0;
+
+	while (completed < length) {
+		int count = os_pwrite_file(fd, (const char *)buffer + completed,
+					  length - completed, offset + completed);
+
+		if (count == -EINTR)
+			continue;
+		if (count < 0)
+			return count;
+		if (count == 0)
+			return -EIO;
+		completed += count;
+	}
+	return completed;
+}
+
 static int update_bitmap(struct io_thread_req *req, struct io_desc *segment)
 {
 	int n;
@@ -1400,8 +1541,8 @@ static int update_bitmap(struct io_thread_req *req, struct io_desc *segment)
 	if (segment->cow_offset == -1)
 		return map_error(0);
 
-	n = os_pwrite_file(req->fds[1], &segment->bitmap_words,
-			  sizeof(segment->bitmap_words), segment->cow_offset);
+	n = ubd_pwrite_full(req->fds[1], &segment->bitmap_words,
+			      sizeof(segment->bitmap_words), segment->cow_offset);
 	if (n != sizeof(segment->bitmap_words))
 		return map_error(-n);
 
@@ -1440,20 +1581,14 @@ static void do_io(struct io_thread_req *req, struct io_desc *desc)
 
 		switch (req_op(req->req)) {
 		case REQ_OP_READ:
-			n = 0;
-			do {
-				buf = &buf[n];
-				len -= n;
-				n = os_pread_file(req->fds[bit], buf, len, off);
-				if (n < 0) {
-					req->error = map_error(-n);
-					return;
-				}
-			} while((n < len) && (n != 0));
-			if (n < len) memset(&buf[n], 0, len - n);
+			n = ubd_pread_full(req->fds[bit], buf, len, off);
+			if (n < 0) {
+				req->error = map_error(-n);
+				return;
+			}
 			break;
 		case REQ_OP_WRITE:
-			n = os_pwrite_file(req->fds[bit], buf, len, off);
+			n = ubd_pwrite_full(req->fds[bit], buf, len, off);
 			if(n != len){
 				req->error = map_error(-n);
 				return;
