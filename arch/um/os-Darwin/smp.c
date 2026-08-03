@@ -1,0 +1,612 @@
+// SPDX-License-Identifier: GPL-2.0
+
+#include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <sched.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <as-layout.h>
+#include <kern_util.h>
+#include <longjmp.h>
+#include <os.h>
+#include <skas.h>
+#include <smp.h>
+#include "internal.h"
+
+struct cpu_thread_data {
+	int cpu;
+	int primary;
+	void *stack;
+	jmp_buf *switch_buffer;
+	jmp_buf native_context;
+};
+
+static pthread_key_t current_cpu_key;
+static pthread_once_t current_cpu_once = PTHREAD_ONCE_INIT;
+static int current_cpu_key_ready;
+static uintptr_t cpu_threads[CONFIG_NR_CPUS];
+static uintptr_t cpu_thread_hazards[CONFIG_NR_CPUS];
+static unsigned int pending_ipis[CONFIG_NR_CPUS];
+static unsigned int guest_ipi_sequences[CONFIG_NR_CPUS];
+static unsigned char guest_executing[CONFIG_NR_CPUS];
+static unsigned char ipi_idle_waiting[CONFIG_NR_CPUS];
+static int ipi_wake_pipes[CONFIG_NR_CPUS][2] = {
+	[0 ... CONFIG_NR_CPUS - 1] = { -1, -1 },
+};
+static pthread_mutex_t futex_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t futex_condition = PTHREAD_COND_INITIALIZER;
+static pthread_t carrier_threads[CONFIG_NR_CPUS];
+static unsigned char carrier_joinable[CONFIG_NR_CPUS];
+
+static void retire_cpu_carrier(void *value)
+{
+	struct cpu_thread_data *carrier = value;
+
+	if (carrier == NULL)
+		return;
+	darwin_retire_cpu_thread(pthread_self());
+	darwin_release_embedded_thread();
+	free(carrier);
+}
+
+static void create_current_cpu_key(void)
+{
+	/* The destructor is the one lifetime boundary for a fixed vCPU carrier.
+	 * It remains registered while custom UML longjmp moves execution between
+	 * Linux task stacks, and runs only when that carrier finally exits.
+	 */
+	if (pthread_key_create(&current_cpu_key, retire_cpu_carrier) != 0)
+		panic("Darwin: unable to create current CPU key");
+	__atomic_store_n(&current_cpu_key_ready, 1, __ATOMIC_RELEASE);
+}
+
+int uml_curr_cpu(void)
+{
+	struct cpu_thread_data *carrier;
+
+	/* cpu_relax() reaches this on every spin iteration, so the read path
+	 * carries no pthread_once.  Every carrier creates the key before it runs
+	 * any Linux code, and a thread which reads before that has no carrier at
+	 * all, for which CPU0 is already the answer the key would have given.
+	 */
+	if (__atomic_load_n(&current_cpu_key_ready, __ATOMIC_ACQUIRE) == 0)
+		return 0;
+	carrier = pthread_getspecific(current_cpu_key);
+	return carrier == NULL ? 0 : carrier->cpu;
+}
+
+void darwin_publish_cpu_thread(int cpu, pthread_t thread)
+{
+	if (cpu < 0 || cpu >= CONFIG_NR_CPUS)
+		panic("Darwin: invalid virtual CPU %d", cpu);
+	__atomic_store_n(&cpu_threads[cpu], (uintptr_t)thread, __ATOMIC_RELEASE);
+}
+
+void darwin_retire_cpu_thread(pthread_t thread)
+{
+	uintptr_t retiring = (uintptr_t)thread;
+	uintptr_t expected;
+	int cpu;
+
+	/* Stop new IPI senders from acquiring this pthread before waiting for a
+	 * sender which already validated it.  A fixed carrier has no scheduler-time
+	 * replacement; pthread_t stops being valid as soon as the detached Darwin
+	 * pthread exits during whole-emulator shutdown.
+	 */
+	for (cpu = 0; cpu < uml_ncpus; cpu++) {
+		expected = retiring;
+		(void)__atomic_compare_exchange_n(&cpu_threads[cpu], &expected, 0, 0,
+						  __ATOMIC_ACQ_REL,
+						  __ATOMIC_ACQUIRE);
+	}
+	for (;;) {
+		for (cpu = 0; cpu < uml_ncpus; cpu++)
+			if (__atomic_load_n(&cpu_thread_hazards[cpu],
+					    __ATOMIC_ACQUIRE) == retiring)
+				break;
+		if (cpu == uml_ncpus)
+			return;
+		sched_yield();
+	}
+}
+
+static void name_cpu_carrier(int cpu)
+{
+	char digits[10];
+	char name[32] = "uml-vcpu-";
+	unsigned int value = (unsigned int)cpu;
+	size_t digit_count = 0;
+	size_t length = sizeof("uml-vcpu-") - 1;
+
+	do {
+		digits[digit_count++] = '0' + value % 10;
+		value /= 10;
+	} while (value != 0);
+	while (digit_count != 0)
+		name[length++] = digits[--digit_count];
+	name[length++] = '-';
+	name[length++] = 'c';
+	name[length++] = 'a';
+	name[length++] = 'r';
+	name[length++] = 'r';
+	name[length++] = 'i';
+	name[length++] = 'e';
+	name[length++] = 'r';
+	name[length] = '\0';
+	(void)pthread_setname_np(name);
+}
+
+void darwin_set_current_cpu(int cpu)
+{
+	struct cpu_thread_data *carrier;
+
+	if (pthread_once(&current_cpu_once, create_current_cpu_key) != 0)
+		panic("Darwin: unable to initialize current CPU key");
+	carrier = pthread_getspecific(current_cpu_key);
+	if (carrier == NULL || carrier->cpu != cpu)
+		panic("Darwin: CPU%d is not running on its fixed carrier", cpu);
+	name_cpu_carrier(cpu);
+	darwin_publish_cpu_thread(cpu, pthread_self());
+}
+
+void __attribute__((noreturn)) darwin_exit_cpu_carrier(void)
+{
+	struct cpu_thread_data *carrier;
+
+	carrier = pthread_getspecific(current_cpu_key);
+	if (carrier == NULL)
+		panic("Darwin: shutdown requested outside a CPU carrier");
+	/* Return to the host-managed native stack before pthread teardown.  Darwin
+	 * libpthread never has to unwind from a Linux task stack in guest memory.
+	 */
+	UML_LONGJMP(&carrier->native_context, 1);
+	panic("Darwin: native carrier context jump returned");
+	__builtin_unreachable();
+}
+
+static void drain_ipis(void)
+{
+	int cpu = uml_curr_cpu();
+	int previous;
+	unsigned int pending;
+
+	/*
+	 * Linux hardirq/softirq exit leaves local IRQs disabled for the
+	 * architecture entry code to restore.  Darwin can enter here either
+	 * asynchronously from the pthread signal handler or cooperatively at a
+	 * guest boundary, so provide that outer save/disable/restore pairing in
+	 * both cases.
+	 */
+	previous = um_set_signals(0);
+	/*
+	 * A sender leaves one pipe edge when the target is in host kernel or idle
+	 * code.  Consume that edge whenever the corresponding pending mask is
+	 * handled, not only after pselect().  Otherwise kernel-boundary delivery
+	 * clears pending_ipis while stale bytes accumulate until the nonblocking
+	 * pipe is full and can no longer wake a genuinely idle vCPU.
+	 */
+	darwin_ipi_idle_drain();
+	pending = __atomic_exchange_n(&pending_ipis[cpu], 0, __ATOMIC_ACQUIRE);
+	uml_ipi_handler_mask(pending);
+	um_set_signals(previous);
+}
+
+void darwin_ipi_poll(void)
+{
+	int cpu;
+
+	if (darwin_task_shutdown_requested())
+		darwin_exit_cpu_carrier();
+	/* Finishing a reschedule batch may resume this task on another virtual
+	 * CPU.  Recheck there before returning so callers never continue from an
+	 * IPI boundary with a stale CPU identity or an already-pending local
+	 * callback queue.
+	 */
+	do {
+		cpu = uml_curr_cpu();
+		if (__atomic_load_n(&pending_ipis[cpu], __ATOMIC_ACQUIRE))
+			drain_ipis();
+	} while (cpu != uml_curr_cpu());
+	if (darwin_task_shutdown_requested())
+		darwin_exit_cpu_carrier();
+}
+
+void darwin_cpu_relax(void)
+{
+	int cpu = uml_curr_cpu();
+
+	asm volatile("yield" : : : "memory");
+	/* Darwin signals are wake edges, not Linux interrupt frames.  A carrier
+	 * waiting synchronously for remote kernel work must therefore service a
+	 * pending call-function IPI itself; otherwise two vCPUs can wait on one
+	 * another forever inside csd_lock_wait().  Only enter Linux interrupt code
+	 * when local IRQs are enabled.  Other spin loops retain the ordinary yield.
+	 */
+	if (__atomic_load_n(&pending_ipis[cpu], __ATOMIC_ACQUIRE) != 0 &&
+	    um_get_signals())
+		darwin_ipi_poll();
+}
+
+int darwin_ipi_idle_fd(void)
+{
+	return ipi_wake_pipes[uml_curr_cpu()][0];
+}
+
+void darwin_ipi_idle_begin(void)
+{
+	__atomic_store_n(&ipi_idle_waiting[uml_curr_cpu()], 1, __ATOMIC_RELEASE);
+}
+
+void darwin_ipi_idle_end(void)
+{
+	__atomic_store_n(&ipi_idle_waiting[uml_curr_cpu()], 0, __ATOMIC_RELEASE);
+}
+
+unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence)
+{
+	int cpu = uml_curr_cpu();
+
+	*sequence = &guest_ipi_sequences[cpu];
+	return __atomic_load_n(*sequence, __ATOMIC_ACQUIRE);
+}
+
+void darwin_ipi_guest_begin(void)
+{
+	__atomic_store_n(&guest_executing[uml_curr_cpu()], 1, __ATOMIC_RELEASE);
+}
+
+void darwin_ipi_guest_end(void)
+{
+	__atomic_store_n(&guest_executing[uml_curr_cpu()], 0, __ATOMIC_RELEASE);
+}
+
+void darwin_wake_cpu_threads_for_shutdown(void)
+{
+	char wake = 1;
+	int current = uml_curr_cpu();
+	int cpu;
+
+	/* A sequence change makes every execution engine leave translated guest
+	 * code at its next bounded block.  The pipe wakes an idle carrier.  No Linux
+	 * IPI vector is queued: the normal STOP vector deliberately parks a CPU and
+	 * would prevent the host pthread lifetime barrier from completing.
+	 */
+	for (cpu = 0; cpu < uml_ncpus; cpu++) {
+		if (cpu == current)
+			continue;
+		__atomic_fetch_add(&guest_ipi_sequences[cpu], 1, __ATOMIC_RELEASE);
+		if (ipi_wake_pipes[cpu][1] >= 0 &&
+		    write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake)) < 0 &&
+		    errno != EAGAIN)
+			os_warn("Darwin: unable to wake CPU%d for shutdown: %d\n",
+				cpu, errno);
+	}
+	/* CPUs parked in os_futex_wait() have no idle pipe to read. */
+	pthread_mutex_lock(&futex_lock);
+	pthread_cond_broadcast(&futex_condition);
+	pthread_mutex_unlock(&futex_lock);
+}
+
+void darwin_ipi_idle_drain(void)
+{
+	char bytes[64];
+	int fd = darwin_ipi_idle_fd();
+	int saved_errno = errno;
+	struct pollfd ready = { .fd = fd, .events = POLLIN };
+
+	if (fd < 0)
+		return;
+	/* Poll before every bounded read, so the drain never waits whatever
+	 * the descriptor's status flags are.
+	 */
+	while (poll(&ready, 1, 0) > 0 && (ready.revents & POLLIN)) {
+		if (read(fd, bytes, sizeof(bytes)) <= 0)
+			break;
+		ready.revents = 0;
+	}
+	errno = saved_errno;
+}
+
+static void ipi_signal_handler(int signal)
+{
+	int saved_errno = errno;
+
+	(void)signal;
+	/* pthread_kill() is only a wake edge.  Running Linux hardirq and scheduler
+	 * code from an arbitrary Darwin signal frame can enter libpthread while
+	 * the interrupted thread owns one of its locks.  The pending vector is
+	 * drained at the next translated-guest, syscall, timer, or idle boundary.
+	 */
+	errno = saved_errno;
+}
+
+void os_local_ipi_enable(void)
+{
+	/* IPI signals only wake; logical IRQ state controls cooperative drain. */
+}
+
+void os_local_ipi_disable(void)
+{
+	/* IPI signals only wake; logical IRQ state controls cooperative drain. */
+}
+
+int os_send_ipi(int cpu, int vector)
+{
+	unsigned int previous_pending;
+	char wake = 1;
+	int target_in_guest;
+	int pipe_error = 0;
+	int sender;
+	uintptr_t target;
+	int error;
+
+	if (cpu < 0 || cpu >= uml_ncpus || vector < 0 || vector >= 32)
+		return -EINVAL;
+	/* Make a translated target leave at its next bounded block even if the
+	 * Darwin signal is delayed or resumes the interrupted host instruction.
+	 */
+	__atomic_fetch_add(&guest_ipi_sequences[cpu], 1, __ATOMIC_RELEASE);
+	previous_pending = __atomic_fetch_or(&pending_ipis[cpu], 1U << vector,
+					    __ATOMIC_RELEASE);
+	target_in_guest = __atomic_load_n(&guest_executing[cpu],
+					  __ATOMIC_ACQUIRE);
+	/* A pipe is the reliable idle wake transport.  Darwin can restart an
+	 * interrupted pselect or pthread wait even when a signal handler is meant
+	 * to be only a wake edge.  One byte is sufficient for every transition
+	 * from no pending vectors to at least one; the pending bitmask coalesces
+	 * later IPIs until the target drains it.  A target already executing guest
+	 * code observes guest_ipi_sequences at every translated block and must not
+	 * receive a pipe byte: there is no host wait to wake, and its boundary will
+	 * consume the pending mask directly.
+	 */
+	if (previous_pending == 0 && !target_in_guest &&
+	    ipi_wake_pipes[cpu][1] >= 0 &&
+	    write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake)) < 0 &&
+	    errno != EAGAIN)
+		pipe_error = -errno;
+	/* An idle target is waiting on the pipe above.  Avoid a Darwin signal for
+	 * that common case: pthread_kill() is substantially more expensive than
+	 * the coalesced pipe edge and was the dominant active cost in SMP wakeup
+	 * profiles.  The idle flag is published before pselect(), so an edge sent
+	 * during the transition remains readable when the target starts waiting.
+	 */
+	if (pipe_error == 0 &&
+	    __atomic_load_n(&ipi_idle_waiting[cpu], __ATOMIC_ACQUIRE))
+		return 0;
+	/* A translated target polls guest_ipi_sequences every block.  It needs
+	 * neither the much slower pthread_kill() nor an asynchronous host frame;
+	 * the normal interrupt boundary below will drain pending_ipis safely.
+	 */
+	if (pipe_error == 0 && target_in_guest)
+		return 0;
+	sender = uml_curr_cpu();
+	/* Publish the target as a hazard before validating it.  A retiring target
+	 * either observes the hazard and stays alive through pthread_kill(), or it
+	 * publishes its replacement first and makes this sender retry.  This also
+	 * removes an uncatchable Darwin libpthread hard-trap race under fork/I/O
+	 * pressure without serializing every IPI on the scheduler mutex.
+	 */
+	for (;;) {
+		target = __atomic_load_n(&cpu_threads[cpu], __ATOMIC_ACQUIRE);
+		if (target == 0)
+			return pipe_error;
+		__atomic_store_n(&cpu_thread_hazards[sender], target,
+				 __ATOMIC_RELEASE);
+		if (__atomic_load_n(&cpu_threads[cpu], __ATOMIC_ACQUIRE) ==
+		    target)
+			break;
+		__atomic_store_n(&cpu_thread_hazards[sender], 0,
+				 __ATOMIC_RELEASE);
+	}
+	error = pthread_kill((pthread_t)target, DARWIN_IPI_SIGNAL);
+	__atomic_store_n(&cpu_thread_hazards[sender], 0, __ATOMIC_RELEASE);
+	if (error == 0 || error == ESRCH)
+		return 0;
+	return pipe_error != 0 ? pipe_error : -error;
+}
+
+static void *cpu_carrier(void *argument)
+{
+	struct cpu_thread_data *data = argument;
+	void *stack;
+	jmp_buf *switch_buffer;
+	sigset_t timer;
+	int primary;
+
+	if (pthread_once(&current_cpu_once, create_current_cpu_key) != 0 ||
+	    pthread_setspecific(current_cpu_key, data) != 0)
+		panic("Darwin: unable to register fixed CPU carrier");
+	darwin_set_current_cpu(data->cpu);
+	if (setjmp(data->native_context) != 0)
+		return NULL;
+	primary = data->primary;
+	if (primary) {
+		stack = data->stack;
+		switch_buffer = data->switch_buffer;
+
+		/* Darwin signal stacks are pthread state, so install CPU0's on the
+		 * actual carrier rather than on the launcher which supervises shutdown.
+		 */
+		set_sigstack(NULL, 0);
+		new_thread(stack, switch_buffer, uml_finishsetup);
+		/* Before SMP switches to cooperative timers, ITIMER_REAL belongs to
+		 * CPU0.  The carrier was deliberately created with SIGALRM blocked.
+		 */
+		sigemptyset(&timer);
+		sigaddset(&timer, SIGALRM);
+		if (pthread_sigmask(SIG_UNBLOCK, &timer, NULL) != 0)
+			panic("Darwin: unable to enable CPU0 timer signal");
+		UML_LONGJMP(switch_buffer, 1);
+		panic("Darwin: CPU0 carrier context jump returned");
+		return NULL;
+	}
+
+	uml_start_secondary(data);
+	panic("Darwin: CPU carrier returned unexpectedly");
+	return NULL;
+}
+
+static int start_cpu_carrier(int cpu, int primary, void *stack,
+			     jmp_buf *switch_buffer)
+{
+	struct cpu_thread_data *data;
+	pthread_t thread;
+	sigset_t block;
+	sigset_t previous;
+	int mask_set = 0;
+	int error;
+
+	data = malloc(sizeof(*data));
+	if (data == NULL)
+		return -ENOMEM;
+	data->cpu = cpu;
+	data->primary = primary;
+	data->stack = stack;
+	data->switch_buffer = switch_buffer;
+	if (!darwin_reserve_embedded_thread()) {
+		free(data);
+		return -ESHUTDOWN;
+	}
+	sigemptyset(&block);
+	sigaddset(&block, SIGALRM);
+	error = pthread_sigmask(SIG_BLOCK, &block, &previous);
+	if (error == 0) {
+		mask_set = 1;
+		error = pthread_create(&thread, NULL, cpu_carrier, data);
+	}
+	if (mask_set && pthread_sigmask(SIG_SETMASK, &previous, NULL) != 0)
+		panic("Darwin: unable to restore CPU creator signal mask");
+	if (error != 0) {
+		darwin_release_embedded_thread();
+		free(data);
+		return -error;
+	}
+	/* The creator records the carrier before it can release its own
+	 * reservation, so the run end finds every carrier recorded.
+	 */
+	carrier_threads[cpu] = thread;
+	__atomic_store_n(&carrier_joinable[cpu], 1, __ATOMIC_RELEASE);
+	return 0;
+}
+
+/*
+ * A carrier releases its run reservation from its key destructor and then
+ * still returns through this image and libpthread's exit.  After every carrier
+ * has released, the run end joins them all, so none can execute the image once
+ * the loader unmaps it.  Each join waits only for that short tail.
+ */
+int darwin_join_cpu_carriers(void)
+{
+	int cpu;
+	int error;
+
+	for (cpu = 0; cpu < CONFIG_NR_CPUS; cpu++) {
+		if (!__atomic_load_n(&carrier_joinable[cpu], __ATOMIC_ACQUIRE))
+			continue;
+		error = pthread_join(carrier_threads[cpu], NULL);
+		if (error != 0)
+			return -error;
+		carrier_joinable[cpu] = 0;
+	}
+	return 0;
+}
+
+int darwin_start_primary_cpu_carrier(void *stack, jmp_buf *switch_buffer)
+{
+	return start_cpu_carrier(0, 1, stack, switch_buffer);
+}
+
+int os_start_cpu_thread(int cpu)
+{
+	return start_cpu_carrier(cpu, 0, NULL, NULL);
+}
+
+void os_start_secondary(void *argument, jmp_buf *switch_buffer)
+{
+	(void)argument;
+	UML_LONGJMP(switch_buffer, 1);
+}
+
+void __attribute__((noreturn)) os_restart_secondary(void *stack,
+						     jmp_buf *switch_buffer)
+{
+	/* Hotplug restarts the idle task at the top of its Linux kernel stack while
+	 * retaining the same permanent vCPU carrier and all of its host TLS.
+	 */
+	new_thread(stack, switch_buffer, new_thread_handler);
+	UML_LONGJMP(switch_buffer, 1);
+	panic("Darwin: secondary carrier context jump returned");
+	__builtin_unreachable();
+}
+
+void os_init_smp(void)
+{
+	struct sigaction action = { };
+	sigset_t unblock;
+	int cpu;
+
+	for (cpu = 0; cpu < uml_ncpus; cpu++) {
+		if (pipe(ipi_wake_pipes[cpu]) < 0)
+			panic("Darwin: unable to create CPU%d IPI wake pipe: %d",
+			      cpu, errno);
+		if (os_set_fd_block(ipi_wake_pipes[cpu][0], 0) < 0)
+			panic("Darwin: unable to configure CPU%d IPI read pipe", cpu);
+		if (os_set_fd_block(ipi_wake_pipes[cpu][1], 0) < 0)
+			panic("Darwin: unable to configure CPU%d IPI write pipe", cpu);
+		(void)os_set_exec_close(ipi_wake_pipes[cpu][0]);
+		(void)os_set_exec_close(ipi_wake_pipes[cpu][1]);
+	}
+
+	action.sa_handler = ipi_signal_handler;
+	/* The handler deliberately does not run Linux interrupt code.  Its only
+	 * purpose is to make a target blocked in pselect() return to the idle
+	 * boundary, where darwin_ipi_poll() can drain the pending vector safely.
+	 * SA_RESTART defeats that contract on Darwin and can leave a reschedule
+	 * IPI pending indefinitely while an idle vCPU remains asleep.
+	 */
+	action.sa_flags = SA_ONSTACK;
+	sigfillset(&action.sa_mask);
+	if (sigaction(DARWIN_IPI_SIGNAL, &action, NULL) < 0)
+		panic("Darwin: unable to install IPI handler: %d", errno);
+	sigemptyset(&unblock);
+	sigaddset(&unblock, DARWIN_IPI_SIGNAL);
+	if (pthread_sigmask(SIG_UNBLOCK, &unblock, NULL) != 0)
+		panic("Darwin: unable to unblock IPI wake signal");
+	darwin_set_current_cpu(0);
+}
+
+void os_idle_prepare(void)
+{
+	darwin_ipi_poll();
+}
+
+int os_futex_wait(void *address, unsigned int value)
+{
+	int stopping;
+
+	/* A CPU parked here before it is brought up, or after it went offline,
+	 * reaches no IPI boundary.  Shutdown wakes it here instead, and its
+	 * carrier retires like one that stopped at a boundary.
+	 */
+	pthread_mutex_lock(&futex_lock);
+	while (!(stopping = darwin_task_shutdown_requested()) &&
+	       __atomic_load_n((unsigned int *)address, __ATOMIC_ACQUIRE) == value)
+		pthread_cond_wait(&futex_condition, &futex_lock);
+	pthread_mutex_unlock(&futex_lock);
+	if (stopping && __atomic_load_n(&current_cpu_key_ready, __ATOMIC_ACQUIRE) &&
+	    pthread_getspecific(current_cpu_key) != NULL)
+		darwin_exit_cpu_carrier();
+	return 0;
+}
+
+int os_futex_wake(void *address)
+{
+	(void)address;
+	pthread_mutex_lock(&futex_lock);
+	pthread_cond_broadcast(&futex_condition);
+	pthread_mutex_unlock(&futex_lock);
+	return 0;
+}
