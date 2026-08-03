@@ -8,15 +8,18 @@
 #include <linux/suspend.h>
 #include <linux/err.h>
 #include <linux/rtc.h>
+#include <init.h>
 #include <kern_util.h>
 #include <irq_kern.h>
 #include <os.h>
 #include "rtc.h"
 
 static time64_t uml_rtc_alarm_time;
+static time64_t uml_rtc_offset;
 static bool uml_rtc_alarm_enabled;
 static struct rtc_device *uml_rtc;
-static int uml_rtc_irq_fd, uml_rtc_irq;
+static int uml_rtc_irq_fd = -1, uml_rtc_irq = -1;
+static bool uml_rtc_started;
 
 #ifdef CONFIG_UML_TIME_TRAVEL_SUPPORT
 
@@ -36,7 +39,18 @@ static int uml_rtc_read_time(struct device *dev, struct rtc_time *tm)
 
 	/* Use this to get correct time in time-travel mode */
 	read_persistent_clock64(&ts);
-	rtc_time64_to_tm(timespec64_to_ktime(ts) / NSEC_PER_SEC, tm);
+	rtc_time64_to_tm(timespec64_to_ktime(ts) / NSEC_PER_SEC +
+			 READ_ONCE(uml_rtc_offset), tm);
+
+	return 0;
+}
+
+static int uml_rtc_set_time(struct device *dev, struct rtc_time *tm)
+{
+	struct timespec64 ts;
+
+	read_persistent_clock64(&ts);
+	WRITE_ONCE(uml_rtc_offset, rtc_tm_to_time64(tm) - ts.tv_sec);
 
 	return 0;
 }
@@ -60,7 +74,8 @@ static int uml_rtc_alarm_irq_enable(struct device *dev, unsigned int enable)
 	uml_rtc_alarm_enabled = enable;
 
 	read_persistent_clock64(&ts);
-	secs = uml_rtc_alarm_time - ts.tv_sec;
+	secs = uml_rtc_alarm_time -
+		(ts.tv_sec + READ_ONCE(uml_rtc_offset));
 
 	if (time_travel_mode == TT_MODE_OFF) {
 		if (!enable) {
@@ -93,6 +108,7 @@ static int uml_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 
 static const struct rtc_class_ops uml_rtc_ops = {
 	.read_time = uml_rtc_read_time,
+	.set_time = uml_rtc_set_time,
 	.read_alarm = uml_rtc_read_alarm,
 	.alarm_irq_enable = uml_rtc_alarm_irq_enable,
 	.set_alarm = uml_rtc_set_alarm,
@@ -134,14 +150,22 @@ static int uml_rtc_setup(void)
 	irq_set_irq_wake(err, 1);
 
 	uml_rtc_irq = err;
+	uml_rtc_started = true;
 	return 0;
 }
 
 static void uml_rtc_cleanup(void)
 {
+	if (!uml_rtc_started)
+		return;
+	uml_rtc_started = false;
 	um_free_irq(uml_rtc_irq, NULL);
+	uml_rtc_irq = -1;
+	uml_rtc_irq_fd = -1;
 	uml_rtc_stop(time_travel_mode != TT_MODE_OFF);
 }
+
+__uml_exitcall(uml_rtc_cleanup);
 
 static int uml_rtc_probe(struct platform_device *pdev)
 {

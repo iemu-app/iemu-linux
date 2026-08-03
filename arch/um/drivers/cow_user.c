@@ -11,7 +11,11 @@
 #include <errno.h>
 #include <string.h>
 #include <arpa/inet.h>
+#ifdef __APPLE__
+#include <sys/endian.h>
+#else
 #include <endian.h>
+#endif
 #include "cow.h"
 #include "cow_sys.h"
 

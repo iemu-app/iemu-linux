@@ -7,7 +7,13 @@
 #define __CHAN_USER_H__
 
 #include <init.h>
+#ifdef __UM_HOST__
+#include <stddef.h>
+#include <stdint.h>
+typedef uint8_t __u8;
+#else
 #include <linux/types.h>
+#endif
 
 struct chan_opts {
 	void (*const announce)(char *dev_name, int dev);

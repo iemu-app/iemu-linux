@@ -21,6 +21,7 @@
  * Based on Virtio MMIO driver by Pawel Moll, copyright 2011-2014, ARM Ltd.
  */
 #include <linux/module.h>
+#include <linux/dma-mapping.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
@@ -424,8 +425,8 @@ static irqreturn_t vu_req_read_message(struct virtio_uml_device *vu_dev,
 			vhost_user_reply(vu_dev, &msg.msg, response);
 		irq_rc = IRQ_HANDLED;
 	}
-	/* mask EAGAIN as we try non-blocking read until socket is empty */
-	vu_dev->recv_rc = (rc == -EAGAIN) ? 0 : rc;
+	/* Mask the host's would-block errno after draining the nonblocking fd. */
+	vu_dev->recv_rc = os_error_is_would_block(rc) ? 0 : rc;
 	return irq_rc;
 }
 
@@ -434,8 +435,16 @@ static irqreturn_t vu_req_interrupt(int irq, void *data)
 	struct virtio_uml_device *vu_dev = data;
 	irqreturn_t ret = IRQ_HANDLED;
 
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Darwin has no time-travel comm-handler dispatcher.  Its request fd is
+	 * registered as a normal SIGIO source below, so always drain it here.
+	 */
+	ret = vu_req_read_message(vu_dev, NULL);
+#else
 	if (!um_irq_timetravel_handler_used())
 		ret = vu_req_read_message(vu_dev, NULL);
+#endif
 
 	if (vu_dev->recv_rc) {
 		vhost_user_check_reset(vu_dev, vu_dev->recv_rc);
@@ -455,11 +464,13 @@ static irqreturn_t vu_req_interrupt(int irq, void *data)
 	return ret;
 }
 
+#ifndef UML_HOST_DARWIN
 static void vu_req_interrupt_comm_handler(int irq, int fd, void *data,
 					  struct time_travel_event *ev)
 {
 	vu_req_read_message(data, ev);
 }
+#endif
 
 static int vhost_user_init_slave_req(struct virtio_uml_device *vu_dev)
 {
@@ -471,10 +482,16 @@ static int vhost_user_init_slave_req(struct virtio_uml_device *vu_dev)
 		return rc;
 	vu_dev->req_fd = req_fds[0];
 
+#ifdef UML_HOST_DARWIN
+	rc = um_request_irq(UM_IRQ_ALLOC, vu_dev->req_fd, IRQ_READ,
+			    vu_req_interrupt, IRQF_SHARED,
+			    vu_dev->pdev->name, vu_dev);
+#else
 	rc = um_request_irq_tt(UM_IRQ_ALLOC, vu_dev->req_fd, IRQ_READ,
 			       vu_req_interrupt, IRQF_SHARED,
 			       vu_dev->pdev->name, vu_dev,
 			       vu_req_interrupt_comm_handler);
+#endif
 	if (rc < 0)
 		goto err_close;
 
@@ -825,7 +842,7 @@ static irqreturn_t vu_interrupt(int irq, void *opaque)
 		if (rc == sizeof(n))
 			ret |= vring_interrupt(irq, vq);
 	} while (rc == sizeof(n) || rc == -EINTR);
-	WARN(rc != -EAGAIN, "read returned %d\n", rc);
+	WARN(!os_error_is_would_block(rc), "read returned %d\n", rc);
 	return ret;
 }
 
@@ -911,16 +928,12 @@ static int vu_setup_vq_call_fd(struct virtio_uml_device *vu_dev,
 	int call_fds[2];
 	int rc, irq;
 
-	/* no call FD needed/desired in this case */
-	if (vu_dev->protocol_features &
-			BIT_ULL(VHOST_USER_PROTOCOL_F_INBAND_NOTIFICATIONS) &&
-	    vu_dev->protocol_features &
-			BIT_ULL(VHOST_USER_PROTOCOL_F_SLAVE_REQ)) {
-		info->call_fd = -1;
-		return 0;
-	}
-
-	/* Use a pipe for call fd, since SIGIO is not supported for eventfd */
+	/*
+	 * Always retain a call descriptor, even when in-band notifications are
+	 * negotiated. Darwin has no eventfd and its time-travel backend-request
+	 * IRQ path is not suitable for normal queue completions; the socketpair
+	 * uses the regular UML IRQ path on every host.
+	 */
 	rc = os_pipe(call_fds, true, true);
 	if (rc < 0)
 		return rc;

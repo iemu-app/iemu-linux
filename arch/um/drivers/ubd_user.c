@@ -16,9 +16,6 @@
 #include <sys/socket.h>
 #include <sys/mman.h>
 #include <sys/param.h>
-#include <endian.h>
-#include <byteswap.h>
-
 #include "ubd.h"
 #include <os.h>
 #include <poll.h>
@@ -75,4 +72,3 @@ int ubd_write_poll(int timeout)
 	kernel_pollfd.events = POLLOUT;
 	return poll(&kernel_pollfd, 1, timeout);
 }
-
