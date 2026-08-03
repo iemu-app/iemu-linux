@@ -2,6 +2,13 @@
 #ifndef _ASM_UM_XOR_H
 #define _ASM_UM_XOR_H
 
+#ifdef CONFIG_UML_ARM64
+
+#include <asm-generic/xor.h>
+
+#else
+
+
 #ifdef CONFIG_64BIT
 #undef CONFIG_X86_32
 #define TT_CPU_INF_XOR_DEFAULT (AVX_SELECT(&xor_block_sse_pf64))
@@ -20,5 +27,7 @@
 #define XOR_SELECT_TEMPLATE(x)	\
 	(time_travel_mode == TT_MODE_INFCPU ? TT_CPU_INF_XOR_DEFAULT : x)
 #endif
+
+#endif /* CONFIG_UML_ARM64 */
 
 #endif

@@ -1,0 +1,26 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+#ifndef __UM_MM_HOOKS_H
+#define __UM_MM_HOOKS_H
+
+#ifdef UML_HOST_DARWIN
+struct mm_struct;
+struct vm_area_struct;
+
+static inline int arch_dup_mmap(struct mm_struct *oldmm,
+				struct mm_struct *mm)
+{
+	return 0;
+}
+
+void arch_exit_mmap(struct mm_struct *mm);
+
+static inline bool arch_vma_access_permitted(struct vm_area_struct *vma,
+		bool write, bool execute, bool foreign)
+{
+	return true;
+}
+#else
+#include <asm-generic/mm_hooks.h>
+#endif
+
+#endif

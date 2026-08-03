@@ -18,6 +18,8 @@ else
 endif
 
 ARCH_DIR := arch/um
+UML_HOST_OS ?= $(shell uname -s)
+export UML_HOST_OS
 # We require bash because the vmlinux link and loader script cpp use bash
 # features.
 SHELL := bash
@@ -73,8 +75,10 @@ USER_CFLAGS = $(patsubst $(KERNEL_DEFINES),,$(patsubst -I%,,$(KBUILD_CFLAGS))) \
 		-include $(srctree)/include/linux/compiler-version.h \
 		-include $(srctree)/include/linux/kconfig.h
 
-#This will adjust *FLAGS accordingly to the platform.
-include $(srctree)/$(ARCH_DIR)/Makefile-os-Linux
+# This adjusts flags for the host operating system.  Upstream UML only has a
+# Linux host backend; the Darwin backend deliberately keeps that selection
+# explicit so Linux builds remain unchanged.
+include $(srctree)/$(ARCH_DIR)/Makefile-os-$(UML_HOST_OS)
 
 KBUILD_CPPFLAGS += -I$(srctree)/$(HOST_DIR)/include \
 		   -I$(srctree)/$(HOST_DIR)/include/uapi \
@@ -128,7 +132,13 @@ export LDS_ELF_ARCH   := $(ELF_ARCH)
 export LDS_ELF_FORMAT := $(ELF_FORMAT)
 
 # The wrappers will select whether using "malloc" or the kernel allocator.
+# Darwin host objects live in the embedded ELF and use libSystem allocation;
+# wrapping them would require crossing the ELF/Mach-O ABI with variadic state.
+ifeq ($(UML_HOST_OS),Darwin)
+LINK_WRAPS :=
+else
 LINK_WRAPS = -Wl,--wrap,malloc -Wl,--wrap,free -Wl,--wrap,calloc
+endif
 
 # Avoid binutils 2.39+ warnings by marking the stack non-executable and
 # ignorning warnings for the kallsyms sections.

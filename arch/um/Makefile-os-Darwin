@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0
+
+# Kernel objects remain normal AArch64 ELF.  Host-facing objects use the
+# Darwin SDK ABI while retaining ELF so the regular Linux linker script and
+# kallsyms passes continue to work.  The project-root Mach-O launcher loads
+# the resulting ET_DYN image and resolves its libSystem imports.
+DARWIN_SDKROOT ?= $(shell xcrun --sdk macosx --show-sdk-path)
+
+DARWIN_ABI_FLAGS := --target=aarch64-unknown-linux-gnu \
+	-ffixed-x18 \
+	-D__APPLE__ -D__MACH__ -D__arm64__ -D__arm64 \
+	-U__linux__ -isysroot $(DARWIN_SDKROOT) \
+	-isystem $(DARWIN_SDKROOT)/usr/include
+
+USER_CFLAGS += $(DARWIN_ABI_FLAGS) -D_DARWIN_C_SOURCE
+USER_CFLAGS += -idirafter $(objtree)/arch/arm64/include/generated/uapi \
+	-idirafter $(srctree)/arch/arm64/include/uapi \
+	-idirafter $(srctree)/include/uapi
+KBUILD_CFLAGS += -ffixed-x18 -DUML_HOST_DARWIN
+KBUILD_CPPFLAGS += -DUML_HOST_DARWIN
+DEV_NULL_PATH = \"/dev/null\"
+UML_LDLIBS :=
+
+export DARWIN_SDKROOT DARWIN_ABI_FLAGS UML_LDLIBS

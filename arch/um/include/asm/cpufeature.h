@@ -2,6 +2,26 @@
 #ifndef _ASM_UM_CPUFEATURE_H
 #define _ASM_UM_CPUFEATURE_H
 
+#ifdef CONFIG_UML_ARM64
+
+#include <asm/processor.h>
+#include <linux/bitops.h>
+
+/* UML/arm64 does not use x86 alternatives or static-key patching. */
+#define X86_FEATURE_FPU 0
+
+extern const char * const x86_cap_flags[NCAPINTS * 32];
+
+#define cpu_has(c, bit) \
+	test_bit((bit), (unsigned long *)((c)->x86_capability))
+#define this_cpu_has(bit) 0
+#define cpu_feature_enabled(bit) 0
+#define boot_cpu_has(bit) cpu_has(&boot_cpu_data, (bit))
+#define set_cpu_cap(c, bit) \
+	set_bit((bit), (unsigned long *)((c)->x86_capability))
+
+#else
+
 #include <asm/processor.h>
 
 #if defined(__KERNEL__) && !defined(__ASSEMBLER__)
@@ -138,4 +158,5 @@ t_no:
 					boot_cpu_data.x86_model
 
 #endif /* defined(__KERNEL__) && !defined(__ASSEMBLER__) */
+#endif /* CONFIG_UML_ARM64 */
 #endif /* _ASM_UM_CPUFEATURE_H */

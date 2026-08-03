@@ -14,6 +14,29 @@
 #include <asm/unistd.h>
 #include <asm/delay.h>
 
+/*
+ * A port whose first argument register is also its return register (arm64's
+ * x0) defines these in sysdep/ptrace.h, so that the register holds the
+ * argument for as long as the task is stopped at the system call's entry:
+ * a tracer reads it there, and what it writes there is what the call gets.
+ *
+ *   UPT_SYSCALL_PRESET_ENOSYS(r)	whether the return register holds
+ *					-ENOSYS until the call sets it, as it
+ *					does on x86 (the default)
+ *   UPT_SYSCALL_REPORT_ENOSYS(r, nr)	whether a number the kernel has no
+ *					call for returns -ENOSYS here, because
+ *					nothing preset it (the default is no)
+ *
+ * The number -1 is the one a tracer or seccomp sets to skip a call and leave
+ * the return register as it is, so such a port presets it for -1 alone.
+ */
+#ifndef UPT_SYSCALL_PRESET_ENOSYS
+#define UPT_SYSCALL_PRESET_ENOSYS(r) 1
+#endif
+#ifndef UPT_SYSCALL_REPORT_ENOSYS
+#define UPT_SYSCALL_REPORT_ENOSYS(r, nr) 0
+#endif
+
 void handle_syscall(struct uml_pt_regs *r)
 {
 	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
@@ -21,7 +44,8 @@ void handle_syscall(struct uml_pt_regs *r)
 
 	/* Initialize the syscall number and default return value. */
 	UPT_SYSCALL_NR(r) = PT_SYSCALL_NR(r->gp);
-	PT_REGS_SET_SYSCALL_RETURN(regs, -ENOSYS);
+	if (UPT_SYSCALL_PRESET_ENOSYS(r))
+		PT_REGS_SET_SYSCALL_RETURN(regs, -ENOSYS);
 
 	if (syscall_trace_enter(regs))
 		goto out;
@@ -67,6 +91,8 @@ void handle_syscall(struct uml_pt_regs *r)
 			um_udelay(1);
 			schedule();
 		}
+	} else if (UPT_SYSCALL_REPORT_ENOSYS(r, syscall)) {
+		PT_REGS_SET_SYSCALL_RETURN(regs, -ENOSYS);
 	}
 
 out:

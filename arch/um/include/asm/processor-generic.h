@@ -64,7 +64,17 @@ extern unsigned long stacksizelim;
 /* This decides where the kernel will search for a free chunk of vm
  * space during mmap's.
  */
+#ifdef UML_HOST_DARWIN
+/*
+ * Every arm64 Mach-O process has a mandatory __PAGEZERO mapping covering
+ * the low 4 GiB.  Keep Linux ET_DYN interpreters and anonymous mappings
+ * above that host reservation.  Linux still owns the guest virtual address
+ * space; the Darwin shadow-MMU maps these addresses into this process.
+ */
+#define TASK_UNMAPPED_BASE	(0x100000000000UL)
+#else
 #define TASK_UNMAPPED_BASE	(0x40000000)
+#endif
 
 extern void start_thread(struct pt_regs *regs, unsigned long entry, 
 			 unsigned long stack);

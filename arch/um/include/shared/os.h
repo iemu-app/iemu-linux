@@ -149,6 +149,7 @@ extern int os_seek_file(int fd, unsigned long long offset);
 extern int os_open_file(const char *file, struct openflags flags, int mode);
 extern int os_read_file(int fd, void *buf, int len);
 extern int os_write_file(int fd, const void *buf, int count);
+extern int os_error_is_would_block(int error);
 extern int os_sync_file(int fd);
 extern int os_file_size(const char *file, unsigned long long *size_out);
 extern int os_pread_file(int fd, void *buf, int len, unsigned long long offset);
@@ -216,6 +217,9 @@ extern int can_drop_memory(void);
 
 void os_set_pdeathsig(void);
 
+int os_futex_wait(void *uaddr, unsigned int val);
+int os_futex_wake(void *uaddr);
+
 /* execvp.c */
 extern int execvp_noalloc(char *buf, const char *file, char *const argv[]);
 /* helper.c */
@@ -243,6 +247,7 @@ extern void send_sigio_to_self(void);
 extern int change_sig(int signal, int on);
 extern void block_signals(void);
 extern void unblock_signals(void);
+extern int um_get_signals(void);
 extern int um_set_signals(int enable);
 extern int um_set_signals_trace(int enable);
 extern void deliver_alarm(void);
@@ -253,6 +258,34 @@ extern void mark_sigio_pending(void);
 
 /* util.c */
 extern void stack_protections(unsigned long address);
+#ifdef UML_HOST_DARWIN
+extern unsigned long os_current_thread_stack_top(void);
+extern int darwin_uml_vm_activate(unsigned long generation);
+extern int darwin_uml_vm_batch_begin(unsigned long generation);
+extern int darwin_uml_vm_batch_end(void);
+extern int darwin_uml_vm_walker_lock(unsigned long generation);
+extern int darwin_uml_vm_walker_unlock(unsigned long generation);
+extern int darwin_uml_vm_destroy(unsigned long generation);
+extern int darwin_uml_vm_flush_generation(unsigned long generation);
+extern int darwin_uml_vm_unmap_generation(unsigned long generation,
+					  void *address,
+					  unsigned long length);
+extern int darwin_uml_vm_map_generation(unsigned long generation,
+					void *address, int fd,
+					unsigned long long offset,
+					unsigned long length,
+					int protection, int guest_code,
+					int guest_writable);
+extern int darwin_uml_vm_sync_to_backing(unsigned long address);
+extern int darwin_uml_vm_sync_from_backing(unsigned long address);
+extern int darwin_uml_vm_sync_from_buffer(unsigned long address,
+					  const void *buffer,
+					  unsigned long length);
+extern int darwin_uml_vm_mapping_matches(unsigned long address, int fd,
+					 unsigned long long offset);
+extern int darwin_uml_vm_rebind(unsigned long address, int fd,
+					unsigned long long offset);
+#endif
 extern int raw(int fd);
 extern void setup_machinename(char *machine_out);
 extern void setup_hostinfo(char *buf, int len);
@@ -266,11 +299,18 @@ extern void os_warn(const char *fmt, ...)
 	__attribute__ ((format (printf, 1, 2)));
 
 /* time.c */
+void os_idle_prepare(void);
 extern void os_idle_sleep(void);
+#ifdef UML_HOST_DARWIN
+extern void darwin_enable_cooperative_timers(void);
+extern void darwin_timer_enable_cooperative(void);
+extern void darwin_timer_poll(struct uml_pt_regs *registers);
+extern int darwin_timers_cooperative(void);
+#endif
 extern int os_timer_create(void);
-extern int os_timer_set_interval(unsigned long long nsecs);
-extern int os_timer_one_shot(unsigned long long nsecs);
-extern void os_timer_disable(void);
+extern int os_timer_set_interval(int cpu, unsigned long long nsecs);
+extern int os_timer_one_shot(int cpu, unsigned long long nsecs);
+extern void os_timer_disable(int cpu);
 extern long long os_persistent_clock_emulation(void);
 extern long long os_nsecs(void);
 
@@ -290,6 +330,9 @@ extern int start_userspace(struct mm_id *mm_id);
 extern void userspace(struct uml_pt_regs *regs);
 extern void new_thread(void *stack, jmp_buf *buf, void (*handler)(void));
 extern void switch_threads(jmp_buf *me, jmp_buf *you);
+#ifdef UML_HOST_DARWIN
+extern void switch_threads_dead(jmp_buf *me, jmp_buf *you, int me_dead);
+#endif
 extern int start_idle_thread(void *stack, jmp_buf *switch_buf);
 extern void initial_thread_cb_skas(void (*proc)(void *),
 				 void *arg);
@@ -327,7 +370,9 @@ extern int __ignore_sigio_fd(int fd);
 /* tty.c */
 extern int get_pty(void);
 
+#ifndef UML_HOST_DARWIN
 long syscall(long number, ...);
+#endif
 
 /* irqflags tracing */
 extern void block_signals_trace(void);
@@ -337,5 +382,23 @@ extern void um_trace_signals_off(void);
 
 /* time-travel */
 extern void deliver_time_travel_irqs(void);
+
+/* smp.c */
+#if IS_ENABLED(CONFIG_SMP)
+void os_init_smp(void);
+int os_start_cpu_thread(int cpu);
+void os_start_secondary(void *arg, jmp_buf *switch_buf);
+#ifdef UML_HOST_DARWIN
+void __attribute__((noreturn)) os_restart_secondary(void *stack,
+						     jmp_buf *switch_buf);
+#endif
+int os_send_ipi(int cpu, int vector);
+void os_local_ipi_enable(void);
+void os_local_ipi_disable(void);
+#else
+static inline void os_local_ipi_enable(void) { }
+static inline void os_local_ipi_disable(void) { }
+#endif
+int os_num_processors(void);
 
 #endif
