@@ -1233,6 +1233,16 @@ static int virtio_uml_probe(struct platform_device *pdev)
 	if (!vu_dev)
 		return -ENOMEM;
 
+	/*
+	 * Vhost-user transports guest physical addresses as 64-bit values and
+	 * maps the complete UML memory table in the userspace backend.  The
+	 * default platform-device mask is only 32 bits, which rejects valid
+	 * virtio-gpu backing pages once memory pressure moves them above 4 GiB.
+	 */
+	rc = dma_coerce_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
+	if (rc)
+		goto error_free;
+
 	vu_dev->pdata = pdata;
 	vu_dev->vdev.dev.parent = &pdev->dev;
 	vu_dev->vdev.dev.release = virtio_uml_release_dev;
