@@ -65,6 +65,9 @@ KBUILD_CFLAGS += $(CFLAGS) $(CFLAGS-y) -D__arch_um__ \
 	-D__close_range=kernel__close_range
 
 KBUILD_RUSTFLAGS += -Crelocation-model=pie
+ifeq ($(HEADER_ARCH),arm64)
+KBUILD_RUSTFLAGS += --target=aarch64-unknown-none-softfloat -Zfixed-x18
+endif
 
 KBUILD_AFLAGS += $(ARCH_INCLUDE)
 
