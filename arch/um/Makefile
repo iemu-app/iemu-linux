@@ -118,6 +118,9 @@ archheaders:
 
 archprepare:
 	$(Q)$(MAKE) $(build)=$(HOST_DIR)/um include/generated/user_constants.h
+ifeq ($(HEADER_ARCH),arm64)
+	$(Q)$(MAKE) $(build)=$(HOST_DIR)/tools kapi
+endif
 
 LINK-$(CONFIG_LD_SCRIPT_STATIC) += -static
 LINK-$(CONFIG_LD_SCRIPT_DYN) += -no-pie
