@@ -7,6 +7,7 @@
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/pfn.h>
+#include <linux/spinlock.h>
 #include <asm/page.h>
 #include <asm/sections.h>
 #include <as-layout.h>
@@ -17,6 +18,250 @@
 #include <os.h>
 
 static int physmem_fd = -1;
+
+#ifdef UML_HOST_DARWIN
+#define UML_VHOST_USER_SHMEM_MAX_MAPS \
+	(UML_VHOST_USER_SHMEM_SIZE / UML_VHOST_USER_SHMEM_ALIGNMENT)
+#define UML_VHOST_USER_SHMEM_MAP_RW	1
+
+struct uml_vhost_user_shmem_mapping {
+	void *owner;
+	unsigned long long fd_offset;
+	unsigned long long shm_offset;
+	unsigned long long length;
+	int fd;
+	bool mapped;
+};
+
+static DEFINE_RAW_SPINLOCK(uml_vhost_user_shmem_lock);
+static struct uml_vhost_user_shmem_mapping
+	uml_vhost_user_shmem_mappings[UML_VHOST_USER_SHMEM_MAX_MAPS];
+/* Zero means free; otherwise the page names its mapping's first page plus one. */
+static unsigned int uml_vhost_user_shmem_pages[UML_VHOST_USER_SHMEM_MAX_MAPS];
+static void *uml_vhost_user_shmem_owner;
+static unsigned long uml_vhost_user_shmem_phys;
+static bool uml_vhost_user_shmem_reserved;
+static bool uml_vhost_user_shmem_revoking;
+
+void uml_vhost_user_shmem_reserve(void)
+{
+	if (uml_vhost_user_shmem_reserved)
+		return;
+
+	/* One leading alignment gap and one trailing guard bound the aperture. */
+	iomem_size += UML_VHOST_USER_SHMEM_RESERVATION_SIZE;
+	uml_vhost_user_shmem_reserved = true;
+}
+
+int uml_vhost_user_shmem_claim(void *owner, unsigned long long size,
+			       unsigned long long *phys_out,
+			       unsigned long long *size_out)
+{
+	unsigned long flags;
+	unsigned long virt;
+	int ret = 0;
+
+	if (!owner || !phys_out || !size_out ||
+	    !uml_vhost_user_shmem_reserved || size != UML_VHOST_USER_SHMEM_SIZE)
+		return -EINVAL;
+
+	virt = ALIGN(high_physmem + PAGE_SIZE,
+		     UML_VHOST_USER_SHMEM_ALIGNMENT);
+	if (virt < high_physmem || virt > end_iomem ||
+	    end_iomem - virt < UML_VHOST_USER_SHMEM_SIZE)
+		return -ERANGE;
+
+	raw_spin_lock_irqsave(&uml_vhost_user_shmem_lock, flags);
+	if (uml_vhost_user_shmem_revoking ||
+	    (uml_vhost_user_shmem_owner &&
+	     uml_vhost_user_shmem_owner != owner)) {
+		ret = -EBUSY;
+	} else {
+		uml_vhost_user_shmem_owner = owner;
+		uml_vhost_user_shmem_phys = __pa(virt);
+		*phys_out = uml_vhost_user_shmem_phys;
+		*size_out = UML_VHOST_USER_SHMEM_SIZE;
+	}
+	raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+	return ret;
+}
+
+int uml_vhost_user_shmem_map(void *owner, int fd,
+			     unsigned long long fd_offset,
+			     unsigned long long shm_offset,
+			     unsigned long long length,
+			     unsigned long long flags)
+{
+	struct uml_stat stat;
+	struct uml_vhost_user_shmem_mapping *mapping;
+	unsigned long irq_flags;
+	unsigned int first, count, i;
+	int ret = 0;
+
+	if (!owner || fd < 0 || !length ||
+	    flags != UML_VHOST_USER_SHMEM_MAP_RW ||
+	    ((fd_offset | shm_offset | length) &
+	     (UML_VHOST_USER_SHMEM_ALIGNMENT - 1)))
+		return -EINVAL;
+	if (fd_offset > U64_MAX - length || shm_offset > U64_MAX - length ||
+	    shm_offset + length > UML_VHOST_USER_SHMEM_SIZE)
+		return -ERANGE;
+	if (os_stat_fd(fd, &stat) || fd_offset + length > stat.ust_size)
+		return -EINVAL;
+	first = shm_offset / UML_VHOST_USER_SHMEM_ALIGNMENT;
+	count = length / UML_VHOST_USER_SHMEM_ALIGNMENT;
+
+	raw_spin_lock_irqsave(&uml_vhost_user_shmem_lock, irq_flags);
+	if (uml_vhost_user_shmem_owner != owner) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	if (uml_vhost_user_shmem_revoking) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	for (i = first; i < first + count; i++) {
+		if (uml_vhost_user_shmem_pages[i]) {
+			ret = -EEXIST;
+			goto out_unlock;
+		}
+	}
+	mapping = &uml_vhost_user_shmem_mappings[first];
+	*mapping = (struct uml_vhost_user_shmem_mapping) {
+		.owner = owner,
+		.fd_offset = fd_offset,
+		.shm_offset = shm_offset,
+		.length = length,
+		.fd = fd,
+		.mapped = true,
+	};
+	for (i = first; i < first + count; i++)
+		uml_vhost_user_shmem_pages[i] = first + 1;
+
+out_unlock:
+	raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, irq_flags);
+	return ret;
+}
+
+int uml_vhost_user_shmem_unmap(void *owner,
+			       unsigned long long shm_offset,
+			       unsigned long long length)
+{
+	struct uml_vhost_user_shmem_mapping *mapping;
+	unsigned long flags;
+	unsigned int first, count, i;
+	int fd = -1;
+
+	if (!owner || !length ||
+	    ((shm_offset | length) & (UML_VHOST_USER_SHMEM_ALIGNMENT - 1)) ||
+	    shm_offset > U64_MAX - length ||
+	    shm_offset + length > UML_VHOST_USER_SHMEM_SIZE)
+		return -EINVAL;
+	first = shm_offset / UML_VHOST_USER_SHMEM_ALIGNMENT;
+	count = length / UML_VHOST_USER_SHMEM_ALIGNMENT;
+
+	raw_spin_lock_irqsave(&uml_vhost_user_shmem_lock, flags);
+	if (uml_vhost_user_shmem_owner != owner || uml_vhost_user_shmem_revoking)
+		goto out_unlock;
+	mapping = &uml_vhost_user_shmem_mappings[first];
+	if (!mapping->mapped || mapping->owner != owner ||
+	    mapping->shm_offset != shm_offset || mapping->length != length)
+		goto out_unlock;
+	fd = mapping->fd;
+	for (i = first; i < first + count; i++)
+		uml_vhost_user_shmem_pages[i] = 0;
+	*mapping = (struct uml_vhost_user_shmem_mapping) {};
+
+out_unlock:
+	raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+	if (fd < 0)
+		return -ENOENT;
+	os_close_file(fd);
+	return 0;
+}
+
+static void uml_vhost_user_shmem_revoke(void *owner, bool release)
+{
+	int fds[64];
+	unsigned long flags;
+	unsigned int first, i, count;
+
+	raw_spin_lock_irqsave(&uml_vhost_user_shmem_lock, flags);
+	if (uml_vhost_user_shmem_owner != owner) {
+		raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+		return;
+	}
+	if (release)
+		uml_vhost_user_shmem_owner = NULL;
+	if (uml_vhost_user_shmem_revoking) {
+		raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+		return;
+	}
+	uml_vhost_user_shmem_revoking = true;
+	memset(uml_vhost_user_shmem_pages, 0, sizeof(uml_vhost_user_shmem_pages));
+	raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+
+	/* Keep the stack bounded and close host descriptors outside the raw lock. */
+	for (first = 0; first < UML_VHOST_USER_SHMEM_MAX_MAPS;
+	     first += ARRAY_SIZE(fds)) {
+		count = 0;
+		raw_spin_lock_irqsave(&uml_vhost_user_shmem_lock, flags);
+		for (i = first; i < first + ARRAY_SIZE(fds) &&
+		     i < UML_VHOST_USER_SHMEM_MAX_MAPS; i++) {
+			struct uml_vhost_user_shmem_mapping *mapping =
+				&uml_vhost_user_shmem_mappings[i];
+
+			if (!mapping->mapped || mapping->owner != owner)
+				continue;
+			fds[count++] = mapping->fd;
+			*mapping = (struct uml_vhost_user_shmem_mapping) {};
+		}
+		raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+		for (i = 0; i < count; i++)
+			os_close_file(fds[i]);
+	}
+	raw_spin_lock_irqsave(&uml_vhost_user_shmem_lock, flags);
+	uml_vhost_user_shmem_revoking = false;
+	raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+}
+
+void uml_vhost_user_shmem_reset(void *owner)
+{
+	uml_vhost_user_shmem_revoke(owner, false);
+}
+
+void uml_vhost_user_shmem_release(void *owner)
+{
+	uml_vhost_user_shmem_revoke(owner, true);
+}
+
+static int uml_vhost_user_shmem_phys_mapping(
+	unsigned long phys, unsigned long long *offset_out)
+{
+	struct uml_vhost_user_shmem_mapping *mapping;
+	unsigned long long offset;
+	unsigned long flags;
+	unsigned int index;
+	int fd = -1;
+
+	raw_spin_lock_irqsave(&uml_vhost_user_shmem_lock, flags);
+	if (uml_vhost_user_shmem_revoking || phys < uml_vhost_user_shmem_phys)
+		goto out_unlock;
+	offset = phys - uml_vhost_user_shmem_phys;
+	if (offset >= UML_VHOST_USER_SHMEM_SIZE)
+		goto out_unlock;
+	index = uml_vhost_user_shmem_pages[offset / UML_VHOST_USER_SHMEM_ALIGNMENT];
+	if (!index)
+		goto out_unlock;
+	mapping = &uml_vhost_user_shmem_mappings[index - 1];
+	fd = mapping->fd;
+	*offset_out = mapping->fd_offset + offset - mapping->shm_offset;
+
+out_unlock:
+	raw_spin_unlock_irqrestore(&uml_vhost_user_shmem_lock, flags);
+	return fd;
+}
+#endif
 
 /* Changed during early boot */
 unsigned long high_physmem;
@@ -117,6 +362,10 @@ int phys_mapping(unsigned long phys, unsigned long long *offset_out)
 			}
 			region = region->next;
 		}
+#ifdef UML_HOST_DARWIN
+		if (fd < 0)
+			fd = uml_vhost_user_shmem_phys_mapping(phys, offset_out);
+#endif
 	}
 
 	return fd;
