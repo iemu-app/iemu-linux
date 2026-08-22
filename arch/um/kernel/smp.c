@@ -18,6 +18,7 @@
 #include <linux/cpuhotplug.h>
 #include <linux/context_tracking_irq.h>
 #include <linux/hardirq.h>
+#include <linux/irq_work.h>
 #include <linux/smp.h>
 #include <linux/smp-internal.h>
 #include <init.h>
@@ -31,7 +32,27 @@ enum {
 	UML_IPI_CALL_SINGLE,
 	UML_IPI_CALL,
 	UML_IPI_STOP,
+	UML_IPI_IRQ_WORK,
 };
+
+#ifdef CONFIG_IRQ_WORK
+/*
+ * UML has no asynchronous self-interrupt, so the generic weak stub leaves
+ * queued work waiting for the next timer tick.  That is not merely slow, it is
+ * a correctness problem for callers that expect the raise to be serviced before
+ * their next allocation: bpf_mem_alloc prefills exactly one element per CPU
+ * once the unit size exceeds 256 bytes and refills the rest from irq_work, so a
+ * tick-rate refill makes every burst of inserts into a non-preallocated BPF
+ * hash map fail with -ENOMEM after the first one.  Publish a local vector
+ * instead.  The IRQ-enabled boundary this carrier already reaches drains it
+ * long before the tick, while arch_irq_work_has_interrupt() stays false so the
+ * tick keeps its existing backstop drain of the raised list.
+ */
+void arch_irq_work_raise(void)
+{
+	os_raise_local_ipi(UML_IPI_IRQ_WORK);
+}
+#endif
 
 void arch_smp_send_reschedule(int cpu)
 {
@@ -92,6 +113,10 @@ static void ipi_handler(int vector, struct uml_pt_regs *regs)
 		set_cpu_online(cpu, false);
 		while (1)
 			pause();
+		break;
+
+	case UML_IPI_IRQ_WORK:
+		irq_work_run();
 		break;
 
 	default:

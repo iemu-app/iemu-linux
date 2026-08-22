@@ -24,6 +24,7 @@ void __attribute__((noreturn)) darwin_exit_cpu_carrier(void);
 void darwin_ipi_poll(void);
 int darwin_ipi_idle_fd(void);
 void darwin_ipi_idle_begin(void);
+int darwin_ipi_idle_pending(void);
 void darwin_ipi_idle_end(void);
 void darwin_ipi_idle_drain(void);
 unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence);
@@ -57,6 +58,7 @@ static inline void __attribute__((noreturn)) darwin_exit_cpu_carrier(void)
 static inline void darwin_ipi_poll(void) { }
 static inline int darwin_ipi_idle_fd(void) { return -1; }
 static inline void darwin_ipi_idle_begin(void) { }
+static inline int darwin_ipi_idle_pending(void) { return 0; }
 static inline void darwin_ipi_idle_end(void) { }
 static inline void darwin_ipi_idle_drain(void) { }
 static inline unsigned int darwin_ipi_guest_snapshot(

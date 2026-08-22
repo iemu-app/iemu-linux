@@ -194,6 +194,24 @@ static void drain_ipis(void)
 	um_set_signals(previous);
 }
 
+/*
+ * A self-directed vector needs neither the wake pipe nor a Darwin signal: the
+ * carrier publishing it is the carrier that will consume it, and it reaches an
+ * IRQ-enabled boundary on its own.  Publishing the pending bit alone therefore
+ * keeps this path safe to call with signals blocked.  It deliberately does not
+ * bump guest_ipi_sequences: a local vector is always raised from kernel code,
+ * never while this CPU executes a translated guest block, so forcing those
+ * blocks to exit would only cost hot-path work with nothing to deliver.
+ */
+void os_raise_local_ipi(int vector)
+{
+	int cpu = uml_curr_cpu();
+
+	if (cpu < 0 || cpu >= uml_ncpus || vector < 0 || vector >= 32)
+		return;
+	__atomic_fetch_or(&pending_ipis[cpu], 1U << vector, __ATOMIC_RELEASE);
+}
+
 void darwin_ipi_poll(void)
 {
 	int cpu;
@@ -238,6 +256,24 @@ int darwin_ipi_idle_fd(void)
 void darwin_ipi_idle_begin(void)
 {
 	__atomic_store_n(&ipi_idle_waiting[uml_curr_cpu()], 1, __ATOMIC_RELEASE);
+}
+
+/*
+ * os_send_ipi() writes the wake pipe only when it makes the pending mask
+ * non-zero, and sends no signal to a CPU it finds marked idle.  A bit which is
+ * already set when the idle wait starts therefore has no pipe edge behind it:
+ * os_raise_local_ipi() never writes one.  The tick's irq_work_tick() backstop
+ * can run work raised earlier in the same timer interrupt, which leaves the
+ * local bit set with nothing queued and so lets NO_HZ stop the tick.  Blocking
+ * on top of such a bit absorbs every later remote vector without a wake: a
+ * reschedule sent to this CPU then waits for an unrelated timer while its task
+ * stays runnable.  The idle path reads the mask after publishing the idle state
+ * and polls instead of blocking when anything is pending.
+ */
+int darwin_ipi_idle_pending(void)
+{
+	return __atomic_load_n(&pending_ipis[uml_curr_cpu()],
+			       __ATOMIC_ACQUIRE) != 0;
 }
 
 void darwin_ipi_idle_end(void)

@@ -398,6 +398,7 @@ void __attribute__((noreturn)) os_restart_secondary(void *stack,
 						     jmp_buf *switch_buf);
 #endif
 int os_send_ipi(int cpu, int vector);
+void os_raise_local_ipi(int vector);
 void os_local_ipi_enable(void);
 void os_local_ipi_disable(void);
 #else

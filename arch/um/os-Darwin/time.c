@@ -298,6 +298,14 @@ void os_idle_sleep(void)
 		if (deadline_fd > wake_fd)
 			wake_fd = deadline_fd;
 		darwin_ipi_idle_begin();
+		/* A vector pending here has no wake edge of its own; see
+		 * darwin_ipi_idle_pending().  Drain it below rather than sleep on it.
+		 */
+		if (darwin_ipi_idle_pending()) {
+			timeout.tv_sec = 0;
+			timeout.tv_nsec = 0;
+			timeout_pointer = &timeout;
+		}
 		(void)pselect(wake_fd >= 0 ? wake_fd + 1 : 0,
 			      wake_fd >= 0 ? &read_fds : NULL, NULL, NULL,
 			      timeout_pointer, &mask);
