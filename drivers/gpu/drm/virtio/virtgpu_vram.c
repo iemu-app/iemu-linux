@@ -2,6 +2,9 @@
 #include "virtgpu_drv.h"
 
 #include <linux/dma-mapping.h>
+#include <linux/sizes.h>
+
+#define VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT	SZ_16K
 
 static void virtio_gpu_vram_free(struct drm_gem_object *obj)
 {
@@ -153,8 +156,10 @@ static int virtio_gpu_vram_map(struct virtio_gpu_object *bo)
 		return -EINVAL;
 
 	spin_lock(&vgdev->host_visible_lock);
-	ret = drm_mm_insert_node(&vgdev->host_visible_mm, &vram->vram_node,
-				 bo->base.base.size);
+	ret = drm_mm_insert_node_generic(&vgdev->host_visible_mm,
+				 &vram->vram_node, bo->base.base.size,
+				 VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT, 0,
+				 DRM_MM_INSERT_BEST);
 	spin_unlock(&vgdev->host_visible_lock);
 
 	if (ret)
@@ -193,6 +198,10 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 	struct virtio_gpu_object_vram *vram;
 	int ret;
 
+	if (!params->size ||
+	    params->size > ULONG_MAX - (VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT - 1))
+		return -EINVAL;
+
 	vram = kzalloc(sizeof(*vram), GFP_KERNEL);
 	if (!vram)
 		return -ENOMEM;
@@ -200,7 +209,8 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 	obj = &vram->base.base.base;
 	obj->funcs = &virtio_gpu_vram_funcs;
 
-	params->size = PAGE_ALIGN(params->size);
+	params->size = ALIGN(params->size,
+			     VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT);
 	drm_gem_private_object_init(vgdev->ddev, obj, params->size);
 
 	/* Create fake offset */

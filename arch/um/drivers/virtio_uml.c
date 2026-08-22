@@ -22,9 +22,11 @@
  */
 #include <linux/module.h>
 #include <linux/dma-mapping.h>
+#include <linux/irq_work.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
 #include <linux/virtio_ring.h>
@@ -33,6 +35,7 @@
 #include <shared/as-layout.h>
 #include <irq_kern.h>
 #include <init.h>
+#include <mem.h>
 #include <os.h>
 #include "vhost_user.h"
 
@@ -54,18 +57,26 @@ struct virtio_uml_device {
 	struct virtio_uml_platform_data *pdata;
 
 	raw_spinlock_t sock_lock;
+	raw_spinlock_t req_lock;
 	int sock, req_fd, irq;
 	u64 features;
 	u64 protocol_features;
 	u64 max_vqs;
+	struct virtio_shm_region shmem_region;
 	u8 status;
 	u8 registered:1;
 	u8 suspended:1;
 	u8 no_vq_suspend:1;
+	u8 has_shmem_region:1;
 
-	u8 config_changed_irq:1;
+	/* Recorded under req_lock, taken and cleared by vu_req_interrupt() */
+	bool config_changed_irq;
 	uint64_t vq_irq_vq_map;
 	int recv_rc;
+#ifdef UML_HOST_DARWIN
+	/* Delivers what a reply wait recorded while serving backend requests */
+	struct irq_work req_irq_work;
+#endif
 };
 
 struct virtio_uml_vq_info {
@@ -75,6 +86,9 @@ struct virtio_uml_vq_info {
 };
 
 #define vu_err(vu_dev, ...)	dev_err(&(vu_dev)->pdev->dev, ##__VA_ARGS__)
+
+static irqreturn_t vu_req_read_message(struct virtio_uml_device *vu_dev,
+				       struct time_travel_event *ev);
 
 /* Vhost-user protocol */
 
@@ -173,13 +187,61 @@ static void vhost_user_check_reset(struct virtio_uml_device *vu_dev,
 	schedule_work(&pdata->conn_broken_wk);
 }
 
+#ifdef UML_HOST_DARWIN
+/*
+ * Wait for the backend to answer on the main socket, serving its requests
+ * meanwhile. Darwin delivers the backend-request socket through an ordinary
+ * SIGIO IRQ, which only CPU 0 polls. A backend may send a request that needs
+ * a reply, such as a config change or a SHMEM_MAP, and wait for that reply
+ * before it reads its next frontend message. A frontend that waited on the
+ * main socket alone, for a GET_CONFIG answer or an acknowledgement, would
+ * then leave both channels blocked, and a CPU 0 blocked in that read could
+ * never take the IRQ that answers. Serving a request here only records its
+ * Virtio interrupt and replies on the request socket; it sends nothing on the
+ * main socket. The recorded interrupts are delivered from interrupt context
+ * once this CPU can take interrupts again.
+ */
+static int vhost_user_wait_resp(struct virtio_uml_device *vu_dev)
+{
+	while (vu_dev->req_fd >= 0) {
+		const int poll_fds[] = { vu_dev->req_fd, vu_dev->sock };
+		int ready;
+
+		do {
+			ready = os_poll(ARRAY_SIZE(poll_fds), poll_fds);
+		} while (ready == -EINTR);
+		if (ready < 0)
+			return ready;
+		if (ready == 1)
+			break;
+
+		vu_req_read_message(vu_dev, NULL);
+		if (vu_dev->recv_rc)
+			return vu_dev->recv_rc;
+		/*
+		 * A descriptor edge is reported only while unread data remains,
+		 * so the request IRQ will not run for what this wait has read.
+		 */
+		if (READ_ONCE(vu_dev->vq_irq_vq_map) ||
+		    READ_ONCE(vu_dev->config_changed_irq))
+			irq_work_queue(&vu_dev->req_irq_work);
+	}
+	return 0;
+}
+#endif
+
 static int vhost_user_recv_resp(struct virtio_uml_device *vu_dev,
 				struct vhost_user_msg *msg,
 				size_t max_payload_size)
 {
-	int rc = vhost_user_recv(vu_dev, vu_dev->sock, msg,
-				 max_payload_size, true);
+	int rc = 0;
 
+#ifdef UML_HOST_DARWIN
+	rc = vhost_user_wait_resp(vu_dev);
+#endif
+	if (!rc)
+		rc = vhost_user_recv(vu_dev, vu_dev->sock, msg,
+				     max_payload_size, true);
 	if (rc) {
 		vhost_user_check_reset(vu_dev, rc);
 		return rc;
@@ -208,19 +270,57 @@ static int vhost_user_recv_u64(struct virtio_uml_device *vu_dev,
 
 static int vhost_user_recv_req(struct virtio_uml_device *vu_dev,
 			       struct vhost_user_msg *msg,
-			       size_t max_payload_size)
+			       size_t max_payload_size, int fds[2])
 {
-	int rc = vhost_user_recv(vu_dev, vu_dev->req_fd, msg,
-				 max_payload_size, false);
+	ssize_t header_size;
+	size_t payload_size;
+	int rc;
+
+	fds[0] = -1;
+	fds[1] = -1;
+	do {
+		header_size = os_rcv_fd_msg(vu_dev->req_fd, fds, 2, msg,
+					    sizeof(msg->header));
+	} while (header_size == -EINTR);
+	if (header_size < 0)
+		return header_size;
+	if (!header_size)
+		return -ECONNRESET;
+	if (header_size < (ssize_t)sizeof(msg->header)) {
+		rc = full_read(vu_dev->req_fd,
+			       (u8 *)msg + header_size,
+			       (int)(sizeof(msg->header) -
+				     (size_t)header_size), false);
+		if (rc)
+			goto error_close_fds;
+	}
+
+	payload_size = msg->header.size;
+	if (payload_size > max_payload_size) {
+		rc = -EPROTO;
+		goto error_close_fds;
+	}
+	rc = full_read(vu_dev->req_fd, &msg->payload, payload_size, false);
 
 	if (rc)
-		return rc;
+		goto error_close_fds;
 
 	if ((msg->header.flags & ~VHOST_USER_FLAG_NEED_REPLY) !=
-			VHOST_USER_VERSION)
-		return -EPROTO;
+			VHOST_USER_VERSION) {
+		rc = -EPROTO;
+		goto error_close_fds;
+	}
 
 	return 0;
+
+error_close_fds:
+	if (fds[0] >= 0)
+		os_close_file(fds[0]);
+	if (fds[1] >= 0)
+		os_close_file(fds[1]);
+	fds[0] = -1;
+	fds[1] = -1;
+	return rc;
 }
 
 static int vhost_user_send(struct virtio_uml_device *vu_dev,
@@ -354,6 +454,45 @@ static int vhost_user_get_queue_num(struct virtio_uml_device *vu_dev,
 	return vhost_user_recv_u64(vu_dev, queue_num);
 }
 
+#ifdef UML_HOST_DARWIN
+static int vhost_user_get_shmem_config(struct virtio_uml_device *vu_dev)
+{
+	struct vhost_user_msg msg;
+	unsigned long long phys;
+	unsigned long long size;
+	int rc;
+	int i;
+
+	rc = vhost_user_send_no_payload(vu_dev, true,
+					 VHOST_USER_GET_SHMEM_CONFIG);
+	if (rc)
+		return rc;
+	rc = vhost_user_recv_resp(vu_dev, &msg,
+				  sizeof(msg.payload.shmem_config));
+	if (rc)
+		return rc;
+	if (msg.header.request != VHOST_USER_GET_SHMEM_CONFIG ||
+	    msg.header.size != sizeof(msg.payload.shmem_config) ||
+	    msg.payload.shmem_config.num_regions != 1 ||
+	    msg.payload.shmem_config.padding != 0 ||
+	    msg.payload.shmem_config.region_sizes[0] != 0)
+		return -EPROTO;
+	for (i = 2; i < VHOST_USER_MAX_SHMEM_REGIONS; i++) {
+		if (msg.payload.shmem_config.region_sizes[i])
+			return -EPROTO;
+	}
+
+	rc = uml_vhost_user_shmem_claim(
+		vu_dev, msg.payload.shmem_config.region_sizes[1], &phys, &size);
+	if (rc)
+		return rc;
+	vu_dev->shmem_region.addr = phys;
+	vu_dev->shmem_region.len = size;
+	vu_dev->has_shmem_region = true;
+	return 0;
+}
+#endif
+
 static void vhost_user_reply(struct virtio_uml_device *vu_dev,
 			     struct vhost_user_msg *msg, int response)
 {
@@ -376,22 +515,24 @@ static void vhost_user_reply(struct virtio_uml_device *vu_dev,
 		       rc, size);
 }
 
-static irqreturn_t vu_req_read_message(struct virtio_uml_device *vu_dev,
-				       struct time_travel_event *ev)
+static irqreturn_t __vu_req_read_message(struct virtio_uml_device *vu_dev,
+					 struct time_travel_event *ev)
 {
 	struct virtqueue *vq;
-	int response = 1;
 	struct {
 		struct vhost_user_msg msg;
 		u8 extra_payload[512];
 	} msg;
+	int fds[2];
 	int rc;
 	irqreturn_t irq_rc = IRQ_NONE;
 
 	while (1) {
+		int response = 1;
+
 		rc = vhost_user_recv_req(vu_dev, &msg.msg,
 					 sizeof(msg.msg.payload) +
-					 sizeof(msg.extra_payload));
+					 sizeof(msg.extra_payload), fds);
 		if (rc)
 			break;
 
@@ -409,6 +550,54 @@ static irqreturn_t vu_req_read_message(struct virtio_uml_device *vu_dev,
 				}
 			}
 			break;
+#ifdef UML_HOST_DARWIN
+		case VHOST_USER_SLAVE_SHMEM_MAP:
+			if (!(vu_dev->protocol_features &
+			      BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)) ||
+			    msg.msg.header.size != sizeof(msg.msg.payload.mmap) ||
+			    msg.msg.payload.mmap.shmid !=
+				VHOST_USER_SHMEM_REGION_HOST_VISIBLE ||
+			    memchr_inv(msg.msg.payload.mmap.padding, 0,
+				       sizeof(msg.msg.payload.mmap.padding)) ||
+			    msg.msg.payload.mmap.flags != VHOST_USER_SHMEM_MAP_RW ||
+			    fds[0] < 0 || fds[1] >= 0)
+				break;
+			rc = uml_vhost_user_shmem_map(
+				vu_dev, fds[0], msg.msg.payload.mmap.fd_offset,
+				msg.msg.payload.mmap.shm_offset,
+				msg.msg.payload.mmap.len,
+				msg.msg.payload.mmap.flags);
+			if (rc) {
+				vu_err(vu_dev,
+				       "shared-memory map rejected: %d\n", rc);
+				break;
+			}
+			fds[0] = -1;
+			response = 0;
+			break;
+		case VHOST_USER_SLAVE_SHMEM_UNMAP:
+			if (!(vu_dev->protocol_features &
+			      BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)) ||
+			    msg.msg.header.size != sizeof(msg.msg.payload.mmap) ||
+			    msg.msg.payload.mmap.shmid !=
+				VHOST_USER_SHMEM_REGION_HOST_VISIBLE ||
+			    memchr_inv(msg.msg.payload.mmap.padding, 0,
+				       sizeof(msg.msg.payload.mmap.padding)) ||
+			    msg.msg.payload.mmap.fd_offset != 0 ||
+			    msg.msg.payload.mmap.flags != VHOST_USER_SHMEM_MAP_RO ||
+			    fds[0] >= 0 || fds[1] >= 0)
+				break;
+			rc = uml_vhost_user_shmem_unmap(
+				vu_dev, msg.msg.payload.mmap.shm_offset,
+				msg.msg.payload.mmap.len);
+			if (rc) {
+				vu_err(vu_dev,
+				       "shared-memory unmap rejected: %d\n", rc);
+				break;
+			}
+			response = 0;
+			break;
+#endif
 		case VHOST_USER_SLAVE_IOTLB_MSG:
 			/* not supported - VIRTIO_F_ACCESS_PLATFORM */
 		case VHOST_USER_SLAVE_VRING_HOST_NOTIFIER_MSG:
@@ -417,6 +606,11 @@ static irqreturn_t vu_req_read_message(struct virtio_uml_device *vu_dev,
 			vu_err(vu_dev, "unexpected slave request %d\n",
 			       msg.msg.header.request);
 		}
+
+		if (fds[0] >= 0)
+			os_close_file(fds[0]);
+		if (fds[1] >= 0)
+			os_close_file(fds[1]);
 
 		if (ev && !vu_dev->suspended)
 			time_travel_add_irq_event(ev);
@@ -430,10 +624,31 @@ static irqreturn_t vu_req_read_message(struct virtio_uml_device *vu_dev,
 	return irq_rc;
 }
 
+static irqreturn_t vu_req_read_message(struct virtio_uml_device *vu_dev,
+				       struct time_travel_event *ev)
+{
+	unsigned long flags;
+	irqreturn_t result;
+
+	/*
+	 * Darwin can drain this stream synchronously from the main-socket
+	 * reply wait while another vCPU receives its ordinary request-fd IRQ.
+	 * Serialize the complete framed read and reply so the two consumers
+	 * cannot split a header and payload or consume one another's reply.
+	 */
+	raw_spin_lock_irqsave(&vu_dev->req_lock, flags);
+	result = __vu_req_read_message(vu_dev, ev);
+	raw_spin_unlock_irqrestore(&vu_dev->req_lock, flags);
+	return result;
+}
+
 static irqreturn_t vu_req_interrupt(int irq, void *data)
 {
 	struct virtio_uml_device *vu_dev = data;
 	irqreturn_t ret = IRQ_HANDLED;
+	bool config_changed;
+	unsigned long flags;
+	uint64_t vq_map;
 
 #ifdef UML_HOST_DARWIN
 	/*
@@ -448,21 +663,46 @@ static irqreturn_t vu_req_interrupt(int irq, void *data)
 
 	if (vu_dev->recv_rc) {
 		vhost_user_check_reset(vu_dev, vu_dev->recv_rc);
-	} else if (vu_dev->vq_irq_vq_map) {
+		return ret;
+	}
+	/*
+	 * Deliver everything recorded. A request another reader drained leaves
+	 * no descriptor edge behind, so nothing would deliver a remainder.
+	 * That reader records under req_lock on another CPU, so take and clear
+	 * the records under it too; a record made afterwards stays for the
+	 * next delivery. Deliver unlocked: a callback may send a request,
+	 * whose reply wait takes req_lock.
+	 */
+	raw_spin_lock_irqsave(&vu_dev->req_lock, flags);
+	vq_map = vu_dev->vq_irq_vq_map;
+	vu_dev->vq_irq_vq_map = 0;
+	config_changed = vu_dev->config_changed_irq;
+	vu_dev->config_changed_irq = false;
+	raw_spin_unlock_irqrestore(&vu_dev->req_lock, flags);
+
+	if (vq_map) {
 		struct virtqueue *vq;
 
 		virtio_device_for_each_vq((&vu_dev->vdev), vq) {
-			if (vu_dev->vq_irq_vq_map & BIT_ULL(vq->index))
+			if (vq_map & BIT_ULL(vq->index))
 				vring_interrupt(0 /* ignored */, vq);
 		}
-		vu_dev->vq_irq_vq_map = 0;
-	} else if (vu_dev->config_changed_irq) {
-		virtio_config_changed(&vu_dev->vdev);
-		vu_dev->config_changed_irq = false;
 	}
+	if (config_changed)
+		virtio_config_changed(&vu_dev->vdev);
 
 	return ret;
 }
+
+#ifdef UML_HOST_DARWIN
+static void vu_req_irq_work(struct irq_work *work)
+{
+	struct virtio_uml_device *vu_dev =
+		container_of(work, struct virtio_uml_device, req_irq_work);
+
+	vu_req_interrupt(vu_dev->irq, vu_dev);
+}
+#endif
 
 #ifndef UML_HOST_DARWIN
 static void vu_req_interrupt_comm_handler(int irq, int fd, void *data,
@@ -508,6 +748,7 @@ err_free_irq:
 	um_free_irq(vu_dev->irq, vu_dev);
 err_close:
 	os_close_file(req_fds[0]);
+	vu_dev->req_fd = -1;
 out:
 	/* Close unused write end of request fds */
 	os_close_file(req_fds[1]);
@@ -530,6 +771,15 @@ static int vhost_user_init(struct virtio_uml_device *vu_dev)
 		if (rc)
 			return rc;
 		vu_dev->protocol_features &= VHOST_USER_SUPPORTED_PROTOCOL_F;
+		if ((vu_dev->protocol_features &
+		     BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)) &&
+		    (vu_dev->protocol_features &
+		     (BIT_ULL(VHOST_USER_PROTOCOL_F_SLAVE_REQ) |
+		      BIT_ULL(VHOST_USER_PROTOCOL_F_REPLY_ACK))) !=
+			(BIT_ULL(VHOST_USER_PROTOCOL_F_SLAVE_REQ) |
+			 BIT_ULL(VHOST_USER_PROTOCOL_F_REPLY_ACK)))
+			vu_dev->protocol_features &=
+				~BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP);
 		rc = vhost_user_set_protocol_features(vu_dev,
 				vu_dev->protocol_features);
 		if (rc)
@@ -542,6 +792,15 @@ static int vhost_user_init(struct virtio_uml_device *vu_dev)
 		if (rc)
 			return rc;
 	}
+
+#ifdef UML_HOST_DARWIN
+	if (vu_dev->protocol_features &
+			BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)) {
+		rc = vhost_user_get_shmem_config(vu_dev);
+		if (rc)
+			return rc;
+	}
+#endif
 
 	if (vu_dev->protocol_features &
 			BIT_ULL(VHOST_USER_PROTOCOL_F_MQ)) {
@@ -881,6 +1140,9 @@ static void vu_reset(struct virtio_device *vdev)
 {
 	struct virtio_uml_device *vu_dev = to_virtio_uml_device(vdev);
 
+#ifdef UML_HOST_DARWIN
+	uml_vhost_user_shmem_reset(vu_dev);
+#endif
 	vu_dev->status = 0;
 }
 
@@ -1124,6 +1386,18 @@ static const char *vu_bus_name(struct virtio_device *vdev)
 	return vu_dev->pdev->name;
 }
 
+static bool vu_get_shm_region(struct virtio_device *vdev,
+			      struct virtio_shm_region *region, u8 id)
+{
+	struct virtio_uml_device *vu_dev = to_virtio_uml_device(vdev);
+
+	if (!region || !vu_dev->has_shmem_region ||
+	    id != VHOST_USER_SHMEM_REGION_HOST_VISIBLE)
+		return false;
+	*region = vu_dev->shmem_region;
+	return true;
+}
+
 static const struct virtio_config_ops virtio_uml_config_ops = {
 	.get = vu_get,
 	.set = vu_set,
@@ -1135,6 +1409,7 @@ static const struct virtio_config_ops virtio_uml_config_ops = {
 	.get_features = vu_get_features,
 	.finalize_features = vu_finalize_features,
 	.bus_name = vu_bus_name,
+	.get_shm_region = vu_get_shm_region,
 };
 
 static void virtio_uml_release_dev(struct device *d)
@@ -1144,6 +1419,11 @@ static void virtio_uml_release_dev(struct device *d)
 	struct virtio_uml_device *vu_dev = to_virtio_uml_device(vdev);
 
 	time_travel_propagate_time();
+
+#ifdef UML_HOST_DARWIN
+	irq_work_sync(&vu_dev->req_irq_work);
+	uml_vhost_user_shmem_release(vu_dev);
+#endif
 
 	/* might not have been opened due to not negotiating the feature */
 	if (vu_dev->req_fd >= 0) {
@@ -1177,6 +1457,10 @@ static void vu_of_conn_broken(struct work_struct *wk)
 
 	vu_dev = platform_get_drvdata(pdata->pdev);
 
+#ifdef UML_HOST_DARWIN
+	uml_vhost_user_shmem_release(vu_dev);
+	vu_dev->has_shmem_region = false;
+#endif
 	virtio_break_device(&vu_dev->vdev);
 
 	/*
@@ -1263,6 +1547,10 @@ static int virtio_uml_probe(struct platform_device *pdev)
 	vu_dev->sock = rc;
 
 	raw_spin_lock_init(&vu_dev->sock_lock);
+	raw_spin_lock_init(&vu_dev->req_lock);
+#ifdef UML_HOST_DARWIN
+	init_irq_work(&vu_dev->req_irq_work, vu_req_irq_work);
+#endif
 
 	rc = vhost_user_init(vu_dev);
 	if (rc)
@@ -1281,6 +1569,14 @@ static int virtio_uml_probe(struct platform_device *pdev)
 	return 0;
 
 error_init:
+#ifdef UML_HOST_DARWIN
+	irq_work_sync(&vu_dev->req_irq_work);
+	uml_vhost_user_shmem_release(vu_dev);
+#endif
+	if (vu_dev->req_fd >= 0) {
+		um_free_irq(vu_dev->irq, vu_dev);
+		os_close_file(vu_dev->req_fd);
+	}
 	os_close_file(vu_dev->sock);
 error_free:
 	kfree(vu_dev);

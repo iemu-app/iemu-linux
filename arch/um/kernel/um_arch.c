@@ -31,6 +31,7 @@
 #include <init.h>
 #include <kern.h>
 #include <kern_util.h>
+#include <mem.h>
 #include <mem_user.h>
 #include <os.h>
 #include <skas.h>
@@ -331,7 +332,16 @@ static unsigned long __init darwin_native_auxiliary_size(
 	 */
 	if (size > UML_DARWIN_NATIVE_AUXILIARY_MAXIMUM)
 		size = UML_DARWIN_NATIVE_AUXILIARY_MAXIMUM;
-	return size;
+	/*
+	 * The shared-memory aperture is a fixed guest-physical reservation, not
+	 * part of the RAM-scaled vmalloc allowance, so it is added after that
+	 * cap instead of competing with it.
+	 */
+	if (size > ULONG_MAX - UML_VHOST_USER_SHMEM_RESERVATION_SIZE -
+		STUB_SIZE)
+		return ULONG_MAX;
+	return PAGE_ALIGN(size + UML_VHOST_USER_SHMEM_RESERVATION_SIZE +
+		STUB_SIZE);
 }
 #endif
 
@@ -451,6 +461,14 @@ int __init linux_main(int argc, char **argv, char **envp)
 	uml_reserved = ROUND_4M(brk_start) + (1 << 22);
 
 	setup_machinename(init_utsname()->machine);
+
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Reserve a bounded, guarded GPA aperture for negotiated vhost-user
+	 * shared-memory regions. It consumes address space, not guest RAM.
+	 */
+	uml_vhost_user_shmem_reserve();
+#endif
 
 	physmem_size = (physmem_size + PAGE_SIZE - 1) & PAGE_MASK;
 	iomem_size = (iomem_size + PAGE_SIZE - 1) & PAGE_MASK;

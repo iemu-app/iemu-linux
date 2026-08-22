@@ -15,6 +15,7 @@
 #define VHOST_USER_PROTOCOL_F_SLAVE_REQ			5
 #define VHOST_USER_PROTOCOL_F_CONFIG			9
 #define VHOST_USER_PROTOCOL_F_INBAND_NOTIFICATIONS	14
+#define VHOST_USER_PROTOCOL_F_SHMEM_MAP			22
 /* Vring state index masks */
 #define VHOST_USER_VRING_INDEX_MASK	0xff
 #define VHOST_USER_VRING_POLL_MASK	BIT(8)
@@ -23,12 +24,19 @@
 #define VHOST_USER_VERSION		1
 /* Supported transport features */
 #define VHOST_USER_SUPPORTED_F		BIT_ULL(VHOST_USER_F_PROTOCOL_FEATURES)
+#ifdef UML_HOST_DARWIN
+#define VHOST_USER_SUPPORTED_SHMEM_F \
+	BIT_ULL(VHOST_USER_PROTOCOL_F_SHMEM_MAP)
+#else
+#define VHOST_USER_SUPPORTED_SHMEM_F	0
+#endif
 /* Supported protocol features */
 #define VHOST_USER_SUPPORTED_PROTOCOL_F	(BIT_ULL(VHOST_USER_PROTOCOL_F_MQ) | \
 					 BIT_ULL(VHOST_USER_PROTOCOL_F_REPLY_ACK) | \
 					 BIT_ULL(VHOST_USER_PROTOCOL_F_SLAVE_REQ) | \
 					 BIT_ULL(VHOST_USER_PROTOCOL_F_CONFIG) | \
-					 BIT_ULL(VHOST_USER_PROTOCOL_F_INBAND_NOTIFICATIONS))
+					 BIT_ULL(VHOST_USER_PROTOCOL_F_INBAND_NOTIFICATIONS) | \
+					 VHOST_USER_SUPPORTED_SHMEM_F)
 
 enum vhost_user_request {
 	VHOST_USER_GET_FEATURES = 1,
@@ -57,6 +65,7 @@ enum vhost_user_request {
 	VHOST_USER_GET_CONFIG = 24,
 	VHOST_USER_SET_CONFIG = 25,
 	VHOST_USER_VRING_KICK = 35,
+	VHOST_USER_GET_SHMEM_CONFIG = 44,
 };
 
 enum vhost_user_slave_request {
@@ -64,6 +73,8 @@ enum vhost_user_slave_request {
 	VHOST_USER_SLAVE_CONFIG_CHANGE_MSG = 2,
 	VHOST_USER_SLAVE_VRING_HOST_NOTIFIER_MSG = 3,
 	VHOST_USER_SLAVE_VRING_CALL = 4,
+	VHOST_USER_SLAVE_SHMEM_MAP = 9,
+	VHOST_USER_SLAVE_SHMEM_UNMAP = 10,
 };
 
 struct vhost_user_header {
@@ -107,12 +118,35 @@ struct vhost_user_mem_regions {
 	struct vhost_user_mem_region regions[2]; /* Currently supporting 2 */
 } __packed;
 
+#define VHOST_USER_MAX_SHMEM_REGIONS	256
+
+struct vhost_user_shmem_config {
+	u32 num_regions;
+	u32 padding;
+	u64 region_sizes[VHOST_USER_MAX_SHMEM_REGIONS];
+} __packed;
+
+struct vhost_user_mmap {
+	u8 shmid;
+	u8 padding[7];
+	u64 fd_offset;
+	u64 shm_offset;
+	u64 len;
+	u64 flags;
+} __packed;
+
+#define VHOST_USER_SHMEM_MAP_RO	0
+#define VHOST_USER_SHMEM_MAP_RW	1
+#define VHOST_USER_SHMEM_REGION_HOST_VISIBLE	1
+
 union vhost_user_payload {
 	u64 integer;
 	struct vhost_user_config config;
 	struct vhost_user_vring_state vring_state;
 	struct vhost_user_vring_addr vring_addr;
 	struct vhost_user_mem_regions mem_regions;
+	struct vhost_user_shmem_config shmem_config;
+	struct vhost_user_mmap mmap;
 };
 
 struct vhost_user_msg {
