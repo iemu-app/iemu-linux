@@ -48,6 +48,8 @@ static void deliver_event(const struct uml_vnc_input_event *wire)
 	} else if (type == EV_ABS || type == EV_REL ||
 		   (type == EV_KEY && code >= BTN_MISC)) {
 		input_event(pointer, type, code, value);
+		if (type == EV_KEY && code == BTN_LEFT)
+			input_event(pointer, EV_KEY, BTN_TOUCH, value);
 	} else {
 		input_event(keyboard, type, code, value);
 	}
@@ -95,7 +97,18 @@ static void configure_pointer(struct input_dev *device)
 	device->name = "Darwin UML VNC Tablet";
 	device->phys = "uml/vnc/input1";
 	device->id.bustype = BUS_VIRTUAL;
-	__set_bit(INPUT_PROP_POINTER, device->propbit);
+	/*
+	 * Android's EventHub only recognises an absolute device when it reports
+	 * BTN_TOUCH together with ABS_X and ABS_Y. A bare INPUT_PROP_POINTER
+	 * tablet matches none of its classification rules, so it is dropped
+	 * before InputReader ever opens it and the guest sees no pointer at all.
+	 * INPUT_PROP_DIRECT then selects TouchInputMapper's direct mode, which
+	 * maps the absolute range straight onto the display - exactly what a
+	 * host window pointer already is. The mouse buttons stay so a click is
+	 * still reported as the primary button.
+	 */
+	__set_bit(INPUT_PROP_DIRECT, device->propbit);
+	input_set_capability(device, EV_KEY, BTN_TOUCH);
 	input_set_capability(device, EV_KEY, BTN_LEFT);
 	input_set_capability(device, EV_KEY, BTN_MIDDLE);
 	input_set_capability(device, EV_KEY, BTN_RIGHT);
