@@ -86,6 +86,14 @@ config TEST_POWER
 	help
 	  This driver is used for testing. It's safe to say M here.
 
+config KERNARIUM_VIRTIO_BATTERY
+	tristate "Kernarium host battery over Virtio"
+	depends on VIRTIO
+	help
+	  Say Y here to expose the Apple host's battery percentage and charging
+	  state through the Linux power-supply class. The Kernarium emulator
+	  provides the matching local experimental Virtio device.
+
 config BATTERY_88PM860X
 	tristate "Marvell 88PM860x battery driver"
 	depends on MFD_88PM860X
