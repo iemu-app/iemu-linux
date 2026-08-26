@@ -7,72 +7,282 @@
 #include <linux/highmem.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/pagemap.h>
 #include <linux/sched.h>
+#include <linux/uaccess.h>
 #include <asm/current.h>
 #include <asm/page.h>
 #include <kern_util.h>
 #include <asm/futex.h>
+#include <mem_user.h>
 #include <os.h>
+#include <skas.h>
 
-pte_t *virt_to_pte(struct mm_struct *mm, unsigned long addr)
+struct user_walk {
+	struct mm_struct *mm;
+};
+
+/* Take what keeps the page tables of mm alive for a walk.  Returns false,
+ * having taken nothing, when a caller that may not sleep would have to.
+ */
+static bool user_walk_begin(struct user_walk *walk, struct mm_struct *mm,
+			    bool may_sleep)
+{
+	walk->mm = mm;
+	/*
+	 * Atomic uaccess callers can already hold a futex hash-bucket lock.  A
+	 * blocking mmap lock acquisition would let UML schedule the Linux task
+	 * while its Darwin carrier still owns that spinlock, stranding the next
+	 * ticket.  Let the caller drop its outer lock and retry instead.
+	 */
+	if (!may_sleep)
+		return mmap_read_trylock(mm);
+	mmap_read_lock(mm);
+	return true;
+}
+
+static void user_walk_end(struct user_walk *walk)
+{
+	mmap_read_unlock(walk->mm);
+}
+
+/* The PTE mapping addr, mapped and locked through *ptlp, or NULL. */
+static pte_t *user_walk_lock_pte(struct user_walk *walk, unsigned long addr,
+				 spinlock_t **ptlp)
 {
 	pgd_t *pgd;
 	p4d_t *p4d;
 	pud_t *pud;
 	pmd_t *pmd;
 
-	if (mm == NULL)
-		return NULL;
-
-	pgd = pgd_offset(mm, addr);
+	pgd = pgd_offset(walk->mm, addr);
 	if (!pgd_present(*pgd))
 		return NULL;
-
 	p4d = p4d_offset(pgd, addr);
 	if (!p4d_present(*p4d))
 		return NULL;
-
 	pud = pud_offset(p4d, addr);
 	if (!pud_present(*pud))
 		return NULL;
-
 	pmd = pmd_offset(pud, addr);
 	if (!pmd_present(*pmd))
 		return NULL;
-
-	return pte_offset_kernel(pmd, addr);
+	return pte_offset_map_lock(walk->mm, pmd, addr, ptlp);
 }
 
-static pte_t *maybe_map(unsigned long virt, int is_write)
+/*
+ * The page a present PTE of mm maps at addr with the access is_write needs,
+ * NULL when it maps none, or ERR_PTR(-EFAULT) when it cannot be held.
+ *
+ * The access goes through the kernel's alias of the page after the PTE lock
+ * is gone, so nothing in the page table stops it.  A read only needs the page
+ * kept alive.  A write takes a FOLL_PIN under the PTE lock: a sibling's fork()
+ * copies the PTE under that lock and, seeing the pin, gives the child its own
+ * copy of the page instead of sharing it read-only.  Otherwise the write,
+ * still landing in the shared page, would reach the child, and a parent that
+ * broke the copy-on-write first would lose it.  Release with
+ * unpin_user_mapping().
+ */
+static struct page *pin_user_mapping(struct mm_struct *mm, unsigned long addr,
+				     int is_write)
 {
-	pte_t *pte = virt_to_pte(current->mm, virt);
-	int err, dummy_code;
+	struct user_walk walk;
+	spinlock_t *ptl;
+	pte_t *ptep;
+	struct page *page = NULL;
 
-	if ((pte == NULL) || !pte_present(*pte) ||
-	    (is_write && !pte_write(*pte))) {
-		err = handle_page_fault(virt, 0, is_write, 1, &dummy_code);
-		if (err)
-			return NULL;
-		pte = virt_to_pte(current->mm, virt);
+	if (mm == NULL)
+		return NULL;
+
+	if (!user_walk_begin(&walk, mm, !faulthandler_disabled()))
+		return NULL;
+	ptep = user_walk_lock_pte(&walk, addr, &ptl);
+	if (ptep != NULL) {
+		pte_t value = ptep_get(ptep);
+
+		if (pte_present(value) &&
+		    (is_write ? pte_write(value) : pte_read(value))) {
+			page = pte_page(value);
+			if (!is_write)
+				get_page(page);
+			else if (pin_folio_from_locked_pte(mm,
+							  page_folio(page)))
+				page = ERR_PTR(-EFAULT);
+		}
+		pte_unmap_unlock(ptep, ptl);
 	}
-	if (!pte_present(*pte))
-		pte = NULL;
+	user_walk_end(&walk);
+	return page;
+}
 
-	return pte;
+/* Drop what pin_user_mapping() took for an access of this direction. */
+static void unpin_user_mapping(struct page *page, int is_write)
+{
+	if (is_write)
+		unpin_folio_from_locked_pte(page_folio(page));
+	else
+		put_page(page);
+}
+
+/*
+ * Mark a page written through its kernel alias dirty, after the write.  The
+ * write bypassed the user PTE, so writeback can have cleaned the folio since
+ * it was pinned; marking it only afterwards keeps the update from being lost,
+ * as __access_remote_vm() does after copy_to_user_page().
+ *
+ * folio_mark_dirty() needs the folio lock, or the lock of a page table that
+ * still maps the folio.  A caller that may sleep takes the folio lock.  An
+ * atomic caller must not wait for it: the futex operations run under
+ * hash-bucket spinlocks, the PI ones under a raw wait_lock with interrupts
+ * off, and a sleep there under PREEMPT_NONE can leave a vCPU spinning on a
+ * lock that its sleeping holder cannot release.  Such a caller takes the
+ * folio lock only when it is free, and otherwise retakes the PTE lock through
+ * the non-sleeping walk that pinned the page and marks the folio while that
+ * PTE still maps it.
+ *
+ * When the PTE no longer maps the folio, something unmapped it after the pin,
+ * and the alias write set no PTE dirty bit for that unmap to carry over.  An
+ * anonymous or shmem folio dirties through noop_dirty_folio(), which only
+ * sets the flag, so set it directly.  Any other folio either belongs to a
+ * mapping that writes back, which keeps a shared PTE writable only while it
+ * is dirty, so the unmap marked the folio already, or to one that never
+ * writes it back.
+ */
+static void mark_user_page_dirty(unsigned long addr, struct page *page,
+				 bool may_sleep)
+{
+	struct folio *folio = page_folio(page);
+	struct user_walk walk;
+	bool marked = false;
+	spinlock_t *ptl;
+	pte_t *ptep;
+
+	if (may_sleep) {
+		folio_mark_dirty_lock(folio);
+		return;
+	}
+	if (folio_trylock(folio)) {
+		folio_mark_dirty(folio);
+		folio_unlock(folio);
+		return;
+	}
+
+	if (!user_walk_begin(&walk, current->mm, false))
+		return;
+	ptep = user_walk_lock_pte(&walk, addr, &ptl);
+	if (ptep != NULL) {
+		pte_t value = ptep_get(ptep);
+
+		if (pte_present(value) && pte_page(value) == page) {
+			folio_mark_dirty(folio);
+			marked = true;
+		}
+		pte_unmap_unlock(ptep, ptl);
+	}
+	user_walk_end(&walk);
+	if (!marked && (folio_test_anon(folio) || folio_test_swapbacked(folio)))
+		folio_set_dirty(folio);
+}
+
+static struct page *maybe_map(unsigned long virt, int is_write)
+{
+	struct page *page;
+	int dummy_code;
+
+	/*
+	 * A sibling thread can replace or remove current's PTE while this task is
+	 * in a syscall.  The old UML walk sampled that PTE without its lock and
+	 * then used the physical page after it could already have been recycled.
+	 * pin_user_mapping() samples the entry under the appropriate page-table
+	 * lock and returns a reference without changing the long-standing UML
+	 * fault contract.  On a miss, handle_uaccess_fault() still performs
+	 * demand paging, COW, and stack expansion, and the lookup runs again.
+	 *
+	 * The fault and that lookup do not share one hold of mmap_lock.  A
+	 * sibling's fork() queued behind the fault takes the lock first and
+	 * write-protects every private PTE again, and reclaim or migration can
+	 * unmap the page without the lock at all.  Native uaccess re-executes
+	 * its access after every fault until the fault handler gives up, so a
+	 * miss here likewise ends only when handle_uaccess_fault() fails or the
+	 * task is dying; a lost race is never -EFAULT.
+	 */
+	while ((page = pin_user_mapping(current->mm, virt, is_write)) == NULL) {
+		if (handle_uaccess_fault(virt, is_write, &dummy_code) ||
+		    fatal_signal_pending(current))
+			return NULL;
+	}
+	if (IS_ERR(page))
+		return NULL;
+
+#ifdef UML_HOST_DARWIN
+	/* A task can resume inside a syscall after a child left a different mm
+	 * active.  Restore the current generation and verify that a concurrently
+	 * replaced PTE did not leave stale software-MMU mapping metadata.
+	 */
+	{
+		unsigned long generation =
+			current->mm->context.id.darwin_generation;
+		unsigned long long offset;
+		unsigned long phys = page_to_phys(page);
+		int fd = phys_mapping(phys, &offset);
+		int mapping_state;
+
+		if (fd < 0 || darwin_uml_vm_activate(generation) < 0)
+			goto fail;
+		/* The software MMU can still map virt to a page this PTE no
+		 * longer names, for example after a sibling's copy-on-write.
+		 * matches() reports 1 for an equal mapping, 0 for one that
+		 * names other backing, and -1 for none.  Despite its bridge
+		 * name, darwin_uml_vm_rebind() never installs the pinned
+		 * page, because either side may be the stale one: it discards
+		 * a mapping that names other backing and leaves an absent one
+		 * absent.  This access goes through the kernel's alias of the
+		 * page; the guest's next access to virt then faults, and a
+		 * walker replays the current PTE.
+		 */
+		else if ((mapping_state = darwin_uml_vm_mapping_matches(
+				  virt, fd, offset)) <= 0) {
+			if (darwin_uml_vm_rebind(virt, fd, offset) < 0)
+				goto fail;
+		}
+		if (darwin_uml_vm_sync_to_backing(virt) < 0)
+			goto fail;
+	}
+#endif
+
+	return page;
+
+#ifdef UML_HOST_DARWIN
+fail:
+	unpin_user_mapping(page, is_write);
+	return NULL;
+#endif
 }
 
 static int do_op_one_page(unsigned long addr, int len, int is_write,
 		 int (*op)(unsigned long addr, int len, void *arg), void *arg)
 {
 	struct page *page;
-	pte_t *pte;
+	unsigned long user_addr = addr;
 	int n;
+	bool may_sleep = !faulthandler_disabled();
 
-	pte = maybe_map(addr, is_write);
-	if (pte == NULL)
+	page = maybe_map(addr, is_write);
+#ifdef UML_HOST_DARWIN
+	/* The kernel physical alias is assembled in a private 16 KiB Darwin
+	 * shadow.  Refresh it from the shared physical backing before uaccess so
+	 * it cannot read or later copy bytes which predate a sibling guest thread.
+	 * A page that cannot be refreshed fails like one that cannot be mapped.
+	 */
+	if (page != NULL && darwin_uml_vm_sync_from_backing(
+			(unsigned long)page_address(page)) < 0) {
+		unpin_user_mapping(page, is_write);
+		page = NULL;
+	}
+#endif
+	if (page == NULL)
 		return -1;
 
-	page = pte_page(*pte);
 #ifdef CONFIG_64BIT
 	pagefault_disable();
 	addr = (unsigned long) page_address(page) +
@@ -89,6 +299,19 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
 	kunmap_atomic((void *)addr);
 #endif
 
+#ifdef UML_HOST_DARWIN
+	/* A write through the physical alias is authoritative only for the range
+	 * touched by this operation.  Copying the complete 4 KiB shadow would
+	 * overwrite concurrent userspace writes to unrelated bytes in the page.
+	 */
+	if (is_write && n >= 0 && len != 0 &&
+	    darwin_uml_vm_sync_from_buffer(user_addr, (void *)addr, len) < 0)
+		n = -1;
+#endif
+
+	if (is_write && n >= 0)
+		mark_user_page_dirty(user_addr, page, may_sleep);
+	unpin_user_mapping(page, is_write);
 	return n;
 }
 
@@ -223,7 +446,7 @@ long strnlen_user(const char __user *str, long len)
 	int count = 0, n;
 
 	if (!access_ok(str, 1))
-		return -EFAULT;
+		return 0;
 	n = buffer_op((unsigned long) str, len, 0, strnlen_chunk, &count);
 	if (n == 0)
 		return count + 1;
@@ -250,20 +473,20 @@ EXPORT_SYMBOL(strnlen_user);
 
 int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval, u32 __user *uaddr)
 {
-	int oldval, ret;
+	u32 oldval, newval, observed;
+	int ret;
 	struct page *page;
 	unsigned long addr = (unsigned long) uaddr;
-	pte_t *pte;
+	unsigned long user_addr = addr;
 
 	ret = -EFAULT;
 	if (!access_ok(uaddr, sizeof(*uaddr)))
 		return -EFAULT;
+	page = maybe_map(addr, 1);
+	if (page == NULL)
+		return -EFAULT;
 	preempt_disable();
-	pte = maybe_map(addr, 1);
-	if (pte == NULL)
-		goto out_inuser;
 
-	page = pte_page(*pte);
 #ifdef CONFIG_64BIT
 	pagefault_disable();
 	addr = (unsigned long) page_address(page) +
@@ -273,37 +496,46 @@ int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval, u32 __user *uaddr)
 		((unsigned long) addr & ~PAGE_MASK);
 #endif
 	uaddr = (u32 *) addr;
-	oldval = *uaddr;
-
+	oldval = READ_ONCE(*uaddr);
 	ret = 0;
-
-	switch (op) {
-	case FUTEX_OP_SET:
-		*uaddr = oparg;
-		break;
-	case FUTEX_OP_ADD:
-		*uaddr += oparg;
-		break;
-	case FUTEX_OP_OR:
-		*uaddr |= oparg;
-		break;
-	case FUTEX_OP_ANDN:
-		*uaddr &= ~oparg;
-		break;
-	case FUTEX_OP_XOR:
-		*uaddr ^= oparg;
-		break;
-	default:
-		ret = -ENOSYS;
+	/* Native userspace on another vCPU can modify this word concurrently. */
+	for (;;) {
+		switch (op) {
+		case FUTEX_OP_SET:
+			newval = oparg;
+			break;
+		case FUTEX_OP_ADD:
+			newval = oldval + oparg;
+			break;
+		case FUTEX_OP_OR:
+			newval = oldval | oparg;
+			break;
+		case FUTEX_OP_ANDN:
+			newval = oldval & ~oparg;
+			break;
+		case FUTEX_OP_XOR:
+			newval = oldval ^ oparg;
+			break;
+		default:
+			ret = -ENOSYS;
+			goto out_atomic;
+		}
+		observed = cmpxchg(uaddr, oldval, newval);
+		if (observed == oldval)
+			break;
+		oldval = observed;
 	}
+out_atomic:
 #ifdef CONFIG_64BIT
 	pagefault_enable();
 #else
 	kunmap_atomic((void *)addr);
 #endif
 
-out_inuser:
 	preempt_enable();
+	if (ret == 0)
+		mark_user_page_dirty(user_addr, page, false);
+	unpin_user_mapping(page, 1);
 
 	if (ret == 0)
 		*oval = oldval;
@@ -331,18 +563,17 @@ int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
 			      u32 oldval, u32 newval)
 {
 	struct page *page;
-	pte_t *pte;
+	unsigned long user_addr = (unsigned long)uaddr;
 	int ret = -EFAULT;
 
 	if (!access_ok(uaddr, sizeof(*uaddr)))
 		return -EFAULT;
 
+	page = maybe_map((unsigned long) uaddr, 1);
+	if (page == NULL)
+		return -EFAULT;
 	preempt_disable();
-	pte = maybe_map((unsigned long) uaddr, 1);
-	if (pte == NULL)
-		goto out_inatomic;
 
-	page = pte_page(*pte);
 #ifdef CONFIG_64BIT
 	pagefault_disable();
 	uaddr = page_address(page) + (((unsigned long) uaddr) & ~PAGE_MASK);
@@ -350,9 +581,8 @@ int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
 	uaddr = kmap_atomic(page) + ((unsigned long) uaddr & ~PAGE_MASK);
 #endif
 
-	*uval = *uaddr;
-
-	ret = cmpxchg(uaddr, oldval, newval);
+	/* Return the value observed by the atomic operation itself. */
+	*uval = cmpxchg(uaddr, oldval, newval);
 
 #ifdef CONFIG_64BIT
 	pagefault_enable();
@@ -361,8 +591,11 @@ int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
 #endif
 	ret = 0;
 
-out_inatomic:
 	preempt_enable();
+	/* A failed compare wrote nothing. */
+	if (ret == 0 && *uval == oldval)
+		mark_user_page_dirty(user_addr, page, false);
+	unpin_user_mapping(page, 1);
 	return ret;
 }
 EXPORT_SYMBOL(futex_atomic_cmpxchg_inatomic);

@@ -3,6 +3,9 @@
 # Copyright (C) 2002 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
 #
 
+ifeq ($(UML_HOST_OS),Darwin)
+obj-y := mmu_darwin.o process.o syscall.o uaccess.o
+else
 obj-y := stub.o mmu.o process.o syscall.o uaccess.o \
 	 stub_exe_embed.o
 
@@ -30,6 +33,8 @@ quiet_cmd_stub_exe = STUB_EXE $@
 STUB_EXE_LDFLAGS = -Wl,-n -static
 
 targets += stub_exe.dbg stub_exe $(stub_exe_objs-y)
+
+endif
 
 # end
 
