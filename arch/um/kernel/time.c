@@ -13,6 +13,7 @@
 #include <linux/interrupt.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
+#include <linux/ptrace.h>
 #include <linux/sched.h>
 #include <linux/sched/clock.h>
 #include <linux/spinlock.h>
@@ -813,6 +814,20 @@ void timer_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs)
 	if (!rcu_watching)
 		ct_irq_exit();
 }
+
+#ifdef UML_HOST_DARWIN
+void darwin_timer_kernel_checkpoint(void)
+{
+	/* Cooperative Darwin timers normally run at guest/kernel or idle
+	 * boundaries.  A kernel path can otherwise spin or repeatedly retry before
+	 * the timer has made need_resched() true.  Safe in-kernel callers use this
+	 * tick source after asynchronous timer delivery has been disabled and only
+	 * after releasing locks, with logical IRQs enabled, matching an ordinary
+	 * interrupt of the current kernel frame.
+	 */
+	darwin_timer_poll(&current_pt_regs()->regs);
+}
+#endif
 
 static int itimer_shutdown(struct clock_event_device *evt)
 {

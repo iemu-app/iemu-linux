@@ -82,6 +82,10 @@
 #include <asm/switch_to.h>
 #include <asm/tlb.h>
 
+#ifdef UML_HOST_DARWIN
+#include <kern_util.h>
+#endif
+
 #define CREATE_TRACE_POINTS
 #include <linux/sched/rseq_api.h>
 #include <trace/events/sched.h>
@@ -7032,6 +7036,18 @@ asmlinkage __visible void __sched schedule(void)
 
 	if (!task_is_running(tsk))
 		sched_submit_work(tsk);
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Darwin's timer deadlines and IPI vectors are cooperative: a CPU
+	 * services them only at a polling boundary.  A caller which yields while
+	 * it stays runnable, such as the retry loops in tty_open(), reaches none
+	 * when nothing else is runnable on its CPU, so the timer or the queued
+	 * wakeup it is waiting for never arrives.  A task which is about to block
+	 * leaves the CPU to the idle loop or to another task, and both poll.
+	 */
+	else if (!irqs_disabled())
+		darwin_timer_kernel_checkpoint();
+#endif
 	__schedule_loop(SM_NONE);
 	sched_update_worker(tsk);
 }
@@ -7469,6 +7485,19 @@ out_unlock:
 #if !defined(CONFIG_PREEMPTION) || defined(CONFIG_PREEMPT_DYNAMIC)
 int __sched __cond_resched(void)
 {
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Darwin's per-CPU timer deadlines are cooperative.  Poll at the
+	 * scheduler's central lock-free kernel boundary before testing
+	 * TIF_NEED_RESCHED, because the expired clock event is what raises that
+	 * flag.  IRQ-disabled callers retain the ordinary no-op behavior.  The
+	 * Darwin safe points in uaccess.c and tlb.c rely on this poll and
+	 * assert that the kernel is built without CONFIG_PREEMPTION.
+	 */
+	if (!irqs_disabled())
+		darwin_timer_kernel_checkpoint();
+#endif
+
 	if (should_resched(0) && !irqs_disabled()) {
 		preempt_schedule_common();
 		return 1;

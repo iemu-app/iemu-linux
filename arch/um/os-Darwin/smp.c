@@ -32,6 +32,7 @@ static uintptr_t cpu_thread_hazards[CONFIG_NR_CPUS];
 static unsigned int pending_ipis[CONFIG_NR_CPUS];
 static unsigned int guest_ipi_sequences[CONFIG_NR_CPUS];
 static unsigned char guest_executing[CONFIG_NR_CPUS];
+static unsigned int spin_relax_counts[CONFIG_NR_CPUS];
 static unsigned char ipi_idle_waiting[CONFIG_NR_CPUS];
 static int ipi_wake_pipes[CONFIG_NR_CPUS][2] = {
 	[0 ... CONFIG_NR_CPUS - 1] = { -1, -1 },
@@ -234,18 +235,30 @@ void darwin_ipi_poll(void)
 
 void darwin_cpu_relax(void)
 {
-	int cpu = uml_curr_cpu();
+	int cpu;
 
 	asm volatile("yield" : : : "memory");
 	/* Darwin signals are wake edges, not Linux interrupt frames.  A carrier
 	 * waiting synchronously for remote kernel work must therefore service a
 	 * pending call-function IPI itself; otherwise two vCPUs can wait on one
-	 * another forever inside csd_lock_wait().  Only enter Linux interrupt code
-	 * when local IRQs are enabled.  Other spin loops retain the ordinary yield.
+	 * another forever inside csd_lock_wait().  Cooperative per-CPU timers also
+	 * need a kernel spin boundary: an rwsem optimistic spinner otherwise never
+	 * receives the tick which sets need_resched(), can monopolize its carrier,
+	 * and prevents an RCU grace period from completing.
+	 *
+	 * Only enter Linux interrupt code when local IRQs are enabled.  Throttle the
+	 * timer check because every call reads the monotonic clock, while keeping IPI
+	 * service immediate.  Each index has exactly one fixed carrier writer.
 	 */
-	if (__atomic_load_n(&pending_ipis[cpu], __ATOMIC_ACQUIRE) != 0 &&
-	    um_get_signals())
+	if (!um_get_signals())
+		return;
+	cpu = uml_curr_cpu();
+	if (__atomic_load_n(&pending_ipis[cpu], __ATOMIC_ACQUIRE) != 0)
 		darwin_ipi_poll();
+	/* IPI completion can migrate this task before it resumes. */
+	cpu = uml_curr_cpu();
+	if ((++spin_relax_counts[cpu] & 0xffU) == 0)
+		darwin_timer_kernel_checkpoint();
 }
 
 int darwin_ipi_idle_fd(void)

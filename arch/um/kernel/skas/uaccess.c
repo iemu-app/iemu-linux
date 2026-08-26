@@ -184,6 +184,31 @@ static void mark_user_page_dirty(unsigned long addr, struct page *page,
 		folio_set_dirty(folio);
 }
 
+#ifdef UML_HOST_DARWIN
+static void darwin_uaccess_checkpoint(bool may_resched)
+{
+	if (!may_resched || !um_get_signals())
+		return;
+
+	/*
+	 * The fault-enabled half of a futex access can retry this path while a
+	 * sibling changes the same mm.  Native preemption normally bounds that
+	 * kernel loop.  Darwin's cooperative PREEMPT_NONE carriers instead need
+	 * an explicit safe point after all mmap and page-table locks have gone.
+	 *
+	 * The may_resched and logical-IRQ gates exclude atomic futex operations and
+	 * any caller that cannot safely enter Linux interrupt code.  Without
+	 * CONFIG_PREEMPTION, cond_resched() polls the per-CPU deadline before
+	 * testing need_resched, because the cooperative timer is what raises that
+	 * request and wakes the RCU grace-period thread.  It then schedules when
+	 * requested and reports an urgent RCU quiescent state when no task switch
+	 * is required.
+	 */
+	BUILD_BUG_ON(IS_ENABLED(CONFIG_PREEMPTION));
+	cond_resched();
+}
+#endif
+
 static struct page *maybe_map(unsigned long virt, int is_write)
 {
 	struct page *page;
@@ -210,6 +235,10 @@ static struct page *maybe_map(unsigned long virt, int is_write)
 		if (handle_uaccess_fault(virt, is_write, &dummy_code) ||
 		    fatal_signal_pending(current))
 			return NULL;
+#ifdef UML_HOST_DARWIN
+		/* Only a fault that may sleep gets here. */
+		darwin_uaccess_checkpoint(true);
+#endif
 	}
 	if (IS_ERR(page))
 		return NULL;
@@ -280,8 +309,12 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
 		page = NULL;
 	}
 #endif
-	if (page == NULL)
+	if (!page) {
+#ifdef UML_HOST_DARWIN
+		darwin_uaccess_checkpoint(may_sleep);
+#endif
 		return -1;
+	}
 
 #ifdef CONFIG_64BIT
 	pagefault_disable();
@@ -312,6 +345,9 @@ static int do_op_one_page(unsigned long addr, int len, int is_write,
 	if (is_write && n >= 0)
 		mark_user_page_dirty(user_addr, page, may_sleep);
 	unpin_user_mapping(page, is_write);
+#ifdef UML_HOST_DARWIN
+	darwin_uaccess_checkpoint(may_sleep);
+#endif
 	return n;
 }
 
