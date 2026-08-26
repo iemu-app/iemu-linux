@@ -2,36 +2,19 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <stdlib.h>
-#include <string.h>
 #include <unistd.h>
 #include <os.h>
+#include "bridge.h"
+
+#define UML_ANONYMOUS_PHYSICAL_MEMORY_PATH "uml:anonymous-physical-memory"
 
 int create_mem_file(unsigned long long length)
 {
-	const char *tmpdir = getenv("TMPDIR");
-	char *name;
-	size_t length_needed;
-	int fd;
+	int fd = darwin_uml_open(UML_ANONYMOUS_PHYSICAL_MEMORY_PATH,
+				 O_RDWR, 0600);
 
-	if (tmpdir == NULL || tmpdir[0] == '\0')
-		tmpdir = "/tmp";
-	length_needed = strlen(tmpdir) + sizeof("/uml-phys-XXXXXX");
-	name = malloc(length_needed);
-	if (name == NULL)
-		return -ENOMEM;
-
-	memcpy(name, tmpdir, strlen(tmpdir));
-	memcpy(name + strlen(tmpdir), "/uml-phys-XXXXXX",
-	       sizeof("/uml-phys-XXXXXX"));
-	fd = mkstemp(name);
-	if (fd < 0) {
-		fd = -errno;
-		free(name);
-		return fd;
-	}
-	unlink(name);
-	free(name);
+	if (fd < 0)
+		return -errno;
 	if (ftruncate(fd, (off_t)length) < 0) {
 		int error = -errno;
 		close(fd);
