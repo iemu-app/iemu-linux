@@ -33,7 +33,8 @@ struct uml_arm64_frame_record {
  * STACK_TOP, and the Darwin host runs the rt_sigreturn syscall itself when a
  * task reaches this address, so no executable guest stack is needed.
  */
-#define UML_DARWIN_SIGRETURN_TRAMPOLINE 0x3fffffffff00UL
+#define UML_DARWIN_SIGRETURN_TRAMPOLINE \
+	(UML_DARWIN_TASK_SIZE - 0x100UL)
 
 /*
  * Unwinders (libgcc, which glibc's backtrace() and thread cancellation use,

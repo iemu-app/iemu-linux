@@ -71,7 +71,7 @@ extern unsigned long stacksizelim;
  * above that host reservation.  Linux still owns the guest virtual address
  * space; the Darwin shadow-MMU maps these addresses into this process.
  */
-#define TASK_UNMAPPED_BASE	(0x100000000000UL)
+#define TASK_UNMAPPED_BASE	(UML_DARWIN_TASK_UNMAPPED_BASE)
 #else
 #define TASK_UNMAPPED_BASE	(0x40000000)
 #endif

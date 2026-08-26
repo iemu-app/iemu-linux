@@ -11,6 +11,7 @@
 #include <kern_util.h>
 #include <longjmp.h>
 #include <os.h>
+#include <darwin-address-space.h>
 #include <skas.h>
 #include <smp.h>
 #include <sys/mman.h>
@@ -22,8 +23,8 @@
  * These checks make an ABI drift fail at the kernel compiler rather than at a
  * guest boundary after register state has been reinterpreted. */
 _Static_assert(sizeof(unsigned long) == 8, "Darwin UML ABI requires LP64");
-_Static_assert(DARWIN_UML_ABI_VERSION == 6U, "unexpected ABI version");
-_Static_assert(DARWIN_UML_ABI_FINGERPRINT == 0x7bfd9a6505527c44ULL,
+_Static_assert(DARWIN_UML_ABI_VERSION == 8U, "unexpected ABI version");
+_Static_assert(DARWIN_UML_ABI_FINGERPRINT == 0x3871ad612337ea76ULL,
 	       "unexpected ABI fingerprint");
 _Static_assert(offsetof(struct uml_pt_regs, orig_x0) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_ORIGINAL_X0_OFFSET,
@@ -446,7 +447,7 @@ void userspace(struct uml_pt_regs *registers)
 			 * into the shadow MMU before asking Linux to resolve a real
 			 * guest page fault.
 			 */
-			if (fault >= 4096 && fault < 0x600000000000UL) {
+			if (fault >= 4096 && uml_darwin_guest_range(fault, 1)) {
 				current_mm_force_sync(fault);
 				retry = darwin_uml_vm_retry_fault(fault,
 					FAULT_EXECUTE(registers->faultinfo),
@@ -481,7 +482,7 @@ void userspace(struct uml_pt_regs *registers)
 			}
 			segv(registers->faultinfo, UPT_IP(registers), 1,
 			     registers, NULL);
-			if (fault >= 4096 && fault < 0x600000000000UL) {
+			if (fault >= 4096 && uml_darwin_guest_range(fault, 1)) {
 				int write = FAULT_WRITE(registers->faultinfo);
 
 				if (current_mm_prefault_host_slot(fault, write) < 0)
