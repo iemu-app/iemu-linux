@@ -125,6 +125,9 @@ const struct seq_operations cpuinfo_op = {
 /* Set in linux_main */
 unsigned long uml_physmem;
 EXPORT_SYMBOL(uml_physmem);
+#ifdef UML_HOST_DARWIN
+unsigned long uml_darwin_native_end = UML_DARWIN_NATIVE_ADDRESS_END;
+#endif
 
 unsigned long uml_reserved; /* Also modified in mem_init */
 unsigned long start_vm;
@@ -298,16 +301,48 @@ static void __init parse_cache_line(char *line)
 	}
 }
 
+#ifdef UML_HOST_DARWIN
+static unsigned long __init darwin_native_auxiliary_size(
+	unsigned long long memory)
+{
+	unsigned long size = PAGE_ALIGN(memory);
+
+	if (size < UML_DARWIN_NATIVE_AUXILIARY_MINIMUM)
+		size = UML_DARWIN_NATIVE_AUXILIARY_MINIMUM;
+	/*
+	 * Capped so RAM plus auxiliary stays inside the signed iOS envelope.
+	 * What vmalloc consumes is bounded by the guest page allocator, not by
+	 * the size of this reservation.
+	 */
+	if (size > UML_DARWIN_NATIVE_AUXILIARY_MAXIMUM)
+		size = UML_DARWIN_NATIVE_AUXILIARY_MAXIMUM;
+	return size;
+}
+#endif
+
 static unsigned long __init get_top_address(char **envp)
 {
 #ifdef UML_HOST_DARWIN
+	unsigned long memory = (physmem_size + PAGE_SIZE - 1) & PAGE_MASK;
+	unsigned long auxiliary = darwin_native_auxiliary_size(memory);
+	unsigned long native_start =
+		(unsigned long)__binary_start & PAGE_MASK;
+
 	/*
-	 * Darwin places the initial pthread stack near 6 GiB, below the linked
-	 * UML kernel.  Use an explicit free high window for kernel vmalloc; guest
-	 * mappings are capped below the kernel separately.
+	 * The host relocates one ET_DYN image into either iOS's low signed window
+	 * or macOS's high native window. Derive the kernel top from that runtime
+	 * base and the same RAM-scaled auxiliary rule instead of baking either
+	 * platform's host ceiling into the shared image.
 	 */
 	(void)envp;
-	return 0x700000000000UL;
+	if (native_start >= UML_DARWIN_GUEST_ADDRESS_LIMIT ||
+	    memory > UML_DARWIN_GUEST_ADDRESS_LIMIT - native_start ||
+	    auxiliary > UML_DARWIN_GUEST_ADDRESS_LIMIT - native_start - memory) {
+		os_warn("Darwin native window exceeds guest address limit\n");
+		exit(1);
+	}
+	uml_darwin_native_end = native_start + memory + auxiliary;
+	return uml_darwin_native_end;
 #else
 	unsigned long top_addr = (unsigned long) &top_addr;
 	int i;
@@ -329,6 +364,9 @@ int __init linux_main(int argc, char **argv, char **envp)
 {
 	unsigned long avail, diff;
 	unsigned long virtmem_size, max_physmem;
+#ifdef UML_HOST_DARWIN
+	unsigned long auxiliary_size;
+#endif
 	unsigned long stack;
 	unsigned int i;
 	int add;
@@ -355,15 +393,16 @@ int __init linux_main(int argc, char **argv, char **envp)
 	/* Limit TASK_SIZE to what is addressable by the page table */
 	task_size = host_task_size;
 #ifdef UML_HOST_DARWIN
-	/* Keep every same-process guest mapping below the kernel ELF window. */
-	task_size = 0x400000000000UL;
+	/* The Darwin software MMU can place guest mappings on both sides of the
+	 * compact native kernel window shared by every Apple product. */
+	task_size = UML_DARWIN_TASK_SIZE;
 #endif
 	if (task_size > (unsigned long long) PTRS_PER_PGD * PGDIR_SIZE)
 		task_size = PTRS_PER_PGD * PGDIR_SIZE;
 
-	/*
-	 * TASK_SIZE needs to be PGDIR_SIZE aligned or else exit_mmap craps
-	 * out
+	/* Keep the task boundary on a whole PGD.  The compact Darwin native
+	 * window is a hole inside the first guest PGD span, not the end of the
+	 * sparse software-MMU address space.
 	 */
 	task_size = task_size & PGDIR_MASK;
 
@@ -422,9 +461,20 @@ int __init linux_main(int argc, char **argv, char **envp)
 	avail = stack - start_vm;
 #ifdef UML_HOST_DARWIN
 	avail = host_task_size - start_vm;
-#endif
+	auxiliary_size = darwin_native_auxiliary_size(physmem_size);
+	if (avail > auxiliary_size)
+		avail = auxiliary_size;
+	/*
+	 * vmalloc owns the whole auxiliary window rather than only as much of
+	 * it as there is RAM. Clamping to physmem_size would leave the tail of
+	 * the window past end_vm, where the kernel fault handler no longer
+	 * recognises a vmalloc address.
+	 */
+	virtmem_size = avail;
+#else
 	if (physmem_size > avail)
 		virtmem_size = avail;
+#endif
 	end_vm = start_vm + virtmem_size;
 
 	if (virtmem_size < physmem_size)

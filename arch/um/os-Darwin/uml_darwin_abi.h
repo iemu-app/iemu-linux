@@ -69,7 +69,9 @@ enum {
 	(DARWIN_UML_FLOATING_POINT_EC | DARWIN_UML_FLOATING_POINT_IL | \
 	 DARWIN_UML_FLOATING_POINT_TFV)
 
+#ifndef DARWIN_UML_SIGRETURN_TRAMPOLINE
 #define DARWIN_UML_SIGRETURN_TRAMPOLINE 0x3fffffffff00ULL
+#endif
 #define DARWIN_UML_NR_RT_SIGRETURN 139ULL
 
 struct darwin_uml_faultinfo {
@@ -118,8 +120,8 @@ struct darwin_uml_guest_fp_registers {
 
 #if defined(__cplusplus)
 #include <stddef.h>
-static_assert(DARWIN_UML_ABI_VERSION == 6U);
-static_assert(DARWIN_UML_ABI_FINGERPRINT == 0x7bfd9a6505527c44ULL);
+static_assert(DARWIN_UML_ABI_VERSION == 8U);
+static_assert(DARWIN_UML_ABI_FINGERPRINT == 0x3871ad612337ea76ULL);
 static_assert(DARWIN_UML_EVENT_FLOATING_POINT_TRAP == 7);
 static_assert(DARWIN_UML_EVENT_PC_ALIGNMENT == 8);
 static_assert(DARWIN_UML_EVENT_STOP == 9);

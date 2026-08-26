@@ -10,10 +10,20 @@
 #include <asm/elf.h>
 #include <linux/unaligned.h>
 #include <sysdep/faultinfo.h>
+#ifdef UML_HOST_DARWIN
+#include <darwin-address-space.h>
+#endif
 
+#ifdef UML_HOST_DARWIN
+#define __under_task_size(addr, size) \
+	(((unsigned long) (addr) < TASK_SIZE) && \
+	 (((unsigned long) (addr) + (size)) < TASK_SIZE) && \
+	 uml_darwin_guest_range((unsigned long)(addr), (unsigned long)(size)))
+#else
 #define __under_task_size(addr, size) \
 	(((unsigned long) (addr) < TASK_SIZE) && \
 	 (((unsigned long) (addr) + (size)) < TASK_SIZE))
+#endif
 
 #define __access_ok_vsyscall(addr, size) \
 	  (((unsigned long) (addr) >= FIXADDR_USER_START) && \

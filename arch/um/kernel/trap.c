@@ -18,6 +18,7 @@
 #include <skas.h>
 
 #ifdef UML_HOST_DARWIN
+#include <darwin-address-space.h>
 extern int darwin_uml_vm_retry_fault(unsigned long address, int execute,
 				     int write);
 #endif
@@ -389,7 +390,11 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 		show_regs(container_of(regs, struct pt_regs, regs));
 		panic("Segfault with no mm");
 	}
-	else if (!is_user && address > PAGE_SIZE && address < TASK_SIZE) {
+	else if (!is_user && address > PAGE_SIZE && address < TASK_SIZE
+#ifdef UML_HOST_DARWIN
+		 && uml_darwin_guest_range(address, 1)
+#endif
+		 ) {
 		show_regs(container_of(regs, struct pt_regs, regs));
 		panic("Kernel tried to access user memory at addr 0x%lx, ip 0x%lx",
 		       address, ip);

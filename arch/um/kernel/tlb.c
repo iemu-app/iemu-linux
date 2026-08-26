@@ -15,6 +15,9 @@
 #include <os.h>
 #include <skas.h>
 #include <kern_util.h>
+#ifdef UML_HOST_DARWIN
+#include <darwin-address-space.h>
+#endif
 
 struct vm_ops {
 	struct mm_id *mm_idp;
@@ -638,6 +641,40 @@ void darwin_tlb_invalidate_range(struct mm_struct *mm, unsigned long start,
 			end - start) < 0)
 		panic("Darwin: unable to invalidate guest mm %lu range %#lx-%#lx",
 		      mm->context.id.darwin_generation, start, end);
+}
+
+static void darwin_tlb_flush_guest_range(struct mm_struct *mm,
+					 unsigned long start,
+					 unsigned long end)
+{
+	if (end <= start)
+		return;
+	um_tlb_mark_sync(mm, start, end);
+	darwin_tlb_invalidate_range(mm, start, end);
+}
+
+/*
+ * No user mapping lies in the native window, yet a user flush can cover it.
+ * Freeing a page table widens the flush to the table's whole span, which
+ * starts inside the window when the table also maps the first pages above
+ * it, and one munmap() can free tables on both sides.  The host takes a
+ * range inside the window for the kernel's own mappings there, whether the
+ * flush drops it or a later replay unmaps it, so a user mm flushes only the
+ * guest ranges beside the window.
+ */
+void darwin_tlb_flush_range(struct mm_struct *mm, unsigned long start,
+			    unsigned long end)
+{
+	unsigned long native_start = uml_darwin_native_address_start();
+	unsigned long native_end = uml_darwin_native_address_end();
+
+	if (mm == &init_mm) {
+		um_tlb_mark_sync(mm, start, end);
+		return;
+	}
+	end = min_t(unsigned long, end, UML_DARWIN_GUEST_ADDRESS_LIMIT);
+	darwin_tlb_flush_guest_range(mm, start, min(end, native_start));
+	darwin_tlb_flush_guest_range(mm, max(start, native_end), end);
 }
 #endif
 
