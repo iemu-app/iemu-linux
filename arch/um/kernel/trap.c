@@ -17,6 +17,11 @@
 #include <os.h>
 #include <skas.h>
 
+#ifdef UML_HOST_DARWIN
+extern int darwin_uml_vm_retry_fault(unsigned long address, int execute,
+				     int write);
+#endif
+
 /*
  * NOTE: UML does not have exception tables. As such, this is almost a copy
  * of the code in mm/memory.c, only adjusting the logic to simply check whether
@@ -136,9 +141,16 @@ fail:
 /*
  * Note this is constrained to return 0, -EFAULT, -EACCES, -ENOMEM by
  * segv().
+ *
+ * A uaccess fault is the kernel's own access to a user address, which UML
+ * resolves by calling this function instead of taking an exception.  It may
+ * wait for mmap_lock like a user fault, but it is not taken in user mode:
+ * FAULT_FLAG_USER stays clear, so userfaultfd refuses it for a descriptor
+ * made with UFFD_USER_MODE_ONLY, as it does for native uaccess.
  */
-int handle_page_fault(unsigned long address, unsigned long ip,
-		      int is_write, int is_user, int *code_out)
+static int handle_page_fault_access(unsigned long address, unsigned long ip,
+				    int is_write, int is_exec, int is_user,
+				    int uaccess, int *code_out)
 {
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
@@ -156,7 +168,7 @@ int handle_page_fault(unsigned long address, unsigned long ip,
 	if (faulthandler_disabled())
 		goto out_nosemaphore;
 
-	if (is_user)
+	if (is_user && !uaccess)
 		flags |= FAULT_FLAG_USER;
 retry:
 	vma = um_lock_mm_and_find_vma(mm, address, is_user);
@@ -168,6 +180,13 @@ retry:
 		if (!(vma->vm_flags & VM_WRITE))
 			goto out;
 		flags |= FAULT_FLAG_WRITE;
+	} else if (is_exec) {
+		/* A readable mapping cannot satisfy an instruction fetch; resolving
+		 * the fault would only retry the fetch forever.
+		 */
+		if (!(vma->vm_flags & VM_EXEC))
+			goto out;
+		flags |= FAULT_FLAG_INSTRUCTION;
 	} else {
 		/* Don't require VM_READ|VM_EXEC for write faults! */
 		if (!(vma->vm_flags & (VM_READ | VM_EXEC)))
@@ -234,6 +253,12 @@ out_of_memory:
 		goto out_nosemaphore;
 	pagefault_out_of_memory();
 	return 0;
+}
+
+int handle_uaccess_fault(unsigned long address, int is_write, int *code_out)
+{
+	return handle_page_fault_access(address, 0, is_write, 0, 1, 1,
+					code_out);
 }
 
 static void show_segv_info(struct uml_pt_regs *regs)
@@ -316,17 +341,35 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 	if (!is_user && regs)
 		current->thread.segv_regs = container_of(regs, struct pt_regs, regs);
 
-	if (!is_user && init_mm.context.sync_tlb_range_to) {
+	if (!is_user && address >= start_vm && address < end_vm) {
 		/*
 		 * Kernel has pending updates from set_ptes that were not
-		 * flushed yet. Syncing them should fix the pagefault (if not
-		 * we'll get here again and panic).
+		 * flushed yet. Force the exact faulting Linux page into this
+		 * snapshot even when an interrupted outer walker already cleared
+		 * its pending range.
 		 */
+#ifdef UML_HOST_DARWIN
+		unsigned long page = address & PAGE_MASK;
+
+		um_tlb_mark_sync(&init_mm, page, page + PAGE_SIZE);
+#endif
 		err = um_tlb_sync(&init_mm);
 		if (err == -ENOMEM)
 			report_enomem();
 		if (err)
 			panic("Failed to sync kernel TLBs: %d", err);
+#ifdef UML_HOST_DARWIN
+		/* A successful walker return is not enough: an absent PTE, wrong
+		 * permission, or failed host repair would otherwise retry this same
+		 * native fault indefinitely. Retry only after the host proves that
+		 * the requested access is now backed by the current mapping.
+		 */
+		err = darwin_uml_vm_retry_fault(address, FAULT_EXECUTE(fi),
+						is_write);
+		if (err != 1)
+			panic("Darwin: kernel TLB repair did not restore %#lx: %d",
+			      address, err);
+#endif
 		goto out;
 	}
 	else if (current->pagefault_disabled) {
@@ -353,8 +396,13 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 	}
 
 	if (SEGV_IS_FIXABLE(&fi))
-		err = handle_page_fault(address, ip, is_write, is_user,
-					&si_code);
+		err = handle_page_fault_access(address, ip, is_write,
+#ifdef UML_HOST_DARWIN
+					       !is_write && FAULT_EXECUTE(fi),
+#else
+					       0,
+#endif
+					       is_user, 0, &si_code);
 	else {
 		err = -EFAULT;
 		/*
@@ -375,7 +423,6 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 		panic("Kernel mode fault at addr 0x%lx, ip 0x%lx",
 		      address, ip);
 	}
-
 	show_segv_info(regs);
 
 	if (err == -EACCES) {

@@ -14,6 +14,10 @@
 #include <asm/pgalloc.h>
 #include <asm/tlb.h>
 
+#ifndef arch_tlb_flush_nested_requires_fullmm
+#define arch_tlb_flush_nested_requires_fullmm(tlb) true
+#endif
+
 #ifndef CONFIG_MMU_GATHER_NO_GATHER
 
 static bool tlb_next_batch(struct mmu_gather *tlb)
@@ -513,7 +517,8 @@ void tlb_finish_mmu(struct mmu_gather *tlb)
 	 * may result in having stale TLB entries for some architectures,
 	 * e.g. aarch64, that could specify flush what level TLB.
 	 */
-	if (mm_tlb_flush_nested(tlb->mm)) {
+	if (mm_tlb_flush_nested(tlb->mm) &&
+	    arch_tlb_flush_nested_requires_fullmm(tlb)) {
 		/*
 		 * The aarch64 yields better performance with fullmm by
 		 * avoiding multiple CPUs spamming TLBI messages at the

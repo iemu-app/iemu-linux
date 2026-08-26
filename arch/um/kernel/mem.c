@@ -72,6 +72,13 @@ void __init arch_mm_preinit(void)
 	 * to be turned on.
 	 */
 	brk_end = (unsigned long) UML_ROUND_UP(sbrk(0));
+#ifdef UML_HOST_DARWIN
+	/*
+	 * The physical-memory alias is MAP_SHARED and must start on a native
+	 * Darwin VM-page boundary, so the break rounds past four guest pages.
+	 */
+	brk_end = ALIGN((unsigned long)&_end, 4 * PAGE_SIZE);
+#endif
 	map_memory(brk_end, __pa(brk_end), uml_reserved - brk_end, 1, 1, 0);
 	memblock_free((void *)brk_end, uml_reserved - brk_end);
 	uml_reserved = brk_end;
