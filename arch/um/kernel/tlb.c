@@ -686,7 +686,20 @@ void flush_tlb_mm(struct mm_struct *mm)
 	for_each_vma(vmi, vma) {
 		um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
 #ifdef UML_HOST_DARWIN
+		/*
+		 * The host invalidation may quiesce every sibling executor.  Once it
+		 * returns no thread-local mapping batch is live, and no caller holds
+		 * a spinlock or an RCU read lock: dup_mmap() and the soft-dirty
+		 * clear hold only mmap locks, and the mmu_gather, which flushes under
+		 * the PTE lock, never comes here (see tlb_flush() in asm/tlb.h).
+		 * With logical IRQs enabled, cond_resched() services an expired
+		 * per-CPU deadline at the PREEMPT_NONE scheduling and RCU boundary
+		 * during a large VMA walk.
+		 */
+		BUILD_BUG_ON(IS_ENABLED(CONFIG_PREEMPTION));
 		darwin_tlb_invalidate_range(mm, vma->vm_start, vma->vm_end);
+		if (um_get_signals())
+			cond_resched();
 #endif
 	}
 }

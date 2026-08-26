@@ -37,6 +37,9 @@ extern unsigned int do_IRQ(int irq, struct uml_pt_regs *regs);
 extern void initial_thread_cb(void (*proc)(void *), void *arg);
 
 extern void timer_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs);
+#ifdef UML_HOST_DARWIN
+void darwin_timer_kernel_checkpoint(void);
+#endif
 
 extern void uml_pm_wake(void);
 
