@@ -45,8 +45,11 @@
 #include <os.h>
 #include "cow.h"
 
-/* Max request size is determined by sector mask - 32K */
+/* Max data request size is determined by the sector mask - 32K. */
 #define UBD_MAX_REQUEST (8 * sizeof(long))
+/* Direct images can batch one large host hole punch per discard request. */
+#define UBD_MAX_DIRECT_DISCARD_SECTORS \
+	(128U * 1024U * 1024U >> SECTOR_SHIFT)
 
 struct io_desc {
 	char *buffer;
@@ -58,6 +61,7 @@ struct io_desc {
 
 struct io_thread_req {
 	struct request *req;
+	bool direct;
 #ifdef UML_HOST_DARWIN
 	struct work_struct work;
 #endif
@@ -893,7 +897,8 @@ static int ubd_add(int n, char **error_out)
 	if (ubd_dev->cow.file)
 		lim.max_hw_sectors = 8 * sizeof(long);
 	if (!ubd_dev->no_trim) {
-		lim.max_hw_discard_sectors = UBD_MAX_REQUEST;
+		lim.max_hw_discard_sectors = ubd_dev->cow.file
+			? UBD_MAX_REQUEST : UBD_MAX_DIRECT_DISCARD_SECTORS;
 		lim.max_write_zeroes_sectors = UBD_MAX_REQUEST;
 	}
 
@@ -1301,6 +1306,7 @@ static struct io_thread_req *ubd_alloc_req(struct ubd *dev, struct request *req,
 		return NULL;
 
 	io_req->req = req;
+	io_req->direct = !dev->cow.file;
 	if (dev->cow.file)
 		io_req->fds[0] = dev->cow.fd;
 	else
@@ -1561,6 +1567,16 @@ static void do_io(struct io_thread_req *req, struct io_desc *desc)
 	if (req_op(req->req) == REQ_OP_FLUSH) {
 		/* fds[0] is always either the rw image or our cow file */
 		req->error = map_error(-os_sync_file(req->fds[0]));
+		return;
+	}
+
+	/* A direct discard has no COW sector mask and is one host operation. */
+	if (req_op(req->req) == REQ_OP_DISCARD && req->direct) {
+		n = os_falloc_punch(req->fds[0], req->offset, desc->length);
+		if (n)
+			req->error = map_error(-n);
+		else
+			req->error = BLK_STS_OK;
 		return;
 	}
 
