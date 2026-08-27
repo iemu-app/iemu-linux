@@ -592,6 +592,7 @@ static int um_suspend_enter(suspend_state_t state)
 	if (WARN_ON(state != PM_SUSPEND_MEM))
 		return -EINVAL;
 
+	um_suspend_notify_entered();
 	/*
 	 * This is identical to the idle sleep, but we've just
 	 * (during suspend) turned off all interrupt sources
