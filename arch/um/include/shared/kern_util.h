@@ -72,6 +72,7 @@ extern void winch(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs,
 extern void fatal_sigsegv(void) __attribute__ ((noreturn));
 
 void um_idle_sleep(void);
+void um_suspend_notify_entered(void);
 
 void kasan_map_memory(void *start, size_t len);
 

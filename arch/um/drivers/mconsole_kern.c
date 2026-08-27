@@ -17,6 +17,7 @@
 #include <linux/sched/debug.h>
 #include <linux/proc_fs.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/syscalls.h>
 #include <linux/utsname.h>
 #include <linux/socket.h>
@@ -189,6 +190,8 @@ void mconsole_proc(struct mc_request *req)
     cad - invoke the Ctrl-Alt-Del handler \n\
     stop - pause the UML; it will do nothing until it receives a 'go' \n\
     go - continue the UML after a 'stop' \n\
+    suspend - enter system suspend until the host sends 'wake' \n\
+    wake - resume a system-suspended UML \n\
     log <string> - make UML enter <string> into the kernel log\n\
     proc <file> - returns the contents of the UML's /proc/<file>\n\
     stack <pid> - returns the stack of the specified pid\n\
@@ -220,6 +223,50 @@ void mconsole_cad(struct mc_request *req)
 void mconsole_go(struct mc_request *req)
 {
 	mconsole_reply(req, "Not stopped", 1, 0);
+}
+
+#ifdef CONFIG_SUSPEND
+static struct mc_request *suspend_request;
+
+void um_suspend_notify_entered(void)
+{
+	struct mc_request *req = xchg(&suspend_request, NULL);
+
+	if (req != NULL)
+		mconsole_reply(req, "suspended", 0, 0);
+}
+
+void mconsole_suspend(struct mc_request *req)
+{
+	struct mc_request *pending;
+	char response[64];
+	int error;
+
+	if (cmpxchg(&suspend_request, NULL, req) != NULL) {
+		mconsole_reply(req, "Suspend already in progress", 1, 0);
+		return;
+	}
+	error = pm_suspend(PM_SUSPEND_MEM);
+	pending = xchg(&suspend_request, NULL);
+	if (pending == NULL)
+		return;
+	snprintf(response, sizeof(response), "Suspend failed: %d", error);
+	mconsole_reply(pending, response, 1, 0);
+}
+#else
+void um_suspend_notify_entered(void)
+{
+}
+
+void mconsole_suspend(struct mc_request *req)
+{
+	mconsole_reply(req, "System suspend is not configured", 1, 0);
+}
+#endif
+
+void mconsole_wake(struct mc_request *req)
+{
+	mconsole_reply(req, "running", 0, 0);
 }
 
 void mconsole_stop(struct mc_request *req)
@@ -744,6 +791,14 @@ static int __init mconsole_init(void)
 		printk(KERN_ERR "Failed to get IRQ for management console\n");
 		goto out;
 	}
+#ifdef CONFIG_SUSPEND
+	err = irq_set_irq_wake(MCONSOLE_IRQ, 1);
+	if (err < 0) {
+		printk(KERN_ERR "Failed to make management console a wake source\n");
+		um_free_irq(MCONSOLE_IRQ, (void *)sock);
+		goto out;
+	}
+#endif
 
 	if (notify_socket != NULL) {
 		notify_socket = kstrdup(notify_socket, GFP_KERNEL);
