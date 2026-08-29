@@ -62,8 +62,9 @@ extern void uml_arm64_tagged_addr_flush_thread(void);
 
 /* Seccomp exposes KSTK_EIP as si_call_addr, so use the guest user PC. */
 #define KSTK_EIP(task) UPT_IP(&(task)->thread.regs.regs)
-#define KSTK_ESP(task) KSTK_REG(task, HOST_SP)
-#define KSTK_EBP(task) KSTK_REG(task, HOST_FP)
+#define KSTK_ESP(task) UPT_SP(&(task)->thread.regs.regs)
+#define KSTK_EBP(task) \
+	UPT_X86_64(&(task)->thread.regs.regs, UML_X86_64_RBP)
 
 #ifdef UML_HOST_DARWIN
 void darwin_cpu_relax(void);
@@ -96,6 +97,14 @@ static __always_inline void cpu_relax(void)
 #define UML_COMPAT_STACK_TOP		AARCH32_VECTORS_BASE
 #define UML_COMPAT_TASK_UNMAPPED_BASE \
 	PAGE_ALIGN(UML_COMPAT_TASK_SIZE / 4)
+#endif
+
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+extern int uml_x86_64_get_tsc_mode(unsigned long address);
+extern int uml_x86_64_set_tsc_mode(unsigned int mode);
+
+#define GET_TSC_CTL(address) uml_x86_64_get_tsc_mode((address))
+#define SET_TSC_CTL(mode) uml_x86_64_set_tsc_mode((mode))
 #endif
 
 #include <asm/processor-generic.h>

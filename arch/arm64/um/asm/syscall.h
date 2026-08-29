@@ -10,32 +10,32 @@ typedef asmlinkage long (*sys_call_ptr_t)(unsigned long, unsigned long,
 
 extern const sys_call_ptr_t sys_call_table[];
 
-#ifdef CONFIG_UML_ARM64_AARCH32
-#include <asm/unistd.h>
-#include <asm/unistd_compat_32.h>
-
-/* The AArch32 table, which asm/syscall_table_32.h generates, and ARM's
- * private calls just past it (cacheflush and set_tls). */
-extern const sys_call_ptr_t compat_sys_call_table[];
-extern long compat_arm_syscall(struct uml_pt_regs *regs, int scno);
-
+/*
+ * The x86-64 slice has two ABIs: the x86-64 table and, for long-mode INT 0x80
+ * and compat tasks, the i386 table. handle_syscall() picks them with these.
+ */
 #define UML_SYSCALL_TABLE(r) \
-	(UPT_AARCH32(r) ? compat_sys_call_table : sys_call_table)
+	(UPT_X86_64_COMPAT_SYSCALL(r) ? sys_call_table : \
+	 uml_x86_64_sys_call_table)
 #define UML_SYSCALL_COUNT(r) \
-	(UPT_AARCH32(r) ? __NR_compat32_syscalls : __NR_syscalls)
+	(UPT_X86_64_COMPAT_SYSCALL(r) ? __NR_syscalls : UML_X86_64_NR_SYSCALLS)
 #define UML_SYSCALL_SCHED_YIELD(r) \
-	(UPT_AARCH32(r) ? __NR_compat32_sched_yield : __NR_sched_yield)
-#define UML_SYSCALL_OUT_OF_TABLE(r, nr) \
-	(UPT_AARCH32(r) ? compat_arm_syscall((r), (nr)) : -ENOSYS)
-#endif
+	(UPT_X86_64_COMPAT_SYSCALL(r) ? __NR_sched_yield : 24)
+#define UML_SYSCALL_OUT_OF_TABLE(r, nr) (-ENOSYS)
 
 static inline int syscall_get_arch(struct task_struct *task)
 {
-#ifdef CONFIG_UML_ARM64_AARCH32
-	if (test_tsk_thread_flag(task, TIF_32BIT))
-		return AUDIT_ARCH_ARM;
-#endif
-	return AUDIT_ARCH_AARCH64;
+	struct uml_pt_regs *regs = &task->thread.regs.regs;
+
+	if (UPT_X86_64_COMPAT_SYSCALL(regs))
+		return AUDIT_ARCH_I386;
+	return AUDIT_ARCH_X86_64;
 }
+
+extern const sys_call_ptr_t uml_x86_64_sys_call_table[];
+int uml_x86_32_syscall_number(int syscall);
+int uml_x86_64_special_syscall(struct uml_pt_regs *regs, long *result);
+long uml_x86_64_arch_prctl(struct uml_pt_regs *regs);
+long uml_x86_64_fixup_uname(struct uml_pt_regs *regs, long result);
 
 #endif

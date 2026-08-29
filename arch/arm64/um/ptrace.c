@@ -1,92 +1,111 @@
 // SPDX-License-Identifier: GPL-2.0
 
-#include <linux/bits.h>
-#include <linux/compat.h>
 #include <linux/elf.h>
 #include <linux/regset.h>
 #include <linux/sched.h>
 #include <linux/uaccess.h>
 #include <asm/ptrace.h>
 #include <asm/user.h>
-#ifdef CONFIG_UML_ARM64_SME
-#include <asm/sigcontext.h>
-#include <uapi/asm/ptrace.h>
-#endif
-#include "sme.h"
-
-/* Native arm64's third and, here, fourth regsets, after the two
- * asm/ptrace.h names. */
-enum {
-	REGSET_TLS = REGSET_FP + 1,
-	REGSET_SYSTEM_CALL,
-#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
-	REGSET_TAGGED_ADDR_CTRL,
-#endif
-	REGSET_BASE_COUNT,
-};
 
 static int register_index(int regno)
 {
-	if (regno < 0 || regno >= UM_FRAME_SIZE ||
+	if (regno < 0 || regno >= sizeof(struct user_regs_struct) ||
 	    (regno & (sizeof(unsigned long) - 1)))
 		return -EINVAL;
 	return regno / sizeof(unsigned long);
 }
 
+static void get_user_regs(const struct uml_pt_regs *guest,
+			  struct user_regs_struct *regs)
+{
+	regs->r15 = UPT_X86_64(guest, UML_X86_64_R15);
+	regs->r14 = UPT_X86_64(guest, UML_X86_64_R14);
+	regs->r13 = UPT_X86_64(guest, UML_X86_64_R13);
+	regs->r12 = UPT_X86_64(guest, UML_X86_64_R12);
+	regs->bp = UPT_X86_64(guest, UML_X86_64_RBP);
+	regs->bx = UPT_X86_64(guest, UML_X86_64_RBX);
+	regs->r11 = UPT_X86_64(guest, UML_X86_64_R11);
+	regs->r10 = UPT_X86_64(guest, UML_X86_64_R10);
+	regs->r9 = UPT_X86_64(guest, UML_X86_64_R9);
+	regs->r8 = UPT_X86_64(guest, UML_X86_64_R8);
+	regs->ax = UPT_X86_64(guest, UML_X86_64_RAX);
+	regs->cx = UPT_X86_64(guest, UML_X86_64_RCX);
+	regs->dx = UPT_X86_64(guest, UML_X86_64_RDX);
+	regs->si = UPT_X86_64(guest, UML_X86_64_RSI);
+	regs->di = UPT_X86_64(guest, UML_X86_64_RDI);
+	/* The system call the task is in, or -1 at any other stop. */
+	regs->orig_ax = UPT_SYSCALL_NR(guest);
+	regs->ip = UPT_X86_64_RIP(guest);
+	regs->cs = upt_x86_64_segment_selector(guest, 1);
+	regs->flags = UPT_X86_64_RFLAGS(guest);
+	regs->sp = UPT_X86_64(guest, UML_X86_64_RSP);
+	regs->ss = upt_x86_64_segment_selector(guest, 2);
+	regs->fs_base = UPT_X86_64_FS_BASE(guest);
+	regs->gs_base = UPT_X86_64_GS_BASE(guest);
+	regs->ds = upt_x86_64_segment_selector(guest, 3);
+	regs->es = upt_x86_64_segment_selector(guest, 0);
+	regs->fs = upt_x86_64_segment_selector(guest, 4);
+	regs->gs = upt_x86_64_segment_selector(guest, 5);
+}
+
+static void set_user_regs(struct uml_pt_regs *guest,
+			  const struct user_regs_struct *regs)
+{
+	UPT_X86_64(guest, UML_X86_64_R15) = regs->r15;
+	UPT_X86_64(guest, UML_X86_64_R14) = regs->r14;
+	UPT_X86_64(guest, UML_X86_64_R13) = regs->r13;
+	UPT_X86_64(guest, UML_X86_64_R12) = regs->r12;
+	UPT_X86_64(guest, UML_X86_64_RBP) = regs->bp;
+	UPT_X86_64(guest, UML_X86_64_RBX) = regs->bx;
+	UPT_X86_64(guest, UML_X86_64_R11) = regs->r11;
+	UPT_X86_64(guest, UML_X86_64_R10) = regs->r10;
+	UPT_X86_64(guest, UML_X86_64_R9) = regs->r9;
+	UPT_X86_64(guest, UML_X86_64_R8) = regs->r8;
+	UPT_X86_64(guest, UML_X86_64_RAX) = regs->ax;
+	UPT_X86_64(guest, UML_X86_64_RCX) = regs->cx;
+	UPT_X86_64(guest, UML_X86_64_RDX) = regs->dx;
+	UPT_X86_64(guest, UML_X86_64_RSI) = regs->si;
+	UPT_X86_64(guest, UML_X86_64_RDI) = regs->di;
+	/* At a system call's entry this runs another call instead, or with -1
+	 * none, as on x86. */
+	UPT_SYSCALL_NR(guest) = regs->orig_ax;
+	guest->orig_x0 = regs->orig_ax;
+	UPT_X86_64_RIP(guest) = regs->ip;
+	upt_x86_64_set_segment_selector(guest, 1, regs->cs);
+	UPT_X86_64_RFLAGS(guest) =
+		(UPT_X86_64_RFLAGS(guest) & ~UML_X86_RFLAGS_TRACER_MASK) |
+		(regs->flags & UML_X86_RFLAGS_TRACER_MASK) | 2;
+	UPT_X86_64(guest, UML_X86_64_RSP) = regs->sp;
+	upt_x86_64_set_segment_selector(guest, 2, regs->ss);
+	UPT_X86_64_FS_BASE(guest) = regs->fs_base;
+	UPT_X86_64_GS_BASE(guest) = regs->gs_base;
+	upt_x86_64_set_segment_selector(guest, 3, regs->ds);
+	upt_x86_64_set_segment_selector(guest, 0, regs->es);
+	upt_x86_64_set_segment_selector(guest, 4, regs->fs);
+	upt_x86_64_set_segment_selector(guest, 5, regs->gs);
+}
+
 unsigned long getreg(struct task_struct *child, int regno)
 {
+	struct user_regs_struct regs;
 	int index = register_index(regno);
 
 	if (index < 0)
 		return 0;
-	return child->thread.regs.regs.gp[index];
-}
-
-/*
- * Native arm64 clears these bits from a PSTATE that a signal frame or a tracer
- * supplies (SPSR_EL1_AARCH64_RES0_BITS).  SS is not the task's either:
- * begin_guest_step() sets it for the one entry that PTRACE_SINGLESTEP asks
- * for, and the engine steps on it whenever it is set.
- */
-#define UML_ARM64_PSTATE_RES0 \
-	(GENMASK_ULL(63, 32) | GENMASK_ULL(27, 26) | GENMASK_ULL(23, 22) | \
-	 GENMASK_ULL(20, 13) | BIT_ULL(5))
-#define UML_ARM64_PSTATE_SS		BIT_ULL(21)
-#define UML_ARM64_PSTATE_NZCV		GENMASK_ULL(31, 28)
-/* EL0t in AArch64 state has M[4:0] zero, and EL0 cannot mask D, A, I or F. */
-#define UML_ARM64_PSTATE_MODE_DAIF	(GENMASK_ULL(9, 6) | GENMASK_ULL(4, 0))
-
-/*
- * Keep the bits of a user-supplied PSTATE that userspace owns: NZCV, TCO, DIT,
- * SSBS and BTYPE.  A mode or DAIF bit makes it invalid; like native
- * valid_user_regs(), reduce it to NZCV and report that, so rt_sigreturn raises
- * SIGSEGV and a tracer's register write fails with -EINVAL.
- */
-bool uml_arm64_valid_user_pstate(struct task_struct *task,
-				 unsigned long *pstate)
-{
-#ifdef CONFIG_UML_ARM64_AARCH32
-	/* The task's ABI, not the value, decides: a tracer cannot switch
-	 * the execution state. */
-	if (test_tsk_thread_flag(task, TIF_32BIT))
-		return uml_arm64_valid_compat_pstate(pstate);
-#endif
-	*pstate &= ~(UML_ARM64_PSTATE_RES0 | UML_ARM64_PSTATE_SS);
-	if (!(*pstate & UML_ARM64_PSTATE_MODE_DAIF))
-		return true;
-	*pstate &= UML_ARM64_PSTATE_NZCV;
-	return false;
+	get_user_regs(&child->thread.regs.regs, &regs);
+	return ((unsigned long *)&regs)[index];
 }
 
 int putreg(struct task_struct *child, int regno, unsigned long value)
 {
+	struct user_regs_struct regs;
 	int index = register_index(regno);
 
 	if (index < 0)
 		return index;
-	if (index == HOST_PSTATE && !uml_arm64_valid_user_pstate(child, &value))
-		return -EINVAL;
-	child->thread.regs.regs.gp[index] = value;
+	get_user_regs(&child->thread.regs.regs, &regs);
+	((unsigned long *)&regs)[index] = value;
+	set_user_regs(&child->thread.regs.regs, &regs);
 	return 0;
 }
 
@@ -116,8 +135,10 @@ long subarch_ptrace(struct task_struct *child, long request,
 static int genregs_get(struct task_struct *target,
 		       const struct user_regset *regset, struct membuf to)
 {
-	membuf_write(&to, target->thread.regs.regs.gp,
-		     sizeof(struct user_regs_struct));
+	struct user_regs_struct regs;
+
+	get_user_regs(&target->thread.regs.regs, &regs);
+	membuf_write(&to, &regs, sizeof(regs));
 	return 0;
 }
 
@@ -126,27 +147,21 @@ static int genregs_set(struct task_struct *target,
 		       unsigned int pos, unsigned int count,
 		       const void *kbuf, const void __user *ubuf)
 {
-	unsigned long regs[sizeof(struct user_regs_struct) /
-			   sizeof(unsigned long)];
-	int ret;
+	struct user_regs_struct regs;
+	int error;
 
-	memcpy(regs, target->thread.regs.regs.gp, sizeof(regs));
-	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, regs, 0,
-				 sizeof(regs));
-	if (ret)
-		return ret;
-	if (!uml_arm64_valid_user_pstate(target, &regs[HOST_PSTATE]))
-		return -EINVAL;
-	memcpy(target->thread.regs.regs.gp, regs, sizeof(regs));
-	return 0;
+	get_user_regs(&target->thread.regs.regs, &regs);
+	error = user_regset_copyin(&pos, &count, &kbuf, &ubuf,
+				   &regs, 0, sizeof(regs));
+	if (!error)
+		set_user_regs(&target->thread.regs.regs, &regs);
+	return error;
 }
 
-/* The FPSIMD registers only: the SME registers after them in the task's
- * tail are not the tracer's to read or write. */
 static int fpregs_get(struct task_struct *target,
 		      const struct user_regset *regset, struct membuf to)
 {
-	membuf_write(&to, target->thread.regs.regs.fp, sizeof(elf_fpregset_t));
+	membuf_write(&to, target->thread.regs.regs.fp, host_fp_size);
 	return 0;
 }
 
@@ -156,98 +171,10 @@ static int fpregs_set(struct task_struct *target,
 		      const void *kbuf, const void __user *ubuf)
 {
 	return user_regset_copyin(&pos, &count, &kbuf, &ubuf,
-		target->thread.regs.regs.fp, 0, sizeof(elf_fpregset_t));
+		target->thread.regs.regs.fp, 0, host_fp_size);
 }
 
-/* NT_ARM_TLS, as native: TPIDR_EL0, then TPIDR2_EL0, which reads as zero
- * and ignores writes while the virtual CPU has no SME. */
-static int tls_get(struct task_struct *target,
-		   const struct user_regset *regset, struct membuf to)
-{
-	membuf_store(&to, target->thread.arch.tpidr_el0);
-	if (uml_arm64_sme_vl)
-		return membuf_store(&to,
-				    uml_arm64_sme_registers(target)->tpidr2);
-	return membuf_zero(&to, sizeof(u64));
-}
-
-static int tls_set(struct task_struct *target,
-		   const struct user_regset *regset, unsigned int pos,
-		   unsigned int count, const void *kbuf,
-		   const void __user *ubuf)
-{
-	unsigned long tls[2] = { target->thread.arch.tpidr_el0 };
-	int error;
-
-	if (uml_arm64_sme_vl)
-		tls[1] = uml_arm64_sme_registers(target)->tpidr2;
-	error = user_regset_copyin(&pos, &count, &kbuf, &ubuf, tls, 0,
-				   sizeof(tls));
-	if (error)
-		return error;
-	target->thread.arch.tpidr_el0 = tls[0];
-	if (uml_arm64_sme_vl)
-		uml_arm64_sme_registers(target)->tpidr2 = tls[1];
-	return 0;
-}
-
-/* NT_ARM_SYSTEM_CALL, as native: the number of the system call the task is
- * in, which a tracer changes at an entry stop to run another call, or to -1
- * to skip it and leave x0 as it stands. */
-int uml_arm64_system_call_get(struct task_struct *target,
-			      const struct user_regset *regset,
-			      struct membuf to)
-{
-	return membuf_store(&to, (int)PT_REGS_SYSCALL_NR(task_pt_regs(target)));
-}
-
-int uml_arm64_system_call_set(struct task_struct *target,
-			      const struct user_regset *regset,
-			      unsigned int pos, unsigned int count,
-			      const void *kbuf, const void __user *ubuf)
-{
-	int syscallno = PT_REGS_SYSCALL_NR(task_pt_regs(target));
-	int error;
-
-	error = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &syscallno, 0,
-				   -1);
-	if (error)
-		return error;
-	PT_REGS_SYSCALL_NR(task_pt_regs(target)) = syscallno;
-	return 0;
-}
-
-#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
-/* NT_ARM_TAGGED_ADDR_CTRL, as native arm64 on a CPU without MTE. */
-static int tagged_addr_ctrl_get(struct task_struct *target,
-				const struct user_regset *regset,
-				struct membuf to)
-{
-	long ctrl = get_tagged_addr_ctrl(target);
-
-	if (WARN_ON_ONCE(IS_ERR_VALUE(ctrl)))
-		return ctrl;
-	return membuf_write(&to, &ctrl, sizeof(ctrl));
-}
-
-static int tagged_addr_ctrl_set(struct task_struct *target,
-				const struct user_regset *regset,
-				unsigned int pos, unsigned int count,
-				const void *kbuf, const void __user *ubuf)
-{
-	long ctrl = get_tagged_addr_ctrl(target);
-	int ret;
-
-	if (WARN_ON_ONCE(IS_ERR_VALUE(ctrl)))
-		return ctrl;
-	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &ctrl, 0, -1);
-	if (ret)
-		return ret;
-	return set_tagged_addr_ctrl(target, ctrl);
-}
-#endif
-
-static const struct user_regset uml_arm64_regsets[] = {
+static const struct user_regset uml_x86_64_regsets[] = {
 	[REGSET_GENERAL] = {
 		USER_REGSET_NOTE_TYPE(PRSTATUS),
 		.n = sizeof(struct user_regs_struct) / sizeof(unsigned long),
@@ -264,91 +191,17 @@ static const struct user_regset uml_arm64_regsets[] = {
 		.regset_get = fpregs_get,
 		.set = fpregs_set,
 	},
-	[REGSET_TLS] = {
-		USER_REGSET_NOTE_TYPE(ARM_TLS),
-		.n = 2,
-		.size = sizeof(void *),
-		.align = sizeof(void *),
-		.regset_get = tls_get,
-		.set = tls_set,
-	},
-	[REGSET_SYSTEM_CALL] = {
-		USER_REGSET_NOTE_TYPE(ARM_SYSTEM_CALL),
-		.n = 1,
-		.size = sizeof(int),
-		.align = sizeof(int),
-		.regset_get = uml_arm64_system_call_get,
-		.set = uml_arm64_system_call_set,
-	},
-#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
-	[REGSET_TAGGED_ADDR_CTRL] = {
-		USER_REGSET_NOTE_TYPE(ARM_TAGGED_ADDR_CTRL),
-		.n = 1,
-		.size = sizeof(long),
-		.align = sizeof(long),
-		.regset_get = tagged_addr_ctrl_get,
-		.set = tagged_addr_ctrl_set,
-	},
-#endif
-#ifdef CONFIG_UML_ARM64_SME
-	/* Only the SME view below has these, as native arm64 with SME. */
-	{
-		USER_REGSET_NOTE_TYPE(ARM_SSVE),
-		.n = DIV_ROUND_UP(SVE_PT_SIZE(UML_ARM64_SME_VQ_MAX,
-					      SVE_PT_REGS_SVE), SVE_VQ_BYTES),
-		.size = SVE_VQ_BYTES,
-		.align = SVE_VQ_BYTES,
-		.regset_get = uml_arm64_ssve_get,
-		.set = uml_arm64_ssve_set,
-	},
-	{
-		USER_REGSET_NOTE_TYPE(ARM_ZA),
-		/* ZA is one variably sized register, reported in SVE_VQ_BYTES
-		 * units as the regset core requires. */
-		.n = DIV_ROUND_UP(ZA_PT_SIZE(UML_ARM64_SME_VQ_MAX),
-				  SVE_VQ_BYTES),
-		.size = SVE_VQ_BYTES,
-		.align = SVE_VQ_BYTES,
-		.regset_get = uml_arm64_za_get,
-		.set = uml_arm64_za_set,
-	},
-	{
-		USER_REGSET_NOTE_TYPE(ARM_ZT),
-		.n = 1,
-		.size = ZT_SIG_REG_BYTES,
-		.align = sizeof(u64),
-		.regset_get = uml_arm64_zt_get,
-		.set = uml_arm64_zt_set,
-	},
-#endif
 };
 
-static const struct user_regset_view uml_arm64_view = {
-	.name = "aarch64",
-	.e_machine = EM_AARCH64,
-	.regsets = uml_arm64_regsets,
-	.n = REGSET_BASE_COUNT,
+static const struct user_regset_view uml_x86_64_view = {
+	.name = "x86_64",
+	.e_machine = EM_X86_64,
+	.regsets = uml_x86_64_regsets,
+	.n = ARRAY_SIZE(uml_x86_64_regsets),
 };
-
-#ifdef CONFIG_UML_ARM64_SME
-static const struct user_regset_view uml_arm64_sme_view = {
-	.name = "aarch64",
-	.e_machine = EM_AARCH64,
-	.regsets = uml_arm64_regsets,
-	.n = ARRAY_SIZE(uml_arm64_regsets),
-};
-#endif
 
 const struct user_regset_view *
 task_user_regset_view(struct task_struct *task)
 {
-#ifdef CONFIG_UML_ARM64_AARCH32
-	if (test_tsk_thread_flag(task, TIF_32BIT) || is_compat_task())
-		return uml_arm64_aarch32_regset_view(task);
-#endif
-#ifdef CONFIG_UML_ARM64_SME
-	if (uml_arm64_sme_vl)
-		return &uml_arm64_sme_view;
-#endif
-	return &uml_arm64_view;
+	return &uml_x86_64_view;
 }

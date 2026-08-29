@@ -38,7 +38,12 @@ void flush_thread(void)
 	 * user_pt_regs and the FPSIMD image zeroed by get_safe_registers().
 	 */
 	current_pt_regs()->regs.fpmr = 0;
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	/* x86 keeps a task's PR_SET_TSC mode across execve. */
+	current_pt_regs()->regs.svcr &= UML_X86_64_TSC_SIGSEGV;
+#else
 	current_pt_regs()->regs.svcr = 0;
+#endif
 	memset(current_pt_regs()->regs.compat_tls, 0,
 	       sizeof(current_pt_regs()->regs.compat_tls));
 	current_pt_regs()->regs.tpidrro = 0;
