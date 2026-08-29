@@ -503,6 +503,9 @@ void relay_signal(int sig, struct siginfo *si, struct uml_pt_regs *regs,
 		struct faultinfo *fi = UPT_FAULTINFO(regs);
 		current->thread.arch.faultinfo = *fi;
 		force_sig_fault(sig, code, (void __user *)FAULT_ADDRESS(*fi));
+	} else if (err == 0 && code == SI_KERNEL) {
+		/* A trap such as x86 INT3 carries no fault address. */
+		force_sig(sig);
 	} else {
 		printk(KERN_ERR "Attempted to relay unknown signal %d (si_code = %d) with errno %d\n",
 		       sig, code, err);
