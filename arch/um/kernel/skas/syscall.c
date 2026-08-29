@@ -65,6 +65,7 @@ void handle_syscall(struct uml_pt_regs *r)
 {
 	struct pt_regs *regs = container_of(r, struct pt_regs, regs);
 	int syscall;
+	bool compat;
 
 	/* Initialize the syscall number and default return value. */
 	UPT_SYSCALL_NR(r) = UPT_SYSCALL_ARCH_NR(r);
@@ -79,6 +80,21 @@ void handle_syscall(struct uml_pt_regs *r)
 		goto out;
 
 	syscall = UPT_SYSCALL_NR(r);
+	compat = UPT_X86_64_COMPAT_SYSCALL(r);
+	if (!compat) {
+		long result;
+
+		if (uml_x86_64_special_syscall(r, &result)) {
+			PT_REGS_SET_SYSCALL_RETURN(regs, result);
+			goto out;
+		}
+	}
+	if (!compat && syscall == 158) {
+		PT_REGS_SET_SYSCALL_RETURN(regs, uml_x86_64_arch_prctl(r));
+		goto out;
+	}
+	if (compat)
+		syscall = uml_x86_32_syscall_number(syscall);
 
 	/*
 	 * If no time passes, then sched_yield may not actually yield, causing
@@ -103,6 +119,9 @@ void handle_syscall(struct uml_pt_regs *r)
 					UPT_SYSCALL_ARG4(&regs->regs),
 					UPT_SYSCALL_ARG5(&regs->regs),
 					UPT_SYSCALL_ARG6(&regs->regs));
+		if ((!compat && UPT_SYSCALL_NR(r) == 63) ||
+		    (compat && UPT_SYSCALL_NR(r) == 122))
+			ret = uml_x86_64_fixup_uname(r, ret);
 
 		PT_REGS_SET_SYSCALL_RETURN(regs, ret);
 
