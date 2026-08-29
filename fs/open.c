@@ -1421,8 +1421,8 @@ struct file *file_open_root(const struct path *root,
 }
 EXPORT_SYMBOL(file_open_root);
 
-static int do_sys_openat2(int dfd, const char __user *filename,
-			  struct open_how *how)
+int do_sys_openat2(int dfd, const char __user *filename,
+		   struct open_how *how)
 {
 	struct open_flags op;
 	struct filename *tmp;
