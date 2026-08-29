@@ -15,6 +15,7 @@
 #include <sysdep/faultinfo.h>
 #include <sysdep/ptrace.h>
 #include <smp.h>
+#include "internal.h"
 
 struct darwin_signal_state {
 	volatile sig_atomic_t enabled;
@@ -98,14 +99,23 @@ static void common_signal_handler(int signal, siginfo_t *info,
 	struct uml_pt_regs registers;
 
 	registers_from_ucontext(&registers, context);
-	os_warn("Darwin POSIX signal=%d pc=%p\n", signal,
-		(void *)UPT_IP(&registers));
-	if (signal == SIGSEGV || signal == SIGBUS) {
+	if (signal == SIGSEGV || signal == SIGBUS)
 		fault_from_ucontext(&registers.faultinfo, context, info);
-		os_warn("Darwin POSIX fault signal=%d pc=%p far=%p esr=%#x\n",
-			signal, (void *)UPT_IP(&registers),
-			(void *)FAULT_ADDRESS(registers.faultinfo),
-			context->uc_mcontext->__es.__esr);
+	/* A fault that segv() resumes at a nofault accessor's recovery point is
+	 * that accessor's expected result, not a report.  Report every other
+	 * signal before handling it: a handler that wedges leaves nothing else.
+	 * vsnprintf hashes %p, which hides exactly the addresses a fatal fault
+	 * report exists to show.  Print every address literally.
+	 */
+	if (signal != SIGSEGV ||
+	    !segv_resumes_at_recovery(FAULT_ADDRESS(registers.faultinfo))) {
+		os_warn("Darwin POSIX signal=%d pc=%#lx\n", signal,
+			UPT_IP(&registers));
+		if (signal == SIGSEGV || signal == SIGBUS)
+			os_warn("Darwin POSIX fault signal=%d pc=%#lx far=%#lx esr=%#x\n",
+				signal, UPT_IP(&registers),
+				FAULT_ADDRESS(registers.faultinfo),
+				context->uc_mcontext->__es.__esr);
 	}
 	if (sig_info[signal] != NULL)
 		sig_info[signal](signal, (struct siginfo *)info, &registers,
@@ -127,12 +137,84 @@ static void run_timer(ucontext_t *context)
 	timer_handler(SIGALRM, NULL, &registers);
 }
 
+/* Signal dispositions are process-wide, so the emulator's own host threads
+ * share UML's SIGSEGV, SIGBUS, SIGTRAP, SIGILL and SIGFPE handlers.  Report
+ * such a fault or trap against its real thread and address, then let the host
+ * disposition terminate the process on the faulting instruction rather than
+ * repairing a guest mapping for it or panicking the guest.
+ */
+static void darwin_report_foreign_fault(int signal, const siginfo_t *info,
+					const ucontext_t *context)
+{
+	struct sigaction restore = { };
+
+	if (context != NULL) {
+		const arm_exception_state64_t *exception =
+			&context->uc_mcontext->__es;
+		const arm_thread_state64_t *state = &context->uc_mcontext->__ss;
+
+		os_warn("Darwin host fault: signal=%d esr=%#x far=%#lx pc=%#lx sp=%#lx lr=%#lx\n",
+			signal, exception->__esr,
+			(unsigned long)exception->__far,
+			(unsigned long)__darwin_arm_thread_state64_get_pc(
+				*state),
+			(unsigned long)__darwin_arm_thread_state64_get_sp(
+				*state),
+			(unsigned long)__darwin_arm_thread_state64_get_lr(
+				*state));
+	} else {
+		os_warn("Darwin host fault: signal=%d address=%#lx\n", signal,
+			(unsigned long)info->si_addr);
+	}
+	os_warn("Darwin host fault: taken on a host thread which owns no virtual CPU; the guest is not the faulting agent\n");
+
+	restore.sa_handler = SIG_DFL;
+	sigemptyset(&restore.sa_mask);
+	(void)sigaction(signal, &restore, NULL);
+}
+
+/* ITIMER_REAL is process-directed, so the host may hand SIGALRM to any
+ * emulator thread that leaves it unblocked.  Running the tick there would take
+ * CPU0's IRQ state and timer while CPU0 itself runs them.  Block SIGALRM on that
+ * thread from the handler's return on, and raise the tick again for the
+ * process, which delivers it to CPU0's carrier or keeps it pending until the
+ * carrier unblocks it.
+ */
+static void darwin_refuse_foreign_alarm(ucontext_t *context)
+{
+	os_warn("Darwin host alarm: taken on a host thread which owns no virtual CPU; blocked there and passed to CPU0\n");
+	if (context != NULL)
+		sigaddset(&context->uc_sigmask, SIGALRM);
+	(void)kill(getpid(), SIGALRM);
+}
+
 static void hard_handler(int signal, siginfo_t *info, void *pointer)
 {
 	ucontext_t *context = pointer;
-	struct darwin_signal_state *state = local_signal_state();
+	struct darwin_signal_state *state;
 	int saved_errno = errno;
-	int previous = state->enabled;
+	int previous;
+
+	/* A synchronous fault is delivered to the thread which took it.  Only a
+	 * thread owning a virtual CPU has a Linux current task and per-CPU IRQ
+	 * state to speak for, so any other thread's fault must neither enter the
+	 * guest fault path nor mask CPU0's interrupts.
+	 */
+	if ((signal == SIGSEGV || signal == SIGBUS || signal == SIGTRAP ||
+	     signal == SIGILL || signal == SIGFPE) &&
+	    darwin_carrier_cpu() < 0) {
+		darwin_report_foreign_fault(signal, info, context);
+		errno = saved_errno;
+		return;
+	}
+	if (signal == SIGALRM && darwin_carrier_cpu() < 0) {
+		darwin_refuse_foreign_alarm(context);
+		errno = saved_errno;
+		return;
+	}
+
+	state = local_signal_state();
+	previous = state->enabled;
 
 	if (signal == SIGALRM) {
 		if (!previous || state->alarm_active) {
