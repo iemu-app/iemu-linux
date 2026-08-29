@@ -85,12 +85,24 @@ _Static_assert(UML_ARM64_SME_P_OFFSET(64, 3) ==
 #define DARWIN_GUEST_SIGBUS 7
 /* Linux asm-generic/siginfo.h values differ from Darwin's floating-point
  * si_code values, so keep the guest ABI numbers explicit at this boundary. */
+#define DARWIN_GUEST_FPE_INTDIV 1
 #define DARWIN_GUEST_FPE_FLTDIV 3
 #define DARWIN_GUEST_FPE_FLTOVF 4
 #define DARWIN_GUEST_FPE_FLTUND 5
 #define DARWIN_GUEST_FPE_FLTRES 6
 #define DARWIN_GUEST_FPE_FLTINV 7
 #define DARWIN_GUEST_FPE_FLTUNK 14
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+/* Linux's ILL_ILLOPN, which Darwin's signal.h numbers 4, for x86 #UD. */
+#define DARWIN_GUEST_ILL_ILLOPN 2
+#define DARWIN_GUEST_X86_TRAP_UD 6
+#define DARWIN_GUEST_X86_TRAP_SS 12
+#define DARWIN_GUEST_X86_TRAP_MF 16
+#define DARWIN_GUEST_X86_TRAP_XM 19
+/* The #PF error code's U bit: every fault the engine reports is a user
+ * access. */
+#define DARWIN_GUEST_X86_PF_USER 4
+#endif
 /* PSTATE.SS, and the ESR exception class of the software-step exception it
  * raises: the engine retires one instruction and reports that class. */
 #define DARWIN_GUEST_PSTATE_SS (1UL << 21)
@@ -355,6 +367,39 @@ static int floating_point_signal_code(unsigned int syndrome)
 	return DARWIN_GUEST_FPE_FLTUNK;
 }
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+/*
+ * Like x86's fpu__exception_code().  The host reports an x87 #MF with the
+ * status word in the error code's low half and the control word in its high
+ * half, and a SIMD #XM with MXCSR; the unmasked pending flags pick the code
+ * in native priority: invalid, divide by zero, overflow, denormal or
+ * underflow, precision.  #DE, vector 0, is an integer divide error.
+ */
+static int x86_floating_point_signal_code(const struct faultinfo *fault)
+{
+	unsigned int status = (unsigned int)fault->error_code;
+	unsigned int pending;
+
+	if (fault->trap_no == DARWIN_GUEST_X86_TRAP_MF)
+		pending = status & ~(status >> 16);
+	else if (fault->trap_no == DARWIN_GUEST_X86_TRAP_XM)
+		pending = status & ~(status >> 7);
+	else
+		return DARWIN_GUEST_FPE_INTDIV;
+	if (pending & 0x01)
+		return DARWIN_GUEST_FPE_FLTINV;
+	if (pending & 0x04)
+		return DARWIN_GUEST_FPE_FLTDIV;
+	if (pending & 0x08)
+		return DARWIN_GUEST_FPE_FLTOVF;
+	if (pending & 0x12)
+		return DARWIN_GUEST_FPE_FLTUND;
+	if (pending & 0x20)
+		return DARWIN_GUEST_FPE_FLTRES;
+	return 0;
+}
+#endif
+
 void userspace(struct uml_pt_regs *registers)
 {
 	/* Deliver the host timer only at kernel/guest boundaries.  Allowing a
@@ -462,7 +507,7 @@ void userspace(struct uml_pt_regs *registers)
 			if (registers->svcr & UML_ARM64_SVCR_SM)
 				uml_arm64_sme_syscall_enter();
 #endif
-			registers->orig_x0 = UPT_X(registers, 0);
+			UPT_SAVE_ORIGINAL_SYSCALL(registers);
 			handle_syscall(registers);
 			/* copy_mm() records the parent's COW protection changes in
 			 * UML's normal TLB synchronization state.  The next userspace
@@ -496,6 +541,10 @@ void userspace(struct uml_pt_regs *registers)
 				if (retry > 0)
 					break;
 			}
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+			registers->faultinfo.error_code |=
+				DARWIN_GUEST_X86_PF_USER;
+#endif
 			segv(registers->faultinfo, UPT_IP(registers), 1,
 			     registers, NULL);
 			if (fault >= 4096 && uml_darwin_guest_range(fault, 1)) {
@@ -532,13 +581,24 @@ void userspace(struct uml_pt_regs *registers)
 		case DARWIN_UML_EVENT_FLOATING_POINT_TRAP:
 		{
 			siginfo_t signal_info = { 0 };
+#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
 			unsigned int syndrome =
 				(unsigned int)registers->faultinfo.error_code;
+#endif
 
 			signal_info.si_signo = SIGFPE;
 			signal_info.si_errno = 0;
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+			/* #DE from DIV, IDIV or AAM base zero, or an unmasked x87
+			 * (#MF) or SIMD (#XM) exception, whose code comes from
+			 * the pending flags the host reports as the error code. */
+			signal_info.si_code =
+				x86_floating_point_signal_code(&registers->faultinfo);
+			registers->faultinfo.error_code = 0;
+#else
 			signal_info.si_code =
 				floating_point_signal_code(syndrome);
+#endif
 			signal_info.si_addr = (void *)UPT_IP(registers);
 			registers->is_user = 1;
 			block_signals_trace();
@@ -561,7 +621,14 @@ void userspace(struct uml_pt_regs *registers)
 			 */
 			registers->faultinfo.error_code = 0;
 			registers->faultinfo.cr2 = UPT_IP(registers);
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+			/* x86 #UD, vector 6, which x86 Linux delivers with
+			 * ILL_ILLOPN. */
+			registers->faultinfo.trap_no = DARWIN_GUEST_X86_TRAP_UD;
+			signal_code = DARWIN_GUEST_ILL_ILLOPN;
+#else
 			registers->faultinfo.trap_no = 0;
+#endif
 #ifdef CONFIG_UML_ARM64_AARCH32
 			if (UPT_AARCH32(registers)) {
 				/* The three encodings a debugger plants on an
@@ -655,16 +722,52 @@ void userspace(struct uml_pt_regs *registers)
 			int stepped = registers->faultinfo.trap_no ==
 				DARWIN_GUEST_SOFTWARE_STEP;
 
-			registers->faultinfo.error_code = 0;
 			registers->faultinfo.cr2 = UPT_IP(registers);
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+			if (registers->faultinfo.trap_no == 4 ||
+			    registers->faultinfo.trap_no == 5 ||
+			    registers->faultinfo.trap_no ==
+			    DARWIN_GUEST_X86_TRAP_SS ||
+			    registers->faultinfo.trap_no == 13) {
+				/* #OF from INTO or INT 4, #BR from BOUND, #SS from a
+				 * non-canonical stack address, and a #GP such as RDTSC
+				 * under PR_TSC_SIGSEGV reach native userspace with
+				 * Linux SI_KERNEL, a name Darwin's signal.h does not
+				 * define, and no fault address: #SS as SIGBUS and the
+				 * rest as SIGSEGV.  The host's error code stays, as
+				 * the selector index a #GP from INT n names. */
+				registers->faultinfo.cr2 = 0;
+				signal_info.si_signo =
+					registers->faultinfo.trap_no ==
+					DARWIN_GUEST_X86_TRAP_SS ?
+					DARWIN_GUEST_SIGBUS : SIGSEGV;
+				signal_info.si_errno = 0;
+				signal_info.si_code = 0x80;
+				signal_info.si_addr = NULL;
+			} else {
+				/* INT3 is the x86 #BP trap.  Native Linux delivers it
+				 * as SIGTRAP with SI_KERNEL and no address, which is
+				 * how debuggers recognize their own breakpoints. */
+				registers->faultinfo.error_code = 0;
+				registers->faultinfo.trap_no = 3;
+				registers->faultinfo.cr2 = 0;
+				signal_info.si_signo = SIGTRAP;
+				signal_info.si_errno = 0;
+				signal_info.si_code = 0x80;
+				signal_info.si_addr = NULL;
+			}
+#else
+			registers->faultinfo.error_code = 0;
 			registers->faultinfo.trap_no = 0;
 			signal_info.si_signo = SIGTRAP;
 			signal_info.si_errno = 0;
 			signal_info.si_code = stepped ? TRAP_TRACE : TRAP_BRKPT;
 			signal_info.si_addr = (void *)UPT_IP(registers);
+#endif
 			registers->is_user = 1;
 			block_signals_trace();
-			relay_signal(SIGTRAP, (struct siginfo *)&signal_info,
+			relay_signal(signal_info.si_signo,
+				     (struct siginfo *)&signal_info,
 				     registers, NULL);
 			unblock_signals_trace();
 			registers->is_user = 0;
