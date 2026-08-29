@@ -23,16 +23,28 @@ config UML_ARM64
 	select UML_SUBARCH_SUPPORTS_SMP
 
 # Every arm64 task carries SME registers in its Darwin bridge tail, and gets
-# SME task state when the host implements SME for the run.
+# SME task state when the host implements SME for the run.  x86-64 tasks have
+# none.
 config UML_ARM64_SME
-	def_bool y
+	def_bool !UML_X86_64_USERSPACE_ONLY
+
+config UML_X86_64_USERSPACE_ONLY
+	bool "Run x86-64 userspace exclusively"
+	depends on PAGE_SIZE_4KB
+	select UML_DARWIN_MM_SHARED
+	help
+	  Build the dedicated Darwin UML compatibility slice whose kernel
+	  remains arm64.  Every userspace task uses the Linux x86-64 ABI, and
+	  arm64 userspace executables are rejected.  This slice requires 4 KiB
+	  guest pages and must not be selected by a native arm64 slice.
 
 # Every arm64 task may run AArch32 code (armhf and Android's armeabi-v7a) as
 # arm64 Linux's COMPAT does, once the host's engine implements it.  Until
 # then the compat HWCAPs read zero, a 32-bit executable gets ENOEXEC and
 # personality(PER_LINUX32) fails.
+# The x86-64 slice has no arm64 userspace.
 config UML_ARM64_AARCH32
-	def_bool y
+	def_bool !UML_X86_64_USERSPACE_ONLY
 	select ARCH_WANT_COMPAT_IPC_PARSE_VERSION
 	select AUDIT_ARCH_COMPAT_GENERIC
 	select COMPAT_OLD_SIGACTION
@@ -47,9 +59,10 @@ config COMPAT
 # PR_SET_TAGGED_ADDR_CTRL, NT_ARM_TAGGED_ADDR_CTRL and the
 # abi.tagged_addr_disabled sysctl.  A task may pass a tagged pointer only
 # while the host's engines ignore the top byte of a data address (TBI0), which
-# the kernel asks the host at boot.
+# the kernel asks the host at boot.  x86-64 tasks have no such byte, so the
+# x86-64 slice has no tagged-address ABI.
 config UML_ARM64_TAGGED_ADDR_ABI
-	def_bool y
+	def_bool !UML_X86_64_USERSPACE_ONLY
 
 config KUSER_HELPERS
 	bool "Enable kuser helpers page for 32-bit applications"
@@ -92,4 +105,4 @@ config GENERIC_CSUM
 # are plain system calls.  An AArch32 task has none, and the x86-64 slice's
 # tasks run x86 code.
 config UML_ARM64_VDSO
-	def_bool y
+	def_bool !UML_X86_64_USERSPACE_ONLY

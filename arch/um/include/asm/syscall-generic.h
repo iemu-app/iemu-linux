@@ -71,7 +71,7 @@ static inline void syscall_get_arguments(struct task_struct *task,
 					 struct pt_regs *regs,
 					 unsigned long *args)
 {
-	const struct uml_pt_regs *r = &regs->regs;
+	struct uml_pt_regs *r = &regs->regs;
 
 	*args++ = UPT_SYSCALL_ENTRY_ARG1(r);
 	*args++ = UPT_SYSCALL_ARG2(r);
