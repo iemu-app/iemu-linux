@@ -72,6 +72,29 @@ static inline void eventpoll_release(struct file *file) {}
 
 #endif
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+unsigned int uml_x86_64_epoll_event_size(void);
+struct epoll_event __user *
+uml_x86_64_epoll_put_uevent(__poll_t revents, __u64 data,
+			    struct epoll_event __user *uevent);
+
+static inline unsigned int epoll_event_user_size(void)
+{
+	return uml_x86_64_epoll_event_size();
+}
+
+static inline struct epoll_event __user *
+epoll_put_uevent(__poll_t revents, __u64 data,
+		 struct epoll_event __user *uevent)
+{
+	return uml_x86_64_epoll_put_uevent(revents, data, uevent);
+}
+#else
+static inline unsigned int epoll_event_user_size(void)
+{
+	return sizeof(struct epoll_event);
+}
+
 #if defined(CONFIG_ARM) && defined(CONFIG_OABI_COMPAT)
 /* ARM OABI has an incompatible struct layout and needs a special handler */
 extern struct epoll_event __user *
@@ -88,6 +111,7 @@ epoll_put_uevent(__poll_t revents, __u64 data,
 
 	return uevent+1;
 }
+#endif
 #endif
 
 #endif /* #ifndef _LINUX_EVENTPOLL_H */
