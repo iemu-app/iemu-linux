@@ -2675,7 +2675,7 @@ static int ep_check_params(struct file *file, struct epoll_event __user *evs,
 		return -EINVAL;
 
 	/* Verify that the area passed by the user is writeable */
-	if (!access_ok(evs, maxevents * sizeof(struct epoll_event)))
+	if (!access_ok(evs, maxevents * epoll_event_user_size()))
 		return -EFAULT;
 
 	/*

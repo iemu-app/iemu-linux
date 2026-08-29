@@ -22,45 +22,25 @@
 #define UPT_IP(regs) REGS_IP((regs)->gp)
 #define UPT_PSTATE(regs) REGS_PSTATE((regs)->gp)
 
-/*
- * PSTATE.nRW: the task runs AArch32 code, whose R0-R14 are x0-x14 and whose
- * syscall number is r7 rather than x8 (asm/aarch32.h).  The stack pointer
- * that UPT_SP() names is the A64 one; an AArch32 task's is x13.
- */
-#define UML_ARM64_PSTATE_NRW 0x10UL
-#define UML_ARM64_PSTATE_T 0x20UL
-#define UPT_AARCH32(regs) ((UPT_PSTATE(regs) & UML_ARM64_PSTATE_NRW) != 0)
-#define UPT_USER_SP(regs) \
-	(UPT_AARCH32(regs) ? UPT_X((regs), 13) : UPT_SP(regs))
-#define UPT_SYSCALL_ARCH_NR(regs) \
-	(UPT_AARCH32(regs) ? (unsigned int)UPT_X((regs), 7) : \
-	 UPT_X((regs), 8))
-
-/*
- * x0 is both the first argument and the return-value register, and, as on
- * native arm64, it is the argument until the call returns: a tracer reads it
- * at the entry stop, and what it writes there is what the call gets.  orig_x0
- * is the argument as the task passed it, which the Darwin host records at
- * every entry; the system call reports (syscall_get_arguments, audit) and a
- * restart use it.
- */
-#define UPT_SYSCALL_ARG1(regs) UPT_X((regs), 0)
-#define UPT_SYSCALL_ENTRY_ARG1(regs) ((regs)->orig_x0)
-#define UPT_SYSCALL_ARG2(regs) UPT_X((regs), 1)
-#define UPT_SYSCALL_ARG3(regs) UPT_X((regs), 2)
-#define UPT_SYSCALL_ARG4(regs) UPT_X((regs), 3)
-#define UPT_SYSCALL_ARG5(regs) UPT_X((regs), 4)
-#define UPT_SYSCALL_ARG6(regs) UPT_X((regs), 5)
-#define UPT_SYSCALL_ROLLBACK(regs) \
-	(UPT_X((regs), 0) = (regs)->orig_x0)
-/*
- * As in el0_svc_common(), the system call number is an int and -1
- * (NO_SYSCALL) is the one number handle_syscall() presets x0 for.  A tracer
- * or seccomp that sets it skips the call and leaves x0 as it wrote it; any
- * other number the kernel has no call for returns -ENOSYS.
- */
-#define UPT_SYSCALL_PRESET_ENOSYS(regs) ((int)UPT_SYSCALL_NR(regs) == -1)
-#define UPT_SYSCALL_REPORT_ENOSYS(regs, nr) ((nr) != -1)
+enum uml_x86_64_register {
+	UML_X86_64_RAX,
+	UML_X86_64_RCX,
+	UML_X86_64_RDX,
+	UML_X86_64_RBX,
+	UML_X86_64_RSP,
+	UML_X86_64_RBP,
+	UML_X86_64_RSI,
+	UML_X86_64_RDI,
+	UML_X86_64_R8,
+	UML_X86_64_R9,
+	UML_X86_64_R10,
+	UML_X86_64_R11,
+	UML_X86_64_R12,
+	UML_X86_64_R13,
+	UML_X86_64_R14,
+	UML_X86_64_R15,
+	UML_X86_64_REGISTER_COUNT,
+};
 
 struct uml_pt_regs {
 	unsigned long gp[MAX_REG_NR];
@@ -85,70 +65,135 @@ struct uml_pt_regs {
 	unsigned long compat_tls[3][2];
 	/*
 	 * TPIDRURO of an AArch32 task, in bits 31:0, which the host reads and
-	 * never writes; zero for every other task.
+	 * never writes; zero for every other task, as in every kernel of this
+	 * bridge ABI.
 	 */
 	unsigned long tpidrro;
 	unsigned long fp[];
 };
+
+#define UPT_X86_64(regs, n) UPT_X((regs), (n))
+#define UPT_X86_64_RIP(regs) UPT_IP(regs)
+#define UPT_X86_64_RFLAGS(regs) UPT_X((regs), 16)
+/*
+ * The RFLAGS bits a task controls, as on Linux x86: a signal frame restores
+ * FIX_EFLAGS (CF, PF, AF, ZF, SF, TF, DF, OF, RF and AC), and a tracer may
+ * also change NT (ptrace's FLAG_MASK). IF, IOPL, VM, VIF, VIP and ID keep
+ * the task's value. start_thread() starts a task with IF and reserved bit 1,
+ * which the Darwin host also sets on every entry to the task.
+ */
+#define UML_X86_RFLAGS_RESTORE_MASK 0x50dd5UL
+#define UML_X86_RFLAGS_TRACER_MASK (UML_X86_RFLAGS_RESTORE_MASK | (1UL << 14))
+#define UML_X86_RFLAGS_INITIAL 0x202UL
+#define UPT_X86_64_FS_BASE(regs) UPT_X((regs), 17)
+#define UPT_X86_64_GS_BASE(regs) UPT_X((regs), 18)
+#define UML_X86_64_COMPAT_SYSCALL (1UL << 32)
+/* PR_SET_TSC(PR_TSC_SIGSEGV): RDTSC and RDTSCP raise #GP. */
+#define UML_X86_64_TSC_SIGSEGV (1UL << 34)
+
+static inline int upt_x86_64_compat_syscall(const struct uml_pt_regs *regs)
+{
+	return !!(regs->svcr & UML_X86_64_COMPAT_SYSCALL);
+}
+
+#define UPT_X86_64_COMPAT_SYSCALL(regs) \
+	upt_x86_64_compat_syscall(regs)
+
+static inline unsigned short
+upt_x86_64_segment_selector(const struct uml_pt_regs *regs, unsigned int index)
+{
+	if (index < 4)
+		return regs->fpmr >> (index * 16);
+	return regs->svcr >> ((index - 4) * 16);
+}
+
+static inline void
+upt_x86_64_set_segment_selector(struct uml_pt_regs *regs, unsigned int index,
+				unsigned short selector)
+{
+	unsigned int shift;
+	unsigned long *packed;
+
+	if (index < 4) {
+		shift = index * 16;
+		packed = &regs->fpmr;
+	} else {
+		shift = (index - 4) * 16;
+		packed = &regs->svcr;
+	}
+	*packed = (*packed & ~(0xffffUL << shift)) |
+		((unsigned long)selector << shift);
+}
+
+#undef UPT_SP
+#define UPT_SP(regs) UPT_X86_64((regs), UML_X86_64_RSP)
+#define UPT_SYSCALL_RETURN(regs) UPT_X86_64((regs), UML_X86_64_RAX)
+
+static inline unsigned long
+upt_syscall_arch_nr(const struct uml_pt_regs *regs)
+{
+	if (upt_x86_64_compat_syscall(regs))
+		return (unsigned int)UPT_X86_64(regs, UML_X86_64_RAX);
+	return UPT_X86_64(regs, UML_X86_64_RAX);
+}
+
+#define UPT_SYSCALL_ARCH_NR(regs) upt_syscall_arch_nr(regs)
+
+static inline unsigned long *
+upt_syscall_argument(struct uml_pt_regs *regs, unsigned int argument)
+{
+	static const unsigned char x86_registers[] = {
+		UML_X86_64_RDI, UML_X86_64_RSI, UML_X86_64_RDX,
+		UML_X86_64_R10, UML_X86_64_R8, UML_X86_64_R9,
+	};
+	static const unsigned char x86_compat_registers[] = {
+		UML_X86_64_RBX, UML_X86_64_RCX, UML_X86_64_RDX,
+		UML_X86_64_RSI, UML_X86_64_RDI, UML_X86_64_RBP,
+	};
+
+	if (upt_x86_64_compat_syscall(regs))
+		return &UPT_X86_64(regs, x86_compat_registers[argument]);
+	return &UPT_X86_64(regs, x86_registers[argument]);
+}
+
+#define UPT_SYSCALL_ARG1(regs) (*upt_syscall_argument((regs), 0))
+#define UPT_SYSCALL_ARG2(regs) (*upt_syscall_argument((regs), 1))
+#define UPT_SYSCALL_ARG3(regs) (*upt_syscall_argument((regs), 2))
+#define UPT_SYSCALL_ARG4(regs) (*upt_syscall_argument((regs), 3))
+#define UPT_SYSCALL_ARG5(regs) (*upt_syscall_argument((regs), 4))
+#define UPT_SYSCALL_ARG6(regs) (*upt_syscall_argument((regs), 5))
+
+static inline void upt_save_original_syscall(struct uml_pt_regs *regs)
+{
+	unsigned int argument;
+
+	if (upt_x86_64_compat_syscall(regs)) {
+		UPT_X86_64(regs, UML_X86_64_RAX) =
+			(unsigned int)UPT_X86_64(regs, UML_X86_64_RAX);
+		for (argument = 0; argument < 6; argument++)
+			*upt_syscall_argument(regs, argument) =
+				(unsigned int)*upt_syscall_argument(regs, argument);
+	}
+	regs->orig_x0 = UPT_X86_64(regs, UML_X86_64_RAX);
+}
+
+#define UPT_SAVE_ORIGINAL_SYSCALL(regs) upt_save_original_syscall(regs)
+
+static inline void upt_syscall_rollback(struct uml_pt_regs *regs)
+{
+	UPT_X86_64(regs, UML_X86_64_RAX) = regs->orig_x0;
+}
+
+#define UPT_SYSCALL_ROLLBACK(regs) upt_syscall_rollback(regs)
 
 #define EMPTY_UML_PT_REGS { }
 #define UPT_SYSCALL_NR(regs) ((regs)->syscall)
 #define UPT_FAULTINFO(regs) (&(regs)->faultinfo)
 #define UPT_IS_USER(regs) ((regs)->is_user)
 #define UPT_RESTART_SYSCALL(regs) do { \
-	/* AArch64 returns syscall results in x0, which is also argument 1. \
-	 * Restore it before re-executing SVC; unlike x86, rewinding the PC \
-	 * alone would retry with -ERESTART* as the first argument. \
-	 * AArch32 rewinds its 16-bit Thumb SVC by 2 bytes and its ARM SVC \
-	 * by 4 and, like arm64 Linux, leaves ITSTATE as the call left it. \
-	 */ \
-	UPT_X((regs), 0) = (regs)->orig_x0; \
-	UPT_IP(regs) -= (UPT_AARCH32(regs) && \
-			 (UPT_PSTATE(regs) & UML_ARM64_PSTATE_T)) ? 2 : 4; \
+	UPT_X86_64((regs), UML_X86_64_RAX) = (regs)->orig_x0; \
+	UPT_IP(regs) -= 2; \
 } while (0)
-
-/*
- * A system call stop holds 0 (entry) or 1 (exit) in x7, in r12 of an AArch32
- * task, for as long as the tracer looks, as native arm64 does, so that a
- * tracer can tell the stops apart.  The task's own value comes back when the
- * stop ends, whatever the tracer wrote.
- */
-static inline unsigned long upt_syscall_stop_begin(struct uml_pt_regs *regs,
-						   unsigned long marker)
-{
-	unsigned long saved = UPT_X(regs, UPT_AARCH32(regs) ? 12 : 7);
-
-	UPT_X(regs, UPT_AARCH32(regs) ? 12 : 7) = marker;
-	return saved;
-}
-
-static inline void upt_syscall_stop_end(struct uml_pt_regs *regs,
-					unsigned long saved)
-{
-	UPT_X(regs, UPT_AARCH32(regs) ? 12 : 7) = saved;
-}
-
-#define UPT_SYSCALL_STOP_BEGIN(regs, exit) \
-	upt_syscall_stop_begin((regs), (exit))
-#define UPT_SYSCALL_STOP_END(regs, saved) \
-	upt_syscall_stop_end((regs), (saved))
-
-/* Whether the undefined instruction at an AArch32 task's pc is one of the
- * encodings which stand for a breakpoint to a debugger (aarch32.c). */
-extern int uml_arm64_aarch32_break(struct uml_pt_regs *regs);
-/* Whether abi.cp15_barrier lets an AArch32 task execute CP15 barriers. */
-extern int uml_arm64_cp15_barrier_enabled(void);
-
-/*
- * What uml_arm64_aarch32_emulate() made of the undefined instruction at an
- * AArch32 task's pc (armv8_deprecated.c): it is not one the kernel emulates
- * here, so the task gets SIGILL; it was emulated and the pc is past it; or
- * it raised a signal itself and left the pc at the instruction.
- */
-#define UML_ARM64_A32_UNDEFINED 0
-#define UML_ARM64_A32_RETIRED 1
-#define UML_ARM64_A32_SIGNALLED 2
-extern int uml_arm64_aarch32_emulate(struct uml_pt_regs *regs);
 
 extern unsigned long host_fp_size;
 extern int arch_init_registers(int pid);
