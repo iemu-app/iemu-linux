@@ -4,12 +4,7 @@
 
 #include <asm/user.h>
 #include <asm/ptrace.h>
-/*
- * The native header, which uapi/asm/ptrace.h also includes, defines ELF_HWCAP
- * and friends for the native CPU feature code; including it first lets the
- * definitions below replace those in every file.
- */
-#include <asm/hwcap.h>
+#include <uapi/asm/hwcap.h>
 #include <uapi/linux/elf.h>
 
 #define CORE_DUMP_USE_REGSET
@@ -27,26 +22,14 @@
 
 #define ELF_CLASS ELFCLASS64
 #define ELF_DATA ELFDATA2LSB
-#define ELF_ARCH EM_AARCH64
-#define ELF_PLATFORM "aarch64"
-/*
- * Obtain the virtual CPU profile after the host CLI has selected an execution
- * engine.  The backend deliberately reports only extensions implemented by
- * every path selected for that engine; it never copies an unchecked host mask
- * into the guest auxiliary vector.
+#define ELF_ARCH EM_X86_64
+#define ELF_PLATFORM "x86_64"
+/* CPUID is the authoritative x86 feature interface.  Keep the auxiliary
+ * vector empty until every advertised bit is tied to the gadget feature
+ * matrix.
  */
-#undef ELF_HWCAP
-#undef ELF_HWCAP2
-#undef ELF_HWCAP3
-#ifdef UML_HOST_DARWIN
-extern unsigned long darwin_uml_guest_hwcap(void);
-extern unsigned long darwin_uml_guest_hwcap2(void);
-#define ELF_HWCAP darwin_uml_guest_hwcap()
-#define ELF_HWCAP2 darwin_uml_guest_hwcap2()
-#else
-#define ELF_HWCAP (HWCAP_FP | HWCAP_ASIMD)
+#define ELF_HWCAP 0
 #define ELF_HWCAP2 0
-#endif
 #define ELF_EXEC_PAGESIZE PAGE_SIZE
 #define ELF_ET_DYN_BASE (TASK_SIZE * 2 / 3)
 #ifdef CONFIG_UML_ARM64_AARCH32
@@ -58,10 +41,17 @@ extern unsigned long darwin_uml_guest_hwcap2(void);
 #define STACK_RND_MASK (0x3ffff >> (PAGE_SHIFT - 12))
 #endif
 
-#define elf_check_arch(header) ((header)->e_machine == EM_AARCH64)
+#define elf_check_arch(header) ((header)->e_machine == EM_X86_64)
 
+/* x86-64 starts a task with the flat 64-bit code and stack selectors and
+ * with RFLAGS IF and bit 1, as Linux's start_thread(); the data selectors
+ * stay null as flush_thread() left them.
+ */
 #define ELF_PLAT_INIT(regs, load_address) do { \
-	PT_REGS_X((regs), 0) = 0; \
+	UPT_X86_64(&(regs)->regs, UML_X86_64_RDX) = 0; \
+	UPT_X86_64_RFLAGS(&(regs)->regs) = UML_X86_RFLAGS_INITIAL; \
+	upt_x86_64_set_segment_selector(&(regs)->regs, 1, 0x33); \
+	upt_x86_64_set_segment_selector(&(regs)->regs, 2, 0x2b); \
 } while (0)
 
 #ifdef CONFIG_COMPAT
@@ -76,7 +66,7 @@ extern unsigned long darwin_uml_guest_hwcap2(void);
 #endif
 
 typedef unsigned long elf_greg_t;
-#define ELF_NGREG 34
+#define ELF_NGREG 27
 typedef elf_greg_t elf_gregset_t[ELF_NGREG];
 
 struct uml_arm64_fpsimd_state {
@@ -87,107 +77,37 @@ struct uml_arm64_fpsimd_state {
 typedef struct uml_arm64_fpsimd_state elf_fpregset_t;
 
 #define ELF_CORE_COPY_REGS(destination, source) do { \
-	int register_index; \
-	for (register_index = 0; register_index < 31; register_index++) \
-		(destination)[register_index] = PT_REGS_X((source), register_index); \
-	(destination)[31] = PT_REGS_SP(source); \
-	(destination)[32] = PT_REGS_IP(source); \
-	(destination)[33] = PT_REGS_PSTATE(source); \
+	struct uml_pt_regs *guest = &(source)->regs; \
+	(destination)[0] = UPT_X86_64(guest, UML_X86_64_R15); \
+	(destination)[1] = UPT_X86_64(guest, UML_X86_64_R14); \
+	(destination)[2] = UPT_X86_64(guest, UML_X86_64_R13); \
+	(destination)[3] = UPT_X86_64(guest, UML_X86_64_R12); \
+	(destination)[4] = UPT_X86_64(guest, UML_X86_64_RBP); \
+	(destination)[5] = UPT_X86_64(guest, UML_X86_64_RBX); \
+	(destination)[6] = UPT_X86_64(guest, UML_X86_64_R11); \
+	(destination)[7] = UPT_X86_64(guest, UML_X86_64_R10); \
+	(destination)[8] = UPT_X86_64(guest, UML_X86_64_R9); \
+	(destination)[9] = UPT_X86_64(guest, UML_X86_64_R8); \
+	(destination)[10] = UPT_X86_64(guest, UML_X86_64_RAX); \
+	(destination)[11] = UPT_X86_64(guest, UML_X86_64_RCX); \
+	(destination)[12] = UPT_X86_64(guest, UML_X86_64_RDX); \
+	(destination)[13] = UPT_X86_64(guest, UML_X86_64_RSI); \
+	(destination)[14] = UPT_X86_64(guest, UML_X86_64_RDI); \
+	(destination)[15] = UPT_SYSCALL_NR(guest); \
+	(destination)[16] = UPT_X86_64_RIP(guest); \
+	(destination)[17] = upt_x86_64_segment_selector(guest, 1); \
+	(destination)[18] = UPT_X86_64_RFLAGS(guest); \
+	(destination)[19] = UPT_X86_64(guest, UML_X86_64_RSP); \
+	(destination)[20] = upt_x86_64_segment_selector(guest, 2); \
+	(destination)[21] = UPT_X86_64_FS_BASE(guest); \
+	(destination)[22] = UPT_X86_64_GS_BASE(guest); \
+	(destination)[23] = upt_x86_64_segment_selector(guest, 3); \
+	(destination)[24] = upt_x86_64_segment_selector(guest, 0); \
+	(destination)[25] = upt_x86_64_segment_selector(guest, 4); \
+	(destination)[26] = upt_x86_64_segment_selector(guest, 5); \
 } while (0);
 
 #define FIXADDR_USER_START 0
 #define FIXADDR_USER_END 0
-
-#ifdef CONFIG_UML_ARM64_AARCH32
-/*
- * AArch32 executables, which fs/compat_binfmt_elf.c loads with the compat_*
- * and COMPAT_* names below.  The auxiliary vector carries the compat HWCAPs
- * the run's engine reports (zero without AArch32, which makes compat exec
- * fail with ENOEXEC) and no AT_SYSINFO_EHDR or AT_MINSIGSTKSZ: there is no
- * 32-bit vDSO, and the 64-bit frame size is no 32-bit task's.
- */
-#define COMPAT_ELF_PLATFORM		("v8l")
-#undef COMPAT_ELF_HWCAP
-#undef COMPAT_ELF_HWCAP2
-#undef COMPAT_ELF_HWCAP3
-#define COMPAT_ELF_HWCAP		(uml_arm64_compat_hwcap)
-#define COMPAT_ELF_HWCAP2		(uml_arm64_compat_hwcap2)
-/* PIE load location for compat arm. Must match ARM ELF_ET_DYN_BASE. */
-#define COMPAT_ELF_ET_DYN_BASE		0x000400000UL
-#define COMPAT_ARCH_DLINFO
-#define EF_ARM_EABI_MASK		0xff000000
-
-typedef unsigned int compat_elf_greg_t;
-typedef compat_elf_greg_t compat_elf_gregset_t[COMPAT_ELF_NGREG];
-
-struct elf32_hdr;
-extern int compat_elf_check_arch(const struct elf32_hdr *hdr);
-#define compat_elf_check_arch		compat_elf_check_arch
-
-/*
- * Unlike the native SET_PERSONALITY macro, the compat version maintains
- * READ_IMPLIES_EXEC across an execve() since this is the behaviour on
- * arch/arm.
- */
-#define COMPAT_SET_PERSONALITY(ex) set_thread_flag(TIF_32BIT)
-#define compat_elf_read_implies_exec(ex, stk) ((stk) == EXSTACK_DEFAULT)
-extern void compat_start_thread(struct pt_regs *regs, unsigned long pc,
-				unsigned long sp);
-#define compat_start_thread		compat_start_thread
-
-/* The vectors page with the kuser helpers, and the signal-return page. */
-#define compat_arch_setup_additional_pages aarch32_setup_additional_pages
-struct linux_binprm;
-extern int aarch32_setup_additional_pages(struct linux_binprm *bprm,
-					  int uses_interp);
-#endif
-
-/*
- * What every configuration puts in the auxiliary vector beside the standard
- * entries: AT_SYSINFO_EHDR, the vDSO's address, where the task has one; and,
- * with SME, AT_MINSIGSTKSZ, which gives the stack the largest signal frame
- * needs, as on native arm64.  Without SME the vector stays as it was.
- */
-#ifdef CONFIG_UML_ARM64_VDSO
-#define UML_ARM64_VDSO_DLINFO do { \
-	if (current->mm->context.vdso) \
-		NEW_AUX_ENT(AT_SYSINFO_EHDR, current->mm->context.vdso); \
-} while (0)
-#else
-#define UML_ARM64_VDSO_DLINFO do { } while (0)
-#endif
-
-#ifdef CONFIG_UML_ARM64_SME
-extern unsigned long uml_arm64_minsigstksz;
-#define UML_ARM64_SME_DLINFO do { \
-	if (uml_arm64_minsigstksz) \
-		NEW_AUX_ENT(AT_MINSIGSTKSZ, uml_arm64_minsigstksz); \
-} while (0)
-#else
-#define UML_ARM64_SME_DLINFO do { } while (0)
-#endif
-
-#define ARCH_DLINFO do { \
-	UML_ARM64_VDSO_DLINFO; \
-	UML_ARM64_SME_DLINFO; \
-} while (0)
-
-#ifdef UML_HOST_DARWIN
-/* Maps the page that holds the sigreturn trampoline (signal.c) and the vDSO. */
-#define ARCH_HAS_SETUP_ADDITIONAL_PAGES 1
-struct linux_binprm;
-extern int arch_setup_additional_pages(struct linux_binprm *bprm,
-				       int uses_interp);
-#endif
-
-#ifdef CONFIG_UML_ARM64_VDSO
-/*
- * Maps the vDSO into the task being executed, which holds mm's mmap lock for
- * writing, and records its address in mm->context.vdso.  Leaves the task
- * with no vDSO if the kernel could not build the image.
- */
-struct mm_struct;
-extern int uml_arm64_vdso_map(struct mm_struct *mm);
-#endif
 
 #endif
