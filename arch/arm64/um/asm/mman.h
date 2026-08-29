@@ -2,6 +2,11 @@
 #ifndef _ASM_UM_ARM64_MMAN_H
 #define _ASM_UM_ARM64_MMAN_H
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+#define MAP_32BIT	0x40
+#define MAP_ABOVE4G	0x80
+#endif
+
 #include <asm-generic/mman.h>
 
 #ifdef UML_HOST_DARWIN
