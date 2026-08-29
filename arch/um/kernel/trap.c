@@ -325,6 +325,27 @@ void segv_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs,
 	segv(*fi, UPT_IP(regs), UPT_IS_USER(regs), regs, mc);
 }
 
+#ifdef UML_HOST_DARWIN
+/**
+ * segv_resumes_at_recovery() - whether segv() resumes a kernel-mode fault at
+ * a nofault recovery point
+ * @address:	the faulting address
+ *
+ * This follows the first two branches of segv(): a fault in the lazily
+ * synchronized kernel range is repaired there or panics, and otherwise a fault
+ * taken with page faults disabled resumes at the recovery point its nofault
+ * accessor armed.  The Darwin host signal handler asks before it reports a
+ * fault, since that outcome is the accessor's expected result.
+ */
+int segv_resumes_at_recovery(unsigned long address)
+{
+	if (address >= start_vm && address < end_vm)
+		return 0;
+	return current->pagefault_disabled &&
+	       current->thread.segv_continue != NULL;
+}
+#endif
+
 /*
  * We give a *copy* of the faultinfo in the regs to segv.
  * This must be done, since nesting SEGVs could overwrite

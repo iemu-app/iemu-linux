@@ -87,6 +87,11 @@ int can_drop_memory(void)
 
 void init_new_thread_signals(void)
 {
+	/* Signal dispositions are process-wide, so they also cover the
+	 * emulator's own host threads.  Claim the boot thread before installing
+	 * them so a synchronous fault can be attributed to its real owner.
+	 */
+	darwin_adopt_boot_thread();
 	set_handler(SIGSEGV);
 	set_handler(SIGTRAP);
 	set_handler(SIGFPE);

@@ -30,6 +30,7 @@ extern void relay_signal(int sig, struct siginfo *si, struct uml_pt_regs *regs,
 extern unsigned long segv(struct faultinfo fi, unsigned long ip,
 			  int is_user, struct uml_pt_regs *regs,
 			  void *mc);
+extern int segv_resumes_at_recovery(unsigned long address);
 extern int handle_uaccess_fault(unsigned long address, int is_write,
 				int *code_out);
 

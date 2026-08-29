@@ -79,6 +79,39 @@ int uml_curr_cpu(void)
 	return carrier == NULL ? 0 : carrier->cpu;
 }
 
+/* The boot thread owns the kernel until it hands CPU0 to a carrier, and each
+ * carrier owns its own vCPU afterwards.  Any other host thread in this process
+ * belongs to the emulator, not to UML.
+ */
+static uintptr_t boot_thread;
+
+void darwin_adopt_boot_thread(void)
+{
+	__atomic_store_n(&boot_thread, (uintptr_t)pthread_self(),
+			 __ATOMIC_RELEASE);
+}
+
+void darwin_release_boot_thread(void)
+{
+	__atomic_store_n(&boot_thread, 0, __ATOMIC_RELEASE);
+}
+
+int darwin_carrier_cpu(void)
+{
+	struct cpu_thread_data *carrier;
+	uintptr_t owner;
+
+	if (__atomic_load_n(&current_cpu_key_ready, __ATOMIC_ACQUIRE) != 0) {
+		carrier = pthread_getspecific(current_cpu_key);
+		if (carrier != NULL)
+			return carrier->cpu;
+	}
+	owner = __atomic_load_n(&boot_thread, __ATOMIC_ACQUIRE);
+	if (owner != 0 && pthread_equal(pthread_self(), (pthread_t)owner))
+		return 0;
+	return -1;
+}
+
 void darwin_publish_cpu_thread(int cpu, pthread_t thread)
 {
 	if (cpu < 0 || cpu >= CONFIG_NR_CPUS)
@@ -565,7 +598,14 @@ int darwin_join_cpu_carriers(void)
 
 int darwin_start_primary_cpu_carrier(void *stack, jmp_buf *switch_buffer)
 {
-	return start_cpu_carrier(0, 1, stack, switch_buffer);
+	const int error = start_cpu_carrier(0, 1, stack, switch_buffer);
+
+	/* CPU0's carrier registers itself before it runs any Linux code, so the
+	 * boot thread stops owning the kernel as soon as that carrier exists.
+	 */
+	if (error == 0)
+		darwin_release_boot_thread();
+	return error;
 }
 
 int os_start_cpu_thread(int cpu)

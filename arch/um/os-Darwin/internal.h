@@ -16,6 +16,9 @@ void darwin_host_stop_checkpoint(void);
 void __attribute__((noreturn)) darwin_host_stop(void);
 
 #if IS_ENABLED(CONFIG_SMP)
+int darwin_carrier_cpu(void);
+void darwin_adopt_boot_thread(void);
+void darwin_release_boot_thread(void);
 void darwin_set_current_cpu(int cpu);
 void darwin_publish_cpu_thread(int cpu, pthread_t thread);
 void darwin_retire_cpu_thread(pthread_t thread);
@@ -33,6 +36,9 @@ void darwin_ipi_guest_end(void);
 void darwin_wake_cpu_threads_for_shutdown(void);
 int darwin_join_cpu_carriers(void);
 #else
+static inline int darwin_carrier_cpu(void) { return 0; }
+static inline void darwin_adopt_boot_thread(void) { }
+static inline void darwin_release_boot_thread(void) { }
 static inline void darwin_set_current_cpu(int cpu) { (void)cpu; }
 static inline void darwin_publish_cpu_thread(int cpu, pthread_t thread)
 {
