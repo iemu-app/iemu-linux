@@ -20,7 +20,13 @@ get_frame_pointer(struct task_struct *task, struct pt_regs *segv_regs)
 {
 	if (!task || task == current)
 		return segv_regs ? PT_REGS_BP(segv_regs) : current_bp();
-	return KSTK_EBP(task);
+	/*
+	 * KSTK_EBP() reports the task's userspace frame pointer.  Following it
+	 * would walk guest memory as if it held kernel frames, and on hosts
+	 * that do not keep an idle task's userspace mapped it faults the
+	 * kernel outright.  A blocked task has no frame pointer worth reading.
+	 */
+	return 0;
 }
 #else
 static inline unsigned long
@@ -35,7 +41,13 @@ static inline unsigned long
 {
 	if (!task || task == current)
 		return segv_regs ? (unsigned long *)PT_REGS_SP(segv_regs) : current_sp();
-	return (unsigned long *)KSTK_ESP(task);
+	/*
+	 * KSTK_ESP() likewise reports the task's userspace stack pointer, which
+	 * never addresses kernel memory.  Report no stack rather than a guest
+	 * one: both walkers stop on NULL, so a dump of another task loses
+	 * nothing that was ever meaningful.
+	 */
+	return NULL;
 }
 
 void dump_trace(struct task_struct *tsk, const struct stacktrace_ops *ops, void *data);
