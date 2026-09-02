@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <linux/errno.h>
+#include <linux/compat.h>
 #include <linux/hugetlb.h>
 #include <linux/mm.h>
 #include <linux/mman.h>
@@ -67,6 +68,10 @@ arch_get_unmapped_area(struct file *filp, unsigned long addr,
 		       unsigned long flags, vm_flags_t vm_flags)
 {
 	addr = uml_darwin_mmap_hint(addr, len, flags);
+	if (is_compat_task())
+		return generic_get_unmapped_area(filp, addr, len, pgoff, flags,
+					 vm_flags);
+
 	if (flags & MAP_32BIT)
 		return uml_x86_64_get_unmapped_area_32bit(filp, addr, len, flags,
 						     vm_flags);
@@ -87,6 +92,10 @@ arch_get_unmapped_area_topdown(struct file *filp, unsigned long addr,
 	unsigned long result;
 
 	addr = uml_darwin_mmap_hint(addr, len, flags);
+	if (is_compat_task())
+		return generic_get_unmapped_area_topdown(filp, addr, len, pgoff,
+						 flags, vm_flags);
+
 	if (flags & MAP_32BIT)
 		return uml_x86_64_get_unmapped_area_32bit(filp, addr, len, flags,
 						     vm_flags);
