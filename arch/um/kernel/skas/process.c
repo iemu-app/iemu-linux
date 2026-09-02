@@ -69,6 +69,15 @@ unsigned long current_tls(void)
 	return current->thread.arch.tpidr_el0;
 }
 
+int current_is_x86_32_userspace(void)
+{
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	return test_thread_flag(TIF_32BIT);
+#else
+	return 0;
+#endif
+}
+
 void current_set_tls(unsigned long tls)
 {
 	current->thread.arch.tpidr_el0 = tls;
