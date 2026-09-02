@@ -31,12 +31,20 @@ config UML_ARM64_SME
 config UML_X86_64_USERSPACE_ONLY
 	bool "Run x86-64 userspace exclusively"
 	depends on PAGE_SIZE_4KB
+	select ARCH_WANT_OLD_COMPAT_IPC
+	select COMPAT_OLD_SIGACTION
+	select OLD_SIGSUSPEND3
+	select SGETMASK_SYSCALL
+	select SYSCALL_USER_DISPATCH
 	select UML_DARWIN_MM_SHARED
 	help
 	  Build the dedicated Darwin UML compatibility slice whose kernel
-	  remains arm64.  Every userspace task uses the Linux x86-64 ABI, and
-	  arm64 userspace executables are rejected.  This slice requires 4 KiB
-	  guest pages and must not be selected by a native arm64 slice.
+	  remains arm64.  Userspace uses the Linux x86 family ABI, while arm64
+	  userspace executables are rejected.  This slice requires 4 KiB guest
+	  pages and must not be selected by a native arm64 slice.
+
+config COMPAT_FOR_U64_ALIGNMENT
+	def_bool UML_X86_64_USERSPACE_ONLY
 
 # Every arm64 task may run AArch32 code (armhf and Android's armeabi-v7a) as
 # arm64 Linux's COMPAT does, once the host's engine implements it.  Until
@@ -53,7 +61,7 @@ config UML_ARM64_AARCH32
 	select OLD_SIGSUSPEND3
 
 config COMPAT
-	def_bool UML_ARM64_AARCH32
+	def_bool UML_ARM64_AARCH32 || UML_X86_64_USERSPACE_ONLY
 
 # The AArch64 tagged-address ABI of arm64 Linux's ARM64_TAGGED_ADDR_ABI:
 # PR_SET_TAGGED_ADDR_CTRL, NT_ARM_TAGGED_ADDR_CTRL and the
