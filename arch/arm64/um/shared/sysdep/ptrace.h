@@ -88,6 +88,7 @@ struct uml_pt_regs {
 #define UPT_X86_64_FS_BASE(regs) UPT_X((regs), 17)
 #define UPT_X86_64_GS_BASE(regs) UPT_X((regs), 18)
 #define UML_X86_64_COMPAT_SYSCALL (1UL << 32)
+#define UML_X86_32_TASK_MODE (1UL << 33)
 /* PR_SET_TSC(PR_TSC_SIGSEGV): RDTSC and RDTSCP raise #GP. */
 #define UML_X86_64_TSC_SIGSEGV (1UL << 34)
 
@@ -98,6 +99,20 @@ static inline int upt_x86_64_compat_syscall(const struct uml_pt_regs *regs)
 
 #define UPT_X86_64_COMPAT_SYSCALL(regs) \
 	upt_x86_64_compat_syscall(regs)
+
+static inline int upt_x86_32_task_mode(const struct uml_pt_regs *regs)
+{
+	return !!(regs->svcr & UML_X86_32_TASK_MODE);
+}
+
+static inline void upt_x86_32_set_task_mode(struct uml_pt_regs *regs,
+					     int enabled)
+{
+	if (enabled)
+		regs->svcr |= UML_X86_32_TASK_MODE;
+	else
+		regs->svcr &= ~UML_X86_32_TASK_MODE;
+}
 
 static inline unsigned short
 upt_x86_64_segment_selector(const struct uml_pt_regs *regs, unsigned int index)
