@@ -6,6 +6,7 @@
 #include <linux/kernel.h>
 #include <linux/ptrace.h>
 #include <linux/seccomp.h>
+#include <linux/syscall_user_dispatch.h>
 #include <kern_util.h>
 #include <sysdep/ptrace.h>
 #include <sysdep/ptrace_user.h>
@@ -71,6 +72,11 @@ void handle_syscall(struct uml_pt_regs *r)
 	UPT_SYSCALL_NR(r) = UPT_SYSCALL_ARCH_NR(r);
 	if (UPT_SYSCALL_PRESET_ENOSYS(r))
 		PT_REGS_SET_SYSCALL_RETURN(regs, -ENOSYS);
+	if (test_syscall_work(SYSCALL_USER_DISPATCH) &&
+	    syscall_user_dispatch(regs)) {
+		current->syscall_dispatch.on_dispatch = false;
+		return;
+	}
 
 	if (syscall_trace_enter(regs))
 		goto out;
@@ -89,12 +95,10 @@ void handle_syscall(struct uml_pt_regs *r)
 			goto out;
 		}
 	}
-	if (!compat && syscall == 158) {
+	if ((!compat && syscall == 158) || (compat && syscall == 384)) {
 		PT_REGS_SET_SYSCALL_RETURN(regs, uml_x86_64_arch_prctl(r));
 		goto out;
 	}
-	if (compat)
-		syscall = uml_x86_32_syscall_number(syscall);
 
 	/*
 	 * If no time passes, then sched_yield may not actually yield, causing
