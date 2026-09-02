@@ -4,6 +4,7 @@
  */
 
 #include <linux/audit.h>
+#include <linux/compat.h>
 #include <linux/ptrace.h>
 #include <linux/sched.h>
 #include <linux/uaccess.h>
@@ -109,6 +110,14 @@ long arch_ptrace(struct task_struct *child, long request,
 
 	return ret;
 }
+
+#ifdef CONFIG_COMPAT
+long compat_arch_ptrace(struct task_struct *child, compat_long_t request,
+		       compat_ulong_t addr, compat_ulong_t data)
+{
+	return compat_ptrace_request(child, request, addr, data);
+}
+#endif
 
 static void send_sigtrap(struct uml_pt_regs *regs, int error_code)
 {

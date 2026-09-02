@@ -20,6 +20,7 @@
 #include <asm/ptrace.h>
 #include <asm/syscall.h>
 #include <asm/unistd.h>
+#include "x86_syscall_abi.h"
 
 struct uml_x86_64_epoll_event {
 	__u32 events;
@@ -27,42 +28,6 @@ struct uml_x86_64_epoll_event {
 } __packed;
 
 static_assert(sizeof(struct uml_x86_64_epoll_event) == 12);
-
-#define UML_X86_64_O_DIRECT	00040000ULL
-#define UML_X86_64_O_LARGEFILE	00100000ULL
-#define UML_X86_64_O_DIRECTORY	00200000ULL
-#define UML_X86_64_O_NOFOLLOW	00400000ULL
-#define UML_X86_64_OPEN_ARCH_MASK	00740000ULL
-
-static u64 uml_x86_64_to_native_open_flags(u64 x86_flags)
-{
-	u64 flags = x86_flags & ~UML_X86_64_OPEN_ARCH_MASK;
-
-	if (x86_flags & UML_X86_64_O_DIRECT)
-		flags |= O_DIRECT;
-	if (x86_flags & UML_X86_64_O_LARGEFILE)
-		flags |= O_LARGEFILE;
-	if (x86_flags & UML_X86_64_O_DIRECTORY)
-		flags |= O_DIRECTORY;
-	if (x86_flags & UML_X86_64_O_NOFOLLOW)
-		flags |= O_NOFOLLOW;
-	return flags;
-}
-
-static u64 uml_native_to_x86_64_open_flags(u64 native_flags)
-{
-	u64 flags = native_flags & ~UML_X86_64_OPEN_ARCH_MASK;
-
-	if (native_flags & O_DIRECT)
-		flags |= UML_X86_64_O_DIRECT;
-	if (native_flags & O_LARGEFILE)
-		flags |= UML_X86_64_O_LARGEFILE;
-	if (native_flags & O_DIRECTORY)
-		flags |= UML_X86_64_O_DIRECTORY;
-	if (native_flags & O_NOFOLLOW)
-		flags |= UML_X86_64_O_NOFOLLOW;
-	return flags;
-}
 
 unsigned int uml_x86_64_epoll_event_size(void)
 {
@@ -85,26 +50,45 @@ uml_x86_64_epoll_put_uevent(__poll_t revents, __u64 data,
 	return (struct epoll_event __user *)(x86_event + 1);
 }
 
-static long uml_x86_64_epoll_ctl(struct uml_pt_regs *regs)
+asmlinkage long uml_x86_epoll_ctl(unsigned long epfd,
+				 unsigned long operation, unsigned long fd,
+				 unsigned long event_address,
+				 unsigned long unused4,
+				 unsigned long unused5)
 {
 #ifdef CONFIG_EPOLL
 	struct uml_x86_64_epoll_event user_event;
 	struct epoll_event event = { };
-	int operation = UPT_SYSCALL_ARG2(regs);
+	int op = operation;
 
-	if (ep_op_has_event(operation)) {
+	(void)unused4;
+	(void)unused5;
+
+	if (ep_op_has_event(op)) {
 		if (copy_from_user(&user_event,
-				   (const void __user *)UPT_SYSCALL_ARG4(regs),
+				   (const void __user *)event_address,
 				   sizeof(user_event)))
 			return -EFAULT;
 		event.events = (__force __poll_t)user_event.events;
 		event.data = user_event.data;
 	}
-	return do_epoll_ctl(UPT_SYSCALL_ARG1(regs), operation,
-			    UPT_SYSCALL_ARG3(regs), &event, false);
+	return do_epoll_ctl(epfd, op, fd, &event, false);
 #else
+	(void)epfd;
+	(void)operation;
+	(void)fd;
+	(void)event_address;
+	(void)unused4;
+	(void)unused5;
 	return -ENOSYS;
 #endif
+}
+
+static long uml_x86_64_epoll_ctl(struct uml_pt_regs *regs)
+{
+	return uml_x86_epoll_ctl(UPT_SYSCALL_ARG1(regs),
+		UPT_SYSCALL_ARG2(regs), UPT_SYSCALL_ARG3(regs),
+		UPT_SYSCALL_ARG4(regs), 0, 0);
 }
 
 struct uml_x86_64_stat {
@@ -217,7 +201,7 @@ static long uml_x86_64_pause(void)
 static long uml_x86_64_openat(int dfd, const char __user *path,
 			      unsigned long x86_flags, umode_t mode)
 {
-	int flags = uml_x86_64_to_native_open_flags((unsigned int)x86_flags);
+	int flags = uml_x86_to_native_open_flags((unsigned int)x86_flags);
 
 	return sys_openat(dfd, path, flags, mode);
 }
@@ -229,10 +213,10 @@ static long uml_x86_64_fcntl(struct uml_pt_regs *regs)
 	long result;
 
 	if (command == F_SETFL)
-		argument = uml_x86_64_to_native_open_flags((unsigned int)argument);
+		argument = uml_x86_to_native_open_flags((unsigned int)argument);
 	result = sys_fcntl(UPT_SYSCALL_ARG1(regs), command, argument);
 	if (command == F_GETFL && result >= 0)
-		result = uml_native_to_x86_64_open_flags((unsigned int)result);
+		result = uml_native_to_x86_open_flags((unsigned int)result);
 	return result;
 }
 
@@ -253,7 +237,7 @@ static long uml_x86_64_openat2(struct uml_pt_regs *regs)
 	error = copy_struct_from_user(&how, sizeof(how), user_how, size);
 	if (error)
 		return error;
-	how.flags = uml_x86_64_to_native_open_flags(how.flags);
+	how.flags = uml_x86_to_native_open_flags(how.flags);
 	audit_openat2_how(&how);
 	if (!(how.flags & O_PATH) && force_o_largefile())
 		how.flags |= O_LARGEFILE;
@@ -264,7 +248,7 @@ static long uml_x86_64_openat2(struct uml_pt_regs *regs)
 static long uml_x86_64_open_by_handle_at(struct uml_pt_regs *regs)
 {
 	unsigned int x86_flags = UPT_SYSCALL_ARG3(regs);
-	int flags = uml_x86_64_to_native_open_flags(x86_flags);
+	int flags = uml_x86_to_native_open_flags(x86_flags);
 
 	return sys_open_by_handle_at(UPT_SYSCALL_ARG1(regs),
 		(struct file_handle __user *)UPT_SYSCALL_ARG2(regs), flags);
@@ -273,7 +257,7 @@ static long uml_x86_64_open_by_handle_at(struct uml_pt_regs *regs)
 static long uml_x86_64_pipe2(struct uml_pt_regs *regs)
 {
 	unsigned int x86_flags = UPT_SYSCALL_ARG2(regs);
-	int flags = uml_x86_64_to_native_open_flags(x86_flags);
+	int flags = uml_x86_to_native_open_flags(x86_flags);
 
 	return sys_pipe2((int __user *)UPT_SYSCALL_ARG1(regs), flags);
 }
@@ -281,7 +265,7 @@ static long uml_x86_64_pipe2(struct uml_pt_regs *regs)
 static long uml_x86_64_fanotify_init(struct uml_pt_regs *regs)
 {
 	unsigned int x86_flags = UPT_SYSCALL_ARG2(regs);
-	unsigned int flags = uml_x86_64_to_native_open_flags(x86_flags);
+	unsigned int flags = uml_x86_to_native_open_flags(x86_flags);
 
 	return sys_fanotify_init(UPT_SYSCALL_ARG1(regs), flags);
 }
@@ -289,7 +273,7 @@ static long uml_x86_64_fanotify_init(struct uml_pt_regs *regs)
 static long uml_x86_64_mq_open(struct uml_pt_regs *regs)
 {
 	unsigned int x86_flags = UPT_SYSCALL_ARG2(regs);
-	int flags = uml_x86_64_to_native_open_flags(x86_flags);
+	int flags = uml_x86_to_native_open_flags(x86_flags);
 
 	return sys_mq_open((const char __user *)UPT_SYSCALL_ARG1(regs), flags,
 		UPT_SYSCALL_ARG3(regs),
@@ -624,117 +608,11 @@ int uml_x86_64_special_syscall(struct uml_pt_regs *regs, long *result)
 	return 1;
 }
 
-/* Long-mode INT 0x80 enters the i386 syscall numbering and register ABI, but
- * does not turn the task into a 32-bit ELF personality.  Translate calls whose
- * pointed-to UAPI data is identical on i386 and arm64.  Calls with time32,
- * compat iovec, compat signal-frame, or split 64-bit arguments remain rejected
- * until they have an explicit adapter.
- */
-int uml_x86_32_syscall_number(int syscall)
+bool uml_x86_in_compat_syscall(void)
 {
-	switch (syscall) {
-	case 1: return __NR_exit;
-	case 3: return __NR_read;
-	case 4: return __NR_write;
-	case 6: return __NR_close;
-	case 20: return __NR_getpid;
-	case 21: return __NR_mount;
-	case 36: return __NR_sync;
-	case 37: return __NR_kill;
-	case 41: return __NR_dup;
-	case 45: return __NR_brk;
-	case 57: return __NR_setpgid;
-	case 60: return __NR_umask;
-	case 61: return __NR_chroot;
-	case 64: return __NR_getppid;
-	case 66: return __NR_setsid;
-	case 88: return __NR_reboot;
-	case 91: return __NR_munmap;
-	case 96: return __NR_getpriority;
-	case 97: return __NR_setpriority;
-	case 118: return __NR_fsync;
-	case 122: return __NR_uname;
-	case 125: return __NR_mprotect;
-	case 132: return __NR_getpgid;
-	case 133: return __NR_fchdir;
-	case 143: return __NR_flock;
-	case 144: return __NR_msync;
-	case 147: return __NR_getsid;
-	case 148: return __NR_fdatasync;
-	case 158: return __NR_sched_yield;
-	case 163: return __NR_mremap;
-	case 172: return __NR_prctl;
-	case 183: return __NR_getcwd;
-	case 184: return __NR_capget;
-	case 185: return __NR_capset;
-	case 218: return __NR_mincore;
-	case 219: return __NR_madvise;
-	case 220: return __NR_getdents64;
-	case 224: return __NR_gettid;
-	case 238: return __NR_tkill;
-	case 241: return __NR_sched_setaffinity;
-	case 242: return __NR_sched_getaffinity;
-	case 252: return __NR_exit_group;
-	case 258: return __NR_set_tid_address;
-	case 270: return __NR_tgkill;
-	case 295: return __NR_openat;
-	case 296: return __NR_mkdirat;
-	case 297: return __NR_mknodat;
-	case 298: return __NR_fchownat;
-	case 301: return __NR_unlinkat;
-	case 303: return __NR_linkat;
-	case 304: return __NR_symlinkat;
-	case 305: return __NR_readlinkat;
-	case 306: return __NR_fchmodat;
-	case 307: return __NR_faccessat;
-	case 313: return __NR_splice;
-	case 315: return __NR_tee;
-	case 318: return __NR_getcpu;
-	case 327: return __NR_signalfd4;
-	case 328: return __NR_eventfd2;
-	case 329: return __NR_epoll_create1;
-	case 330: return __NR_dup3;
-	case 331: return __NR_pipe2;
-	case 332: return __NR_inotify_init1;
-	case 340: return __NR_prlimit64;
-	case 344: return __NR_syncfs;
-	case 346: return __NR_setns;
-	case 349: return __NR_kcmp;
-	case 350: return __NR_finit_module;
-	case 353: return __NR_renameat2;
-	case 354: return __NR_seccomp;
-	case 355: return __NR_getrandom;
-	case 356: return __NR_memfd_create;
-	case 359: return __NR_socket;
-	case 360: return __NR_socketpair;
-	case 361: return __NR_bind;
-	case 362: return __NR_connect;
-	case 363: return __NR_listen;
-	case 364: return __NR_accept4;
-	case 367: return __NR_getsockname;
-	case 368: return __NR_getpeername;
-	case 369: return __NR_sendto;
-	case 371: return __NR_recvfrom;
-	case 373: return __NR_shutdown;
-	case 375: return __NR_membarrier;
-	case 376: return __NR_mlock2;
-	case 377: return __NR_copy_file_range;
-	case 380: return __NR_pkey_mprotect;
-	case 381: return __NR_pkey_alloc;
-	case 382: return __NR_pkey_free;
-	case 383: return __NR_statx;
-	case 386: return __NR_rseq;
-	case 403: return __NR_clock_gettime;
-	case 406: return __NR_clock_getres;
-	case 407: return __NR_clock_nanosleep;
-	case 422: return __NR_futex;
-	case 435: return __NR_clone3;
-	case 437: return __NR_openat2;
-	case 438: return __NR_pidfd_getfd;
-	case 439: return __NR_faccessat2;
-	case 441: return __NR_epoll_pwait2;
-	default: return -1;
-	}
+	struct pt_regs *regs = current_pt_regs();
+
+	return UPT_X86_64_COMPAT_SYSCALL(&regs->regs);
 }
 
 #define UML_ARCH_SET_GS 0x1001
