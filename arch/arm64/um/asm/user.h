@@ -32,4 +32,31 @@ struct user_regs_struct {
 	unsigned long gs;
 };
 
+/* SVR4 i386 ptrace/core register layout. */
+struct uml_x86_32_user_regs {
+	__u32 ebx;
+	__u32 ecx;
+	__u32 edx;
+	__u32 esi;
+	__u32 edi;
+	__u32 ebp;
+	__u32 eax;
+	unsigned short ds;
+	unsigned short __ds;
+	unsigned short es;
+	unsigned short __es;
+	unsigned short fs;
+	unsigned short __fs;
+	unsigned short gs;
+	unsigned short __gs;
+	__u32 orig_eax;
+	__u32 eip;
+	unsigned short cs;
+	unsigned short __cs;
+	__u32 eflags;
+	__u32 esp;
+	unsigned short ss;
+	unsigned short __ss;
+};
+
 #endif
