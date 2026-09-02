@@ -105,9 +105,13 @@ config HOTPLUG_PARALLEL
 config GENERIC_IRQ_ENTRY
 	bool
 
+config SYSCALL_USER_DISPATCH
+	bool
+
 config GENERIC_SYSCALL
 	bool
 	depends on GENERIC_IRQ_ENTRY
+	select SYSCALL_USER_DISPATCH
 
 config GENERIC_ENTRY
 	bool
