@@ -471,6 +471,10 @@ void userspace(struct uml_pt_regs *registers)
 		 * scheduler changes mm; map/protect/unmap rebuild affected slots.
 		 */
 		registers->is_user = 1;
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+		upt_x86_32_set_task_mode(registers,
+					 current_is_x86_32_userspace());
+#endif
 		guest_tls = current_tls();
 		/* Snapshot before polling so an IPI racing with the poll remains
 		 * visible to the translated-block check.  Polling may migrate this

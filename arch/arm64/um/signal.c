@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 
+#include <linux/compat.h>
 #include <linux/errno.h>
 #include <linux/personality.h>
+#include <linux/restart_block.h>
 #include <linux/sched.h>
 #include <linux/signal.h>
 #include <linux/string.h>
@@ -9,6 +11,8 @@
 #include <linux/uaccess.h>
 #include <asm/elf.h>
 #include <asm/ptrace.h>
+#include <frame_kern.h>
+#include "x86_syscall_abi.h"
 
 /* Keep these layouts independent from the host architecture headers.  They
  * are the Linux x86-64 userspace signal and XSAVE ABIs implemented by the
@@ -96,6 +100,90 @@ struct uml_x86_64_xstate {
 	unsigned int ymmh_space[64];
 };
 
+struct uml_x86_32_fpreg {
+	u16 significand[4];
+	u16 exponent;
+};
+
+struct uml_x86_32_fpstate_legacy {
+	u32 control;
+	u32 status;
+	u32 tag;
+	u32 instruction_pointer;
+	u32 code_selector;
+	u32 data_pointer;
+	u32 data_selector;
+	struct uml_x86_32_fpreg registers[8];
+	u16 saved_status;
+	u16 magic;
+};
+
+/* Linux places an i387 FSAVE header immediately before the ordinary
+ * FXSAVE/XSAVE image for an i386 signal frame.
+ */
+struct uml_x86_32_fpstate {
+	struct uml_x86_32_fpstate_legacy legacy;
+	struct uml_x86_64_fpstate fxsave;
+} __packed;
+
+struct uml_x86_32_xstate {
+	struct uml_x86_32_fpstate fpstate;
+	struct uml_x86_64_xstate_header header;
+	u32 ymmh_space[64];
+};
+
+struct uml_x86_32_sigcontext {
+	u16 gs, gs_high;
+	u16 fs, fs_high;
+	u16 es, es_high;
+	u16 ds, ds_high;
+	u32 di;
+	u32 si;
+	u32 bp;
+	u32 sp;
+	u32 bx;
+	u32 dx;
+	u32 cx;
+	u32 ax;
+	u32 trapno;
+	u32 error_code;
+	u32 ip;
+	u16 cs, cs_high;
+	u32 flags;
+	u32 sp_at_signal;
+	u16 ss, ss_high;
+	u32 fpstate;
+	u32 oldmask;
+	u32 cr2;
+};
+
+struct uml_x86_32_ucontext {
+	u32 flags;
+	u32 link;
+	compat_stack_t stack;
+	struct uml_x86_32_sigcontext mcontext;
+	compat_sigset_t sigmask;
+};
+
+struct uml_x86_32_rt_sigframe {
+	u32 pretcode;
+	s32 signal;
+	u32 siginfo_pointer;
+	u32 ucontext_pointer;
+	compat_siginfo_t info;
+	struct uml_x86_32_ucontext context;
+	u8 retcode[8];
+};
+
+struct uml_x86_32_sigframe {
+	u32 pretcode;
+	s32 signal;
+	struct uml_x86_32_sigcontext context;
+	struct uml_x86_32_fpstate fpstate_unused;
+	u32 extra_mask;
+	u8 retcode[8];
+};
+
 /* The Darwin bridge stores sixteen 256-bit x86 vectors in the same 512-byte
  * payload used by the arm64 FPSIMD register array.  The remaining words are
  * x86 control state when the marker is present.
@@ -124,6 +212,10 @@ struct uml_x86_64_task_fpstate {
 #define UML_X86_64_XSTATE_SIZE sizeof(struct uml_x86_64_xstate)
 #define UML_X86_64_XSTATE_FRAME_SIZE \
 	(UML_X86_64_XSTATE_SIZE + sizeof(unsigned int))
+#define UML_X86_32_FSAVE_HEADER_SIZE \
+	sizeof(struct uml_x86_32_fpstate_legacy)
+#define UML_X86_32_XSTATE_FRAME_SIZE \
+	(sizeof(struct uml_x86_32_xstate) + sizeof(u32))
 #define UML_X86_64_X87_SIGNIFICAND_SLOT 19
 #define UML_X86_64_X87_EXPONENT_SLOT 27
 #define UML_X86_64_X87_TOP_MASK (7U << 11)
@@ -131,10 +223,21 @@ struct uml_x86_64_task_fpstate {
 #define UML_X86_64_RFLAGS_TF (1UL << 8)
 #define UML_X86_64_RFLAGS_DF (1UL << 10)
 #define UML_X86_64_RFLAGS_RF (1UL << 16)
+#define UML_X86_32_USER_CS 0x23
+#define UML_X86_32_USER_DS 0x2b
+#define UML_X86_32_NR_SIGRETURN 119
+#define UML_X86_32_NR_RT_SIGRETURN 173
 
 static_assert(sizeof(struct uml_x86_64_fpstate) == 512);
 static_assert(sizeof(struct uml_x86_64_xstate_header) == 64);
 static_assert(sizeof(struct uml_x86_64_xstate) == 832);
+static_assert(sizeof(struct uml_x86_32_fpstate_legacy) == 112);
+static_assert(sizeof(struct uml_x86_32_fpstate) == 624);
+static_assert(sizeof(struct uml_x86_32_xstate) == 944);
+static_assert(sizeof(struct uml_x86_32_sigcontext) == 88);
+static_assert(sizeof(struct uml_x86_32_ucontext) == 116);
+static_assert(sizeof(struct uml_x86_32_rt_sigframe) == 268);
+static_assert(sizeof(struct uml_x86_32_sigframe) == 732);
 static_assert(sizeof(struct uml_x86_64_task_fpstate) ==
 	      sizeof(elf_fpregset_t));
 
@@ -202,7 +305,8 @@ static void clear_x86_64_fpstate(struct uml_pt_regs *guest)
 }
 
 static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
-			       struct pt_regs *regs)
+			       struct pt_regs *regs,
+			       unsigned int extended_size)
 {
 	struct uml_x86_64_xstate state = { };
 	struct uml_pt_regs *guest = &regs->regs;
@@ -249,8 +353,7 @@ static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
 		}
 	}
 	state.fpstate.sw_reserved.magic1 = UML_X86_64_FP_XSTATE_MAGIC1;
-	state.fpstate.sw_reserved.extended_size =
-		UML_X86_64_XSTATE_FRAME_SIZE;
+	state.fpstate.sw_reserved.extended_size = extended_size;
 	state.fpstate.sw_reserved.xfeatures = UML_X86_64_XFEATURES;
 	state.fpstate.sw_reserved.xstate_size = UML_X86_64_XSTATE_SIZE;
 	state.header.xfeatures = UML_X86_64_XFEATURES;
@@ -262,7 +365,8 @@ static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
 }
 
 static int restore_x86_64_fpstate(struct pt_regs *regs,
-				  unsigned long user_address)
+				  unsigned long user_address,
+				  unsigned int extended_size)
 {
 	struct uml_x86_64_xstate state = { };
 	struct uml_pt_regs *guest = &regs->regs;
@@ -289,7 +393,7 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
 	if (state.fpstate.sw_reserved.magic1 ==
 		    UML_X86_64_FP_XSTATE_MAGIC1 &&
 	    state.fpstate.sw_reserved.extended_size ==
-		    UML_X86_64_XSTATE_FRAME_SIZE &&
+		    extended_size &&
 	    state.fpstate.sw_reserved.xstate_size == UML_X86_64_XSTATE_SIZE) {
 		if (get_user(magic2, (unsigned int __user *)
 		    (user_address + UML_X86_64_XSTATE_SIZE)))
@@ -364,6 +468,331 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
 	return 0;
 }
 
+static int save_x86_32_fpstate(struct uml_x86_32_xstate __user *user_state,
+			       struct pt_regs *regs)
+{
+	struct uml_x86_32_fpstate_legacy legacy = { };
+	struct uml_pt_regs *guest = &regs->regs;
+	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
+	unsigned int top = 0;
+	unsigned int index;
+
+	legacy.control = 0x037f;
+	legacy.tag = 0xffff;
+	if (task->marker == UML_X86_64_FP_MARKER) {
+		top = (task->x87_tag_top >> 16) & 7;
+		legacy.control = (u16)task->x87_control_status;
+		/* The task keeps TOP apart from its status word; sigreturn
+		 * reads it back from the status word. */
+		legacy.status = ((task->x87_control_status >> 16) &
+				 ~UML_X86_64_X87_TOP_MASK) | (top << 11);
+		legacy.saved_status = legacy.status;
+		legacy.tag = (u16)task->x87_tag_top;
+	}
+	for (index = 0; index < 8; index++) {
+		unsigned int physical = (top + index) & 7;
+		u64 significand = UPT_X(guest,
+			UML_X86_64_X87_SIGNIFICAND_SLOT + physical);
+
+		memcpy(legacy.registers[index].significand, &significand,
+		       sizeof(significand));
+		legacy.registers[index].exponent =
+			x86_64_x87_exponent(guest, physical);
+	}
+	if (copy_to_user(&user_state->fpstate.legacy, &legacy,
+			 sizeof(legacy)))
+		return 1;
+	return save_x86_64_fpstate(
+		(struct uml_x86_64_xstate __user *)((unsigned long)user_state +
+			UML_X86_32_FSAVE_HEADER_SIZE),
+		regs, UML_X86_32_XSTATE_FRAME_SIZE);
+}
+
+static int restore_x86_32_fpstate(struct pt_regs *regs,
+				  unsigned long user_address)
+{
+	struct uml_x86_32_fpstate_legacy legacy;
+	struct uml_pt_regs *guest = &regs->regs;
+	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
+	unsigned int top;
+	unsigned int index;
+
+	if (!user_address) {
+		clear_x86_64_fpstate(guest);
+		return 0;
+	}
+	if (user_address > U32_MAX - UML_X86_32_XSTATE_FRAME_SIZE ||
+	    copy_from_user(&legacy, (void __user *)user_address,
+			   sizeof(legacy)))
+		return 1;
+	if (restore_x86_64_fpstate(regs,
+		user_address + UML_X86_32_FSAVE_HEADER_SIZE,
+		UML_X86_32_XSTATE_FRAME_SIZE))
+		return 1;
+
+	top = ((u16)legacy.status >> 11) & 7;
+	for (index = 0; index < 8; index++) {
+		unsigned int physical = (top + index) & 7;
+		u64 significand;
+
+		memcpy(&significand, legacy.registers[index].significand,
+		       sizeof(significand));
+		UPT_X(guest, UML_X86_64_X87_SIGNIFICAND_SLOT + physical) =
+			significand;
+		x86_64_set_x87_exponent(guest, physical,
+			legacy.registers[index].exponent);
+	}
+	task->x87_control_status = (u16)legacy.control |
+		((unsigned int)((u16)legacy.status &
+		  ~UML_X86_64_X87_TOP_MASK) << 16);
+	task->x87_tag_top = (u16)legacy.tag | (top << 16);
+	return 0;
+}
+
+static int save_x86_32_mcontext(struct uml_x86_32_sigcontext __user *context,
+				struct pt_regs *regs, u32 oldmask,
+				unsigned long fpstate)
+{
+	struct uml_pt_regs *guest = &regs->regs;
+	struct uml_x86_32_sigcontext state;
+
+	if (fpstate > U32_MAX)
+		return 1;
+	state = (struct uml_x86_32_sigcontext) {
+		.gs = upt_x86_64_segment_selector(guest, 5),
+		.fs = upt_x86_64_segment_selector(guest, 4),
+		.es = upt_x86_64_segment_selector(guest, 0),
+		.ds = upt_x86_64_segment_selector(guest, 3),
+		.di = UPT_X86_64(guest, UML_X86_64_RDI),
+		.si = UPT_X86_64(guest, UML_X86_64_RSI),
+		.bp = UPT_X86_64(guest, UML_X86_64_RBP),
+		.sp = UPT_X86_64(guest, UML_X86_64_RSP),
+		.bx = UPT_X86_64(guest, UML_X86_64_RBX),
+		.dx = UPT_X86_64(guest, UML_X86_64_RDX),
+		.cx = UPT_X86_64(guest, UML_X86_64_RCX),
+		.ax = UPT_X86_64(guest, UML_X86_64_RAX),
+		.trapno = guest->faultinfo.trap_no,
+		.error_code = guest->faultinfo.error_code,
+		.ip = UPT_X86_64_RIP(guest),
+		.cs = upt_x86_64_segment_selector(guest, 1),
+		.flags = UPT_X86_64_RFLAGS(guest),
+		.sp_at_signal = UPT_X86_64(guest, UML_X86_64_RSP),
+		.ss = upt_x86_64_segment_selector(guest, 2),
+		.fpstate = fpstate,
+		.oldmask = oldmask,
+		.cr2 = guest->faultinfo.cr2,
+	};
+	return copy_to_user(context, &state, sizeof(state));
+}
+
+static unsigned short x86_32_fixup_rpl(unsigned short selector)
+{
+	return selector <= 3 ? selector : selector | 3;
+}
+
+static int restore_x86_32_mcontext(struct pt_regs *regs,
+				   struct uml_x86_32_sigcontext __user *context)
+{
+	struct uml_x86_32_sigcontext state;
+	struct uml_pt_regs *guest = &regs->regs;
+	unsigned long flags = UPT_X86_64_RFLAGS(guest);
+
+	current->restart_block.fn = do_no_restart_syscall;
+	if (copy_from_user(&state, context, sizeof(state)))
+		return 1;
+	if (!(state.cs & ~3U) || !(state.ss & ~3U))
+		return 1;
+	UPT_X86_64(guest, UML_X86_64_RDI) = state.di;
+	UPT_X86_64(guest, UML_X86_64_RSI) = state.si;
+	UPT_X86_64(guest, UML_X86_64_RBP) = state.bp;
+	UPT_X86_64(guest, UML_X86_64_RSP) = state.sp;
+	UPT_X86_64(guest, UML_X86_64_RBX) = state.bx;
+	UPT_X86_64(guest, UML_X86_64_RDX) = state.dx;
+	UPT_X86_64(guest, UML_X86_64_RCX) = state.cx;
+	UPT_X86_64(guest, UML_X86_64_RAX) = state.ax;
+	UPT_X86_64_RIP(guest) = state.ip;
+	UPT_X86_64_RFLAGS(guest) =
+		(flags & ~UML_X86_RFLAGS_RESTORE_MASK) |
+		(state.flags & UML_X86_RFLAGS_RESTORE_MASK) | 2;
+	upt_x86_64_set_segment_selector(guest, 5, x86_32_fixup_rpl(state.gs));
+	upt_x86_64_set_segment_selector(guest, 4, x86_32_fixup_rpl(state.fs));
+	upt_x86_64_set_segment_selector(guest, 0, x86_32_fixup_rpl(state.es));
+	upt_x86_64_set_segment_selector(guest, 3, x86_32_fixup_rpl(state.ds));
+	upt_x86_64_set_segment_selector(guest, 1, state.cs | 3);
+	upt_x86_64_set_segment_selector(guest, 2, state.ss | 3);
+	if (restore_x86_32_fpstate(regs, state.fpstate))
+		return 1;
+	guest->svcr &= ~UML_X86_64_COMPAT_SYSCALL;
+	PT_REGS_SYSCALL_NR(regs) = -1;
+	return 0;
+}
+
+static int allocate_x86_32_signal_frame(unsigned long stack_top,
+					 size_t frame_size,
+					 void __user **frame_out,
+					 struct uml_x86_32_xstate __user **fpstate_out)
+{
+	unsigned long frame_address;
+	unsigned long frame_end;
+	unsigned long fpstate_address;
+	unsigned long fxsave_address;
+
+	if (stack_top < frame_size + UML_X86_32_XSTATE_FRAME_SIZE + 64)
+		return 1;
+	fxsave_address = round_down(stack_top -
+		UML_X86_64_XSTATE_FRAME_SIZE, 64);
+	if (fxsave_address < UML_X86_32_FSAVE_HEADER_SIZE)
+		return 1;
+	fpstate_address = fxsave_address - UML_X86_32_FSAVE_HEADER_SIZE;
+	if (fpstate_address < frame_size + 16)
+		return 1;
+	frame_address = fpstate_address - frame_size;
+	frame_address = ((frame_address + 4) & ~15UL) - 4;
+	frame_end = fxsave_address + UML_X86_64_XSTATE_FRAME_SIZE;
+	if (frame_end < frame_address ||
+	    !access_ok((void __user *)frame_address,
+		       frame_end - frame_address))
+		return 1;
+	*frame_out = (void __user *)frame_address;
+	*fpstate_out = (void __user *)fpstate_address;
+	return 0;
+}
+
+static int x86_32_signal_restorer(struct ksignal *ksig,
+				  unsigned long fallback,
+				  u32 *restorer_out)
+{
+	unsigned long restorer = fallback;
+
+	if (ksig->ka.sa.sa_flags & SA_RESTORER)
+		restorer = (unsigned long)ksig->ka.sa.sa_restorer;
+	if (restorer > U32_MAX)
+		return 1;
+	*restorer_out = restorer;
+	return 0;
+}
+
+static void enter_x86_32_signal_handler(struct ksignal *ksig,
+					struct pt_regs *regs,
+					unsigned long frame,
+					unsigned long info,
+					unsigned long context)
+{
+	struct uml_pt_regs *guest = &regs->regs;
+
+	clear_x86_64_fpstate(guest);
+	upt_x86_32_set_task_mode(guest, 1);
+	upt_x86_64_set_segment_selector(guest, 0, UML_X86_32_USER_DS);
+	upt_x86_64_set_segment_selector(guest, 1, UML_X86_32_USER_CS);
+	upt_x86_64_set_segment_selector(guest, 2, UML_X86_32_USER_DS);
+	upt_x86_64_set_segment_selector(guest, 3, UML_X86_32_USER_DS);
+	guest->svcr &= ~UML_X86_64_COMPAT_SYSCALL;
+	UPT_X86_64(guest, UML_X86_64_RSP) = frame;
+	UPT_X86_64_RIP(guest) = (unsigned long)ksig->ka.sa.sa_handler;
+	UPT_X86_64(guest, UML_X86_64_RAX) = ksig->sig;
+	UPT_X86_64(guest, UML_X86_64_RDX) = info;
+	UPT_X86_64(guest, UML_X86_64_RCX) = context;
+	UPT_X86_64_RFLAGS(guest) &=
+		~(UML_X86_64_RFLAGS_TF | UML_X86_64_RFLAGS_DF |
+		  UML_X86_64_RFLAGS_RF);
+}
+
+static int setup_x86_32_legacy_signal_stack(unsigned long stack_top,
+					    struct ksignal *ksig,
+					    struct pt_regs *regs,
+					    sigset_t *mask)
+{
+	static const u8 retcode[8] = {
+		0x58, 0xb8, UML_X86_32_NR_SIGRETURN, 0, 0, 0, 0xcd, 0x80,
+	};
+	struct uml_x86_32_sigframe __user *frame;
+	struct uml_x86_32_xstate __user *fpstate;
+	void __user *frame_pointer;
+	u32 restorer;
+	int error = 0;
+
+	if (allocate_x86_32_signal_frame(stack_top, sizeof(*frame),
+					 &frame_pointer, &fpstate))
+		return 1;
+	frame = frame_pointer;
+	if ((unsigned long)frame > U32_MAX ||
+	    (unsigned long)ksig->ka.sa.sa_handler > U32_MAX ||
+	    x86_32_signal_restorer(ksig,
+		(unsigned long)&frame->retcode, &restorer))
+		return 1;
+
+	error |= put_user(restorer, &frame->pretcode);
+	error |= put_user(ksig->sig, &frame->signal);
+	error |= save_x86_32_fpstate(fpstate, regs);
+	error |= save_x86_32_mcontext(&frame->context, regs,
+		mask->sig[0], (unsigned long)fpstate);
+	error |= put_user((u32)(mask->sig[0] >> 32), &frame->extra_mask);
+	error |= copy_to_user(frame->retcode, retcode, sizeof(retcode));
+	if (error)
+		return error;
+
+	enter_x86_32_signal_handler(ksig, regs, (unsigned long)frame, 0, 0);
+	return 0;
+}
+
+static int setup_x86_32_rt_signal_stack(unsigned long stack_top,
+					struct ksignal *ksig,
+					struct pt_regs *regs,
+					sigset_t *mask)
+{
+	static const u8 retcode[8] = {
+		0xb8, UML_X86_32_NR_RT_SIGRETURN, 0, 0, 0, 0xcd, 0x80, 0,
+	};
+	struct uml_x86_32_rt_sigframe __user *frame;
+	struct uml_x86_32_xstate __user *fpstate;
+	void __user *frame_pointer;
+	u32 restorer;
+	int error = 0;
+
+	if (allocate_x86_32_signal_frame(stack_top, sizeof(*frame),
+					 &frame_pointer, &fpstate))
+		return 1;
+	frame = frame_pointer;
+	if ((unsigned long)frame > U32_MAX ||
+	    (unsigned long)ksig->ka.sa.sa_handler > U32_MAX ||
+	    x86_32_signal_restorer(ksig,
+		(unsigned long)&frame->retcode, &restorer))
+		return 1;
+
+	error |= put_user(restorer, &frame->pretcode);
+	error |= put_user(ksig->sig, &frame->signal);
+	error |= put_user((u32)(unsigned long)&frame->info,
+			  &frame->siginfo_pointer);
+	error |= put_user((u32)(unsigned long)&frame->context,
+			  &frame->ucontext_pointer);
+	error |= copy_siginfo_to_user32(&frame->info, &ksig->info);
+	error |= put_user(UML_X86_64_UC_FP_XSTATE, &frame->context.flags);
+	error |= put_user(0, &frame->context.link);
+	error |= __compat_save_altstack(&frame->context.stack,
+		UPT_X86_64(&regs->regs, UML_X86_64_RSP));
+	error |= put_compat_sigset(&frame->context.sigmask, mask,
+				   sizeof(frame->context.sigmask));
+	error |= save_x86_32_fpstate(fpstate, regs);
+	error |= save_x86_32_mcontext(&frame->context.mcontext, regs,
+		mask->sig[0], (unsigned long)fpstate);
+	error |= copy_to_user(frame->retcode, retcode, sizeof(retcode));
+	if (error)
+		return error;
+
+	enter_x86_32_signal_handler(ksig, regs, (unsigned long)frame,
+		(unsigned long)&frame->info, (unsigned long)&frame->context);
+	return 0;
+}
+
+static int setup_x86_32_signal_stack(unsigned long stack_top,
+				     struct ksignal *ksig,
+				     struct pt_regs *regs, sigset_t *mask)
+{
+	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
+		return setup_x86_32_rt_signal_stack(stack_top, ksig, regs, mask);
+	return setup_x86_32_legacy_signal_stack(stack_top, ksig, regs, mask);
+}
+
 static int
 save_x86_64_mcontext(struct uml_x86_64_sigcontext __user *context,
 		     struct pt_regs *regs, unsigned long oldmask,
@@ -435,7 +864,8 @@ restore_x86_64_mcontext(struct pt_regs *regs,
 		return 1;
 	upt_x86_64_set_segment_selector(guest, 1, state.cs | 3);
 	upt_x86_64_set_segment_selector(guest, 2, state.ss | 3);
-	if (restore_x86_64_fpstate(regs, state.fpstate))
+	if (restore_x86_64_fpstate(regs, state.fpstate,
+				    UML_X86_64_XSTATE_FRAME_SIZE))
 		return 1;
 	guest->svcr &= ~UML_X86_64_COMPAT_SYSCALL;
 	PT_REGS_SYSCALL_NR(regs) = -1;
@@ -483,7 +913,8 @@ static int setup_x86_64_signal_stack(unsigned long stack_top,
 	error |= __save_altstack(&frame->uc.uc_stack,
 		UPT_X86_64(&regs->regs, UML_X86_64_RSP));
 	error |= __copy_to_user(&frame->uc.uc_sigmask, mask, sizeof(*mask));
-	error |= save_x86_64_fpstate(fpstate, regs);
+	error |= save_x86_64_fpstate(fpstate, regs,
+				  UML_X86_64_XSTATE_FRAME_SIZE);
 	error |= save_x86_64_mcontext(&frame->uc.uc_mcontext, regs,
 		mask->sig[0], (unsigned long)fpstate);
 	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
@@ -513,6 +944,8 @@ static int setup_x86_64_signal_stack(unsigned long stack_top,
 int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
 			  struct pt_regs *regs, sigset_t *mask)
 {
+	if (test_thread_flag(TIF_32BIT))
+		return setup_x86_32_signal_stack(stack_top, ksig, regs, mask);
 	return setup_x86_64_signal_stack(stack_top, ksig, regs, mask);
 }
 
@@ -534,6 +967,75 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	if (restore_altstack(&frame->uc.uc_stack))
 		goto bad_frame;
 
+	return PT_REGS_SYSCALL_RET(regs);
+
+bad_frame:
+	force_sig(SIGSEGV);
+	return 0;
+}
+
+asmlinkage long
+uml_x86_32_rt_sigreturn(unsigned long unused0, unsigned long unused1,
+			unsigned long unused2, unsigned long unused3,
+			unsigned long unused4, unsigned long unused5)
+{
+	struct pt_regs *regs = current_pt_regs();
+	unsigned long sp = UPT_X86_64(&regs->regs, UML_X86_64_RSP);
+	struct uml_x86_32_rt_sigframe __user *frame;
+	sigset_t set;
+
+	(void)unused0;
+	(void)unused1;
+	(void)unused2;
+	(void)unused3;
+	(void)unused4;
+	(void)unused5;
+	if (sp < sizeof(u32))
+		goto bad_frame;
+	frame = (void __user *)(sp - sizeof(u32));
+	if (!access_ok(frame, sizeof(*frame)) ||
+	    get_compat_sigset(&set, &frame->context.sigmask))
+		goto bad_frame;
+	set_current_blocked(&set);
+	if (restore_x86_32_mcontext(regs, &frame->context.mcontext) ||
+	    compat_restore_altstack(&frame->context.stack))
+		goto bad_frame;
+	return PT_REGS_SYSCALL_RET(regs);
+
+bad_frame:
+	force_sig(SIGSEGV);
+	return 0;
+}
+
+asmlinkage long
+uml_x86_32_sigreturn(unsigned long unused0, unsigned long unused1,
+		     unsigned long unused2, unsigned long unused3,
+		     unsigned long unused4, unsigned long unused5)
+{
+	struct pt_regs *regs = current_pt_regs();
+	unsigned long sp = UPT_X86_64(&regs->regs, UML_X86_64_RSP);
+	struct uml_x86_32_sigframe __user *frame;
+	sigset_t set;
+	u32 low, high;
+
+	(void)unused0;
+	(void)unused1;
+	(void)unused2;
+	(void)unused3;
+	(void)unused4;
+	(void)unused5;
+	if (sp < 2 * sizeof(u32))
+		goto bad_frame;
+	frame = (void __user *)(sp - 2 * sizeof(u32));
+	if (!access_ok(frame, sizeof(*frame)) ||
+	    get_user(low, &frame->context.oldmask) ||
+	    get_user(high, &frame->extra_mask))
+		goto bad_frame;
+	sigemptyset(&set);
+	set.sig[0] = ((u64)high << 32) | low;
+	set_current_blocked(&set);
+	if (restore_x86_32_mcontext(regs, &frame->context))
+		goto bad_frame;
 	return PT_REGS_SYSCALL_RET(regs);
 
 bad_frame:
