@@ -35,6 +35,17 @@ static inline int is_compat_thread(struct thread_info *thread)
 {
 	return test_ti_thread_flag(thread, TIF_32BIT);
 }
+
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+bool uml_x86_in_compat_syscall(void);
+
+static inline bool in_compat_syscall(void)
+{
+	return is_compat_task() || uml_x86_in_compat_syscall();
+}
+#define in_compat_syscall in_compat_syscall
+#define compat_need_64bit_alignment_fixup in_compat_syscall
+#endif
 #endif
 
 #endif
