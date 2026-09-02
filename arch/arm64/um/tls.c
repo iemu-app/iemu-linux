@@ -2,6 +2,7 @@
 
 #include <linux/sched.h>
 #include <asm/ptrace.h>
+#include "x86_32.h"
 
 void clear_flushed_tls(struct task_struct *task)
 {
@@ -14,6 +15,8 @@ void clear_flushed_tls(struct task_struct *task)
 
 int arch_set_tls(struct task_struct *task, unsigned long tls)
 {
+	if (upt_x86_32_task_mode(&task->thread.regs.regs))
+		return uml_x86_32_set_task_tls(task, tls);
 	UPT_X86_64_FS_BASE(&task->thread.regs.regs) = tls;
 	return 0;
 }
