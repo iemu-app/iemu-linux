@@ -69,6 +69,21 @@ EXPORT_SYMBOL(boot_cpu_data);
 /* Changed in setup_arch, which is called in early boot */
 static char host_info[(__NEW_UTS_LEN + 1) * 5];
 
+/*
+ * What this virtual CPU calls itself.  The emulator decides that, because it
+ * is the component that decides what the CPU is; the kernel reports the
+ * decision rather than making one of its own.  A UML kernel on a host with no
+ * emulator behind it keeps upstream's name.
+ */
+static const char *uml_cpu_model_name(void)
+{
+#ifdef UML_HOST_DARWIN
+	return os_guest_cpu_model_name();
+#else
+	return "UML";
+#endif
+}
+
 static int show_cpuinfo(struct seq_file *m, void *v)
 {
 	int i = 0;
@@ -81,7 +96,7 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 
 	seq_printf(m, "processor\t: %d\n", i);
 	seq_printf(m, "vendor_id\t: User Mode Linux\n");
-	seq_printf(m, "model name\t: UML\n");
+	seq_printf(m, "model name\t: %s\n", uml_cpu_model_name());
 	seq_printf(m, "mode\t\t: skas\n");
 	seq_printf(m, "host\t\t: %s\n", host_info);
 	seq_printf(m, "fpu\t\t: %s\n", str_yes_no(cpu_has(&boot_cpu_data, X86_FEATURE_FPU)));
