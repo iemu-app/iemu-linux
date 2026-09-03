@@ -63,6 +63,11 @@ void get_host_cpu_features(void (*flags_helper)(char *),
 	cache_helper(cache);
 }
 
+const char *os_guest_cpu_model_name(void)
+{
+	return darwin_uml_guest_cpu_model_name();
+}
+
 int parse_iomem(char *string, int *add)
 {
 	(void)string;

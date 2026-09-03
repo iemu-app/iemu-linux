@@ -190,6 +190,9 @@ extern void check_host_supports_tls(int *supports_tls, int *tls_min);
 extern void get_host_cpu_features(
 	void (*flags_helper_func)(char *line),
 	void (*cache_helper_func)(char *line));
+#ifdef UML_HOST_DARWIN
+extern const char *os_guest_cpu_model_name(void);
+#endif
 
 #ifdef UML_HOST_DARWIN
 /* drivers/rtc_user.c */
