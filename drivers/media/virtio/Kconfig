@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+config VIRTIO_VIDEO
+	tristate "Virtio video decoder"
+	depends on VIRTIO && VIDEO_DEV
+	select VIDEOBUF2_DMA_SG
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Stateful V4L2 decoding through the Virtio video queues.
