@@ -23,8 +23,8 @@
  * These checks make an ABI drift fail at the kernel compiler rather than at a
  * guest boundary after register state has been reinterpreted. */
 _Static_assert(sizeof(unsigned long) == 8, "Darwin UML ABI requires LP64");
-_Static_assert(DARWIN_UML_ABI_VERSION == 9U, "unexpected ABI version");
-_Static_assert(DARWIN_UML_ABI_FINGERPRINT == 0xd17ab76bfc9adf0cULL,
+_Static_assert(DARWIN_UML_ABI_VERSION == 10U, "unexpected ABI version");
+_Static_assert(DARWIN_UML_ABI_FINGERPRINT == 0x81bfcab1377c7e09ULL,
 	       "unexpected ABI fingerprint");
 _Static_assert(offsetof(struct uml_pt_regs, orig_x0) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_ORIGINAL_X0_OFFSET,
@@ -54,6 +54,8 @@ _Static_assert(UML_ARM64_FAULT_PAGE == DARWIN_UML_FAULT_PAGE,
 	       "fault page trap drift");
 
 #define DARWIN_CLONE_VM 0x00000100UL
+/* relay_signal consumes Linux signal numbers, not Darwin SIGBUS (10). */
+#define DARWIN_GUEST_SIGBUS 7
 /* Linux asm-generic/siginfo.h ABI value.  This host-side file includes
  * Darwin's signal.h, where the guest-only SEGV_CPERR name is unavailable. */
 #define DARWIN_GUEST_SEGV_CPERR 10
@@ -553,6 +555,24 @@ void userspace(struct uml_pt_regs *registers)
 			registers->is_user = 0;
 			break;
 		}
+		case DARWIN_UML_EVENT_DATA_ALIGNMENT:
+		{
+			siginfo_t signal_info = { 0 };
+
+			/* An alignment exception cannot be repaired by mapping a page.
+			 * Preserve the faulting PC and effective data address so a guest
+			 * handler can repair or emulate the access before sigreturn. */
+			signal_info.si_signo = DARWIN_GUEST_SIGBUS;
+			signal_info.si_code = BUS_ADRALN;
+			signal_info.si_addr = (void *)FAULT_ADDRESS(registers->faultinfo);
+			registers->is_user = 1;
+			block_signals_trace();
+			relay_signal(DARWIN_GUEST_SIGBUS, (struct siginfo *)&signal_info,
+				     registers, NULL);
+			unblock_signals_trace();
+			registers->is_user = 0;
+			break;
+		}
 		case DARWIN_UML_EVENT_PC_ALIGNMENT:
 		{
 			siginfo_t signal_info = { 0 };
@@ -564,13 +584,13 @@ void userspace(struct uml_pt_regs *registers)
 			registers->faultinfo.error_code = 0;
 			registers->faultinfo.cr2 = UPT_IP(registers);
 			registers->faultinfo.trap_no = 0;
-			signal_info.si_signo = SIGBUS;
+			signal_info.si_signo = DARWIN_GUEST_SIGBUS;
 			signal_info.si_errno = 0;
 			signal_info.si_code = BUS_ADRALN;
 			signal_info.si_addr = (void *)UPT_IP(registers);
 			registers->is_user = 1;
 			block_signals_trace();
-			relay_signal(SIGBUS, (struct siginfo *)&signal_info,
+			relay_signal(DARWIN_GUEST_SIGBUS, (struct siginfo *)&signal_info,
 				     registers, NULL);
 			unblock_signals_trace();
 			registers->is_user = 0;
