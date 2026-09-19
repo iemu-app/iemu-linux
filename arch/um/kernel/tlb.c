@@ -333,6 +333,15 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 
 			ret = ops->mmap(ops->mm_idp, addr, PAGE_SIZE,
 					prot, fd, offset);
+#ifdef UML_HOST_DARWIN
+			/* Nothing ever faults on a kernel mapping that names
+			 * the wrong page, so a failed map must not leave the
+			 * previous backing live here.  Degrade to "not
+			 * mapped", which the repair in segv() owns.
+			 */
+			if (unlikely(ret && ops->mm == &init_mm))
+				(void)ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
+#endif
 		} else
 			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
 
@@ -362,6 +371,16 @@ static inline int update_pmd_range(pud_t *pud, unsigned long addr,
 		next = pmd_addr_end(addr, end);
 		if (!pmd_present(*pmd)) {
 			if (pmd_needsync(*pmd)) {
+#ifdef UML_HOST_DARWIN
+				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				 * cleared kernel entry would re-unmap this
+				 * whole span on every covering walk.  Nothing
+				 * frees a vmalloc page table, so no init_mm
+				 * entry reaches this arm; assert it rather
+				 * than rely on it silently.
+				 */
+				WARN_ON_ONCE(ops->mm == &init_mm);
+#endif
 				ret = ops->unmap(ops->mm_idp, addr,
 						 next - addr);
 #ifndef UML_HOST_DARWIN
@@ -388,6 +407,16 @@ static inline int update_pud_range(p4d_t *p4d, unsigned long addr,
 		next = pud_addr_end(addr, end);
 		if (!pud_present(*pud)) {
 			if (pud_needsync(*pud)) {
+#ifdef UML_HOST_DARWIN
+				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				 * cleared kernel entry would re-unmap this
+				 * whole span on every covering walk.  Nothing
+				 * frees a vmalloc page table, so no init_mm
+				 * entry reaches this arm; assert it rather
+				 * than rely on it silently.
+				 */
+				WARN_ON_ONCE(ops->mm == &init_mm);
+#endif
 				ret = ops->unmap(ops->mm_idp, addr,
 						 next - addr);
 #ifndef UML_HOST_DARWIN
@@ -413,6 +442,16 @@ static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
 		next = p4d_addr_end(addr, end);
 		if (!p4d_present(*p4d)) {
 			if (p4d_needsync(*p4d)) {
+#ifdef UML_HOST_DARWIN
+				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				 * cleared kernel entry would re-unmap this
+				 * whole span on every covering walk.  Nothing
+				 * frees a vmalloc page table, so no init_mm
+				 * entry reaches this arm; assert it rather
+				 * than rely on it silently.
+				 */
+				WARN_ON_ONCE(ops->mm == &init_mm);
+#endif
 				ret = ops->unmap(ops->mm_idp, addr,
 						 next - addr);
 #ifndef UML_HOST_DARWIN
@@ -437,6 +476,16 @@ static int update_mm_range(struct mm_struct *mm, struct vm_ops *ops,
 		next = pgd_addr_end(addr, end);
 		if (!pgd_present(*pgd)) {
 			if (pgd_needsync(*pgd)) {
+#ifdef UML_HOST_DARWIN
+				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				 * cleared kernel entry would re-unmap this
+				 * whole span on every covering walk.  Nothing
+				 * frees a vmalloc page table, so no init_mm
+				 * entry reaches this arm; assert it rather
+				 * than rely on it silently.
+				 */
+				WARN_ON_ONCE(ops->mm == &init_mm);
+#endif
 				ret = ops->unmap(ops->mm_idp, addr,
 						 next - addr);
 #ifndef UML_HOST_DARWIN
@@ -674,8 +723,23 @@ static int __um_tlb_sync(struct mm_struct *mm,
 #ifdef UML_HOST_DARWIN
 static struct task_struct *init_mm_tlb_owner;
 
+/*
+ * Raised by um_tlb_sync_kernel_range() when a kernel-range flush is requested
+ * from inside the walker that already owns the turnstile.  The owner drains it
+ * before releasing, so such a request is deferred but never dropped.
+ */
+static bool init_mm_tlb_nested;
+
+/*
+ * A nested request can only come from a host operation the walker itself
+ * performed, so the drain converges.  Bound it anyway: looping forever inside
+ * the kernel would be worse than stopping with a diagnosis.
+ */
+#define UM_TLB_KERNEL_DRAIN_ROUNDS 8
+
 static noinline int um_tlb_sync_init_mm(void)
 {
+	unsigned int round;
 	int ret;
 
 	/* A host fault inside an init_mm host mapping operation re-enters the
@@ -691,7 +755,16 @@ static noinline int um_tlb_sync_init_mm(void)
 		goto clear_owner;
 	}
 	WRITE_ONCE(init_mm_tlb_owner, current);
-	ret = __um_tlb_sync(&init_mm, false, 0, 0);
+	for (round = 0; round < UM_TLB_KERNEL_DRAIN_ROUNDS; round++) {
+		/* Clear before walking so a request raised during the walk is
+		 * seen by the next test rather than lost.
+		 */
+		WRITE_ONCE(init_mm_tlb_nested, false);
+		ret = __um_tlb_sync(&init_mm, false, 0, 0);
+		if (ret || !READ_ONCE(init_mm_tlb_nested))
+			goto clear_owner;
+	}
+	panic("Nested kernel TLB sync did not converge");
 clear_owner:
 	WRITE_ONCE(init_mm_tlb_owner, NULL);
 	mutex_unlock(&init_mm.context.turnstile);
@@ -709,6 +782,42 @@ int um_tlb_sync(struct mm_struct *mm)
 }
 
 #ifdef UML_HOST_DARWIN
+/* A transient host failure is worth retrying; a persistent one is not. */
+#define UM_TLB_KERNEL_SYNC_ATTEMPTS 4
+
+/*
+ * flush_cache_vmap() and flush_cache_vunmap() are both flush_tlb_kernel_range()
+ * on this port, so every vmalloc map and unmap arrives here.  The unmap side
+ * cannot be recovered later: __purge_vmap_area_lazy() releases the address for
+ * reuse immediately afterwards, and nothing ever faults on a mapping that
+ * should not exist, so the lazy repair in segv() never learns of it.  A guest
+ * that returns from this function may assume the host agrees with init_mm's
+ * page tables over the range, or that the kernel has stopped.
+ */
+void um_tlb_sync_kernel_range(unsigned long start, unsigned long end)
+{
+	unsigned int attempt;
+	int ret = 0;
+
+	for (attempt = 0; attempt < UM_TLB_KERNEL_SYNC_ATTEMPTS; attempt++) {
+		ret = um_tlb_sync(&init_mm);
+		if (!ret)
+			return;
+		/* The walker that owns the turnstile is on this task's stack
+		 * and drains the range before it releases ownership, so the
+		 * request is deferred to it rather than dropped.
+		 */
+		if (ret == -EDEADLK) {
+			WRITE_ONCE(init_mm_tlb_nested, true);
+			return;
+		}
+	}
+
+	if (ret == -ENOMEM)
+		report_enomem();
+	panic("Failed to sync kernel TLBs over %#lx-%#lx: %d", start, end, ret);
+}
+
 bool um_tlb_sync_pending(struct mm_struct *mm)
 {
 	unsigned long flags;
