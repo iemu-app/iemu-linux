@@ -33,6 +33,7 @@
 extern int um_tlb_sync(struct mm_struct *mm);
 
 #ifdef UML_HOST_DARWIN
+extern void um_tlb_sync_kernel_range(unsigned long start, unsigned long end);
 extern bool um_tlb_sync_pending(struct mm_struct *mm);
 extern int um_tlb_sync_locked(struct mm_struct *mm, unsigned long start,
 			      unsigned long end);
@@ -74,7 +75,11 @@ static inline void flush_tlb_kernel_range(unsigned long start,
 	um_tlb_mark_sync(&init_mm, start, end);
 
 	/* Kernel needs to be synced immediately */
+#ifdef UML_HOST_DARWIN
+	um_tlb_sync_kernel_range(start, end);
+#else
 	um_tlb_sync(&init_mm);
+#endif
 }
 
 #endif
