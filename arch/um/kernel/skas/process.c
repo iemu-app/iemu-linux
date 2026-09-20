@@ -92,46 +92,65 @@ void current_mm_sync(void)
 		return;
 	mm = current->mm;
 #ifdef UML_HOST_DARWIN
-	/* mmap_read_lock() may schedule while a writer owns the VMA tree.  Take it
-	 * before the per-mm turnstile so a scheduled-out UML task never retains
-	 * the mutex needed by the sibling selected to run.  Mapping replay itself
-	 * remains serialized, while guest execution remains fully concurrent.
+	/* Sibling tasks replay their mappings concurrently; see __um_tlb_sync()
+	 * for what keeps that sound.  mmap_read_lock() stabilizes the VMA tree
+	 * for the walk and is the only lock a task can sleep on here.
 	 * Most guest exits do not change any PTE.  Check the protected pending
-	 * range first so those exits do not contend on either shared lock.  A
+	 * range first so those exits do not contend on the shared lock.  A
 	 * range queued after this check belongs to an update still in progress;
 	 * that updating task synchronizes it before returning to userspace.
 	 */
 	if (!um_tlb_sync_pending(mm))
 		return;
 	mmap_read_lock(mm);
-	enter_turnstile(&mm->context.id);
-	um_tlb_sync_locked(mm);
-	exit_turnstile(&mm->context.id);
+	um_tlb_sync_locked(mm, 0, 0);
 	mmap_read_unlock(mm);
 #else
 	um_tlb_sync(mm);
 #endif
 }
 
+static void current_mm_sync_range(unsigned long start, unsigned long end)
+{
+	struct mm_struct *mm = current->mm;
+
+#ifdef UML_HOST_DARWIN
+	mmap_read_lock(mm);
+	um_tlb_sync_locked(mm, start, end);
+	mmap_read_unlock(mm);
+#else
+	um_tlb_mark_sync(mm, start, end);
+	um_tlb_sync(mm);
+#endif
+}
+
 void current_mm_force_sync(unsigned long address)
 {
-	struct mm_struct *mm;
-	unsigned long page;
+	unsigned long start = address & PAGE_MASK;
+	unsigned long end = start + PAGE_SIZE;
 
 	if (current->mm == NULL)
 		return;
-	mm = current->mm;
-	page = address & PAGE_MASK;
 #ifdef UML_HOST_DARWIN
-	mmap_read_lock(mm);
-	enter_turnstile(&mm->context.id);
-	um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
-	um_tlb_sync_locked(mm);
-	exit_turnstile(&mm->context.id);
-	mmap_read_unlock(mm);
+	/* The caller found mappings which Linux already grants missing from the
+	 * shadow MMU, as they all are after a fork or an mprotect().  Replay
+	 * the neighbours in the same 16 KiB with the addressed page: a 4 KiB
+	 * guest otherwise takes a host fault for each of them in turn.
+	 */
+	start = address & ~(16UL * 1024 - 1);
+	end = start + 16UL * 1024;
+#endif
+	current_mm_sync_range(start, end);
+}
+
+int current_mm_access_granted(unsigned long address, int is_write)
+{
+#ifdef UML_HOST_DARWIN
+	if (current->mm == NULL)
+		return 0;
+	return um_tlb_access_granted(current->mm, address, is_write != 0);
 #else
-	um_tlb_mark_sync(mm, page, page + PAGE_SIZE);
-	um_tlb_sync(mm);
+	return 0;
 #endif
 }
 
@@ -143,6 +162,7 @@ int current_mm_prefault_host_slot(unsigned long address, int is_write)
 	 * granularity. The fault handler has already resolved the addressed page;
 	 * synchronize only it so demand paging and MLOCK_ONFAULT remain observable.
 	 */
-	current_mm_force_sync(address);
+	current_mm_sync_range(address & PAGE_MASK,
+			      (address & PAGE_MASK) + PAGE_SIZE);
 	return 0;
 }

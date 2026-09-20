@@ -444,12 +444,16 @@ void userspace(struct uml_pt_regs *registers)
 			unsigned long fault = FAULT_ADDRESS(registers->faultinfo);
 			int retry;
 
-			/* A valid 4 KiB Linux PTE may still be an unmaterialized
-			 * quarter of a 16 KiB Darwin VM slot.  Force all four PTEs
-			 * into the shadow MMU before asking Linux to resolve a real
-			 * guest page fault.
+			/* A PTE which already grants the access is only missing from
+			 * the shadow MMU: replay it and retry without a Linux fault.
+			 * Anything else is a real guest page fault, which Linux must
+			 * resolve before there is a mapping worth replaying; all but
+			 * a handful in a million demand-paging faults are that kind,
+			 * and the replay in front of each was wasted.
 			 */
-			if (fault >= 4096 && uml_darwin_guest_range(fault, 1)) {
+			if (fault >= 4096 && uml_darwin_guest_range(fault, 1) &&
+			    current_mm_access_granted(fault,
+					FAULT_WRITE(registers->faultinfo))) {
 				current_mm_force_sync(fault);
 				retry = darwin_uml_vm_retry_fault(fault,
 					FAULT_EXECUTE(registers->faultinfo),

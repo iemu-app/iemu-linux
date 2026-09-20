@@ -11,34 +11,6 @@
 
 static atomic_t darwin_mm_generation = ATOMIC_INIT(1);
 
-/* The turnstile must be owned by the guest task, not by the host carrier
- * thread.  A task can be scheduled out inside this region, so taking only
- * the host walker mutex lets every other carrier block on it and consume
- * the very virtual CPUs the holder needs to make progress.  Take the
- * sleeping guest mutex first, exactly as the Linux host backend does: a
- * waiter then blocks as a Linux task and releases its virtual CPU, and the
- * host walker lock behind it is uncontended.
- */
-void enter_turnstile(struct mm_id *id) __acquires(turnstile)
-{
-	struct mm_context *ctx = container_of(id, struct mm_context, id);
-
-	mutex_lock(&ctx->turnstile);
-	if (darwin_uml_vm_walker_lock(id->darwin_generation) < 0)
-		panic("Darwin: unable to lock address-space walker %lu",
-		      id->darwin_generation);
-}
-
-void exit_turnstile(struct mm_id *id) __releases(turnstile)
-{
-	struct mm_context *ctx = container_of(id, struct mm_context, id);
-
-	if (darwin_uml_vm_walker_unlock(id->darwin_generation) < 0)
-		panic("Darwin: unable to unlock address-space walker %lu",
-		      id->darwin_generation);
-	mutex_unlock(&ctx->turnstile);
-}
-
 void arch_exit_mmap(struct mm_struct *mm)
 {
 	/* exit_mmap() is about to free the physical pages which back this mm.

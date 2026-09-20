@@ -28,9 +28,33 @@ struct vm_ops {
 		    int phys_fd, unsigned long long offset);
 	int (*unmap)(struct mm_id *mm_idp,
 		     unsigned long virt, unsigned long len);
+#ifdef UML_HOST_DARWIN
+	/* A walk of a user mm ends its host batch after @budget PTEs and leaves
+	 * the address of the next one in @resume.  Zero walks without a bound.
+	 */
+	unsigned int budget;
+	unsigned long resume;
+#endif
 };
 
 #ifdef UML_HOST_DARWIN
+/*
+ * How many PTEs one host batch of a user mm carries.  The host rejects a batch
+ * when any invalidation of the generation arrives before it ends, and after a
+ * fork or an exec the pending range is the whole address space.  Walked in one
+ * batch, that loses to the first sibling which unmaps, remaps or breaks a
+ * copy-on-write anywhere, and a walk which starts over each time never ends
+ * while they keep at it: binder traffic held a system_server thread here for
+ * 84 seconds, its CPU's timer and the RCU grace-period thread behind it.  A
+ * batch of this size takes tens of microseconds, and a rejected one is walked
+ * again alone.  The walker checkpoints after every batch it fills and after
+ * every sixteenth it loses; a fault's batch is a page or four, and its retry
+ * costs less than the checkpoint would.
+ */
+#define UML_TLB_SYNC_BATCH_PAGES 64U
+#define UML_TLB_SYNC_BATCH_FULL 1
+#define UML_TLB_SYNC_REJECTS_PER_CHECKPOINT 16U
+
 static spinlock_t *darwin_pte_lockptr(struct mm_struct *mm, pmd_t *pmd)
 {
 	/*
@@ -313,6 +337,10 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
 
 #ifdef UML_HOST_DARWIN
+		if (!ret && ops->budget != 0 && --ops->budget == 0) {
+			ops->resume = addr + PAGE_SIZE;
+			ret = UML_TLB_SYNC_BATCH_FULL;
+		}
 	} while (addr += PAGE_SIZE, ((addr < end) && !ret));
 #else
 		*pte = pte_mkuptodate(*pte);
@@ -421,15 +449,103 @@ static int update_mm_range(struct mm_struct *mm, struct vm_ops *ops,
 	return ret;
 }
 
+#ifdef UML_HOST_DARWIN
+static void darwin_tlb_sync_checkpoint(void)
+{
+	/* No page-table lock, host batch or walker binding is live here, and the
+	 * mmap_read_lock() the walk runs under may be slept on.  A long or a
+	 * contested replay must not keep this CPU's clock event, its pending IPI
+	 * vectors and its RCU quiescent state waiting for the last batch, and
+	 * cond_resched() services all three (see flush_tlb_mm()).
+	 */
+	if (um_get_signals())
+		cond_resched();
+}
+
+/* Replay the snapshot of a user mm in bounded host batches.  A batch spans
+ * ranges, because every batch_end() takes the generation's mappings lock
+ * exclusively and a fault's snapshot is a handful of single pages.
+ */
+static int darwin_replay_user_ranges(struct mm_struct *mm, struct vm_ops *ops,
+				     const struct uml_tlb_sync_range *ranges,
+				     unsigned int count)
+{
+	unsigned long generation = mm->context.id.darwin_generation;
+	unsigned long addr = count ? ranges[0].from : 0;
+	unsigned int index = 0;
+	unsigned int rejected = 0;
+	int ret = 0;
+
+	while (index < count && !ret) {
+		unsigned long batch_addr = addr;
+		unsigned int batch_index = index;
+		bool full = false;
+
+		/* Bind this carrier to the generation for the batch.  A host which
+		 * still treats the binding as exclusive serializes the walkers
+		 * again, which is slower and no less correct; nothing between here
+		 * and the unlock can schedule.
+		 */
+		if (darwin_uml_vm_walker_lock(generation) < 0)
+			panic("Darwin: unable to bind address-space walker %lu",
+			      generation);
+		ret = darwin_uml_vm_batch_begin(generation);
+		if (!ret) {
+			int batch_ret;
+
+			ops->budget = UML_TLB_SYNC_BATCH_PAGES;
+			while (!ret) {
+				ret = update_mm_range(mm, ops, batch_addr,
+						      ranges[batch_index].to);
+				if (ret || ++batch_index == count)
+					break;
+				batch_addr = ranges[batch_index].from;
+			}
+			/* Commit the collected mappings while no PTE lock is held.
+			 * A concurrent synchronous invalidation changes the host
+			 * epoch; batch_end() then asks for this batch again.
+			 */
+			batch_ret = darwin_uml_vm_batch_end();
+			full = ret == UML_TLB_SYNC_BATCH_FULL;
+			if (full)
+				ret = 0;
+			if (!ret)
+				ret = batch_ret;
+		}
+		if (darwin_uml_vm_walker_unlock(generation) < 0)
+			panic("Darwin: unable to release address-space walker %lu",
+			      generation);
+		if (ret == -EAGAIN) {
+			/* Walk the same batch again.  A fault's batch is a page or
+			 * four and costs less than the checkpoint would.
+			 */
+			ret = 0;
+			if (++rejected % UML_TLB_SYNC_REJECTS_PER_CHECKPOINT == 0)
+				darwin_tlb_sync_checkpoint();
+			continue;
+		}
+		if (ret || !full)
+			break;
+		index = batch_index;
+		addr = ops->resume;
+		if (addr >= ranges[index].to && ++index < count)
+			addr = ranges[index].from;
+		darwin_tlb_sync_checkpoint();
+	}
+	return ret;
+}
+#endif
+
 static int __um_tlb_sync(struct mm_struct *mm,
-			 bool mmap_lock_held __maybe_unused)
+			 bool mmap_lock_held __maybe_unused,
+			 unsigned long force_start __maybe_unused,
+			 unsigned long force_end __maybe_unused)
 {
 	struct vm_ops ops;
 	unsigned long addr;
 	unsigned long sync_end;
 	int ret = 0;
 #ifdef UML_HOST_DARWIN
-	int batch_started = 0;
 	int mmap_lock_owned = 0;
 	unsigned long flags;
 	unsigned int sync_count;
@@ -439,21 +555,37 @@ static int __um_tlb_sync(struct mm_struct *mm,
 #endif
 
 #ifdef UML_HOST_DARWIN
-retry:
-	batch_started = 0;
-	mmap_lock_owned = 0;
 	/*
 	 * set_ptes() records pending work while the fault path still holds the
 	 * mmap lock.  Do not retain this spinlock while the walker takes
 	 * mmap_read_lock(), which would invert that order and deadlock concurrent
 	 * faults in a shared mm.
 	 *
-	 * The per-mm turnstile serializes Darwin user-mm walkers.  Snapshot and
-	 * clear the range here so set_ptes() can queue later changes independently;
-	 * the Darwin walker visits every PTE in its snapshot regardless of the
-	 * _PAGE_NEEDSYNC bit, so a racing update remains visible on the next pass.
+	 * Snapshot and clear the range here so set_ptes() can queue later changes
+	 * independently; the Darwin walker visits every PTE in its snapshot
+	 * regardless of the _PAGE_NEEDSYNC bit, so a racing update remains visible
+	 * on the next pass.  The caller's own range joins the snapshot under the
+	 * same lock hold, so no sibling can take it away and leave this task to
+	 * return to a page that nobody has published yet.
+	 *
+	 * Walkers of one user mm run concurrently.  Nothing here orders them; the
+	 * host does.  Each batch_begin() records the generation's invalidation epoch,
+	 * Linux invalidates the host range after it changes a PTE and before it
+	 * frees the page, every such invalidation advances the epoch, and
+	 * batch_end() publishes only while the epoch still matches.  A walker that
+	 * sampled a PTE before it changed therefore cannot publish it afterwards.
+	 * What two walkers of one page can still do is publish in the wrong order
+	 * across a change that needs no invalidation, and every one of those makes
+	 * the PTE more permissive: the stale batch leaves the page absent or less
+	 * accessible than Linux allows, and the next access faults and replays it.
+	 * Serializing the walkers behind a sleeping per-mm lock instead cost each
+	 * waiter a wakeup a hundred times longer than the walk it waited for.
 	 */
 	spin_lock_irqsave(&mm->context.sync_tlb_lock, flags);
+	if (force_end > force_start) {
+		um_tlb_mark_sync_locked(mm, force_start, force_end);
+		force_end = force_start;
+	}
 	sync_count = mm->context.sync_tlb_range_count;
 	if (sync_count == 0) {
 		spin_unlock_irqrestore(&mm->context.sync_tlb_lock, flags);
@@ -475,27 +607,25 @@ retry:
 #ifdef UML_HOST_DARWIN
 	/*
 	 * macOS/arm64 maps memory in 16 KiB host pages. um_tlb_mark_sync() has
-	 * already expanded each snapshot to native boundaries: that is one Linux
-	 * page in the default build and four pages in the 4 KiB fallback.
+	 * already expanded each init_mm snapshot to native boundaries: that is
+	 * one Linux page in the default build and four pages in the 4 KiB
+	 * fallback.  A user mm has no host mapping and keeps exact ranges.
 	 */
-	if (mm != &init_mm) {
-		/* Stabilize the VMA tree before collecting the host update batch.
+	if (mm != &init_mm && !mmap_lock_held) {
+		/* Stabilize the VMA tree before collecting the host update batches.
 		 * The host deliberately defers its execution gate until batch_end(),
-		 * after this walker has released every PTE lock.
+		 * after the walker has released every PTE lock.
 		 */
-		if (!mmap_lock_held) {
-			mmap_read_lock(mm);
-			mmap_lock_owned = 1;
-		}
-		ret = darwin_uml_vm_batch_begin(
-			mm->context.id.darwin_generation);
-		if (ret)
-			goto out;
-		batch_started = 1;
+		mmap_read_lock(mm);
+		mmap_lock_owned = 1;
 	}
 #endif
 	ops.mm_idp = &mm->context.id;
 	ops.mm = mm;
+#ifdef UML_HOST_DARWIN
+	ops.budget = 0;
+	ops.resume = 0;
+#endif
 	if (mm == &init_mm) {
 		ops.mmap = kern_map;
 		ops.unmap = kern_unmap;
@@ -504,7 +634,10 @@ retry:
 		ops.unmap = unmap;
 	}
 #ifdef UML_HOST_DARWIN
-	for (sync_index = 0; sync_index < sync_count && !ret; ++sync_index) {
+	if (mm != &init_mm)
+		ret = darwin_replay_user_ranges(mm, &ops, sync_ranges, sync_count);
+	for (sync_index = 0;
+	     mm == &init_mm && sync_index < sync_count && !ret; ++sync_index) {
 		addr = sync_ranges[sync_index].from;
 		sync_end = sync_ranges[sync_index].to;
 		ret = update_mm_range(mm, &ops, addr, sync_end);
@@ -514,18 +647,6 @@ retry:
 #endif
 
 #ifdef UML_HOST_DARWIN
-out:
-	/* Commit the collected mappings while no PTE lock is held.  A concurrent
-	 * synchronous invalidation changes the host epoch; batch_end() then asks
-	 * us to discard the stale snapshot and retry before returning to guest.
-	 */
-	if (batch_started) {
-		int batch_ret = darwin_uml_vm_batch_end();
-
-		if (!ret)
-			ret = batch_ret;
-		batch_started = 0;
-	}
 	if (mmap_lock_owned) {
 		mmap_read_unlock(mm);
 		mmap_lock_owned = 0;
@@ -541,10 +662,6 @@ out:
 		for (sync_index = 0; sync_index < sync_count; ++sync_index)
 			um_tlb_mark_sync(mm, sync_ranges[sync_index].from,
 					 sync_ranges[sync_index].to);
-	}
-	if (ret == -EAGAIN) {
-		ret = 0;
-		goto retry;
 	}
 #else
 	mm->context.sync_tlb_range_from = 0;
@@ -574,7 +691,7 @@ static noinline int um_tlb_sync_init_mm(void)
 		goto clear_owner;
 	}
 	WRITE_ONCE(init_mm_tlb_owner, current);
-	ret = __um_tlb_sync(&init_mm, false);
+	ret = __um_tlb_sync(&init_mm, false, 0, 0);
 clear_owner:
 	WRITE_ONCE(init_mm_tlb_owner, NULL);
 	mutex_unlock(&init_mm.context.turnstile);
@@ -588,7 +705,7 @@ int um_tlb_sync(struct mm_struct *mm)
 	if (unlikely(mm == &init_mm))
 		return um_tlb_sync_init_mm();
 #endif
-	return __um_tlb_sync(mm, false);
+	return __um_tlb_sync(mm, false, 0, 0);
 }
 
 #ifdef UML_HOST_DARWIN
@@ -603,16 +720,61 @@ bool um_tlb_sync_pending(struct mm_struct *mm)
 	return pending;
 }
 
-int um_tlb_sync_locked(struct mm_struct *mm)
+/* Whether the Linux page tables already grant this access, which leaves only
+ * the Darwin shadow mapping to replay.  The answer is a hint sampled without
+ * a lock: a stale "no" costs a spurious Linux fault whose replay then runs as
+ * usual, and a stale "yes" costs the replay this check exists to skip.  UML
+ * selects MMU_GATHER_RCU_TABLE_FREE, so an RCU read section keeps every
+ * page-table level alive.  The walker grants nothing through a PTE that is
+ * not young and no write through one that is not dirty, so neither does this.
+ */
+bool um_tlb_access_granted(struct mm_struct *mm, unsigned long addr,
+			   bool is_write)
 {
-	/* Darwin sibling walkers take mmap_lock before their per-mm turnstile.
-	 * Keeping that order outside the walker is essential: mmap_read_lock()
-	 * may schedule, and a scheduled-out UML task must never retain a mutex
-	 * needed by the sibling that was selected to run.
-	 */
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *ptep;
+	bool granted = false;
+
+	rcu_read_lock();
+	pgd = pgd_offset(mm, addr);
+	if (!pgd_present(*pgd))
+		goto out;
+	p4d = p4d_offset(pgd, addr);
+	if (!p4d_present(*p4d))
+		goto out;
+	pud = pud_offset(p4d, addr);
+	if (!pud_present(*pud))
+		goto out;
+	pmd = pmd_offset(pud, addr);
+	if (!pmd_present(*pmd))
+		goto out;
+	ptep = pte_offset_map(pmd, addr);
+	if (ptep != NULL) {
+		pte_t value = ptep_get_lockless(ptep);
+
+		granted = pte_present(value) && pte_young(value) &&
+			  (is_write ? pte_write(value) && pte_dirty(value) :
+				      pte_read(value));
+		pte_unmap(ptep);
+	}
+out:
+	rcu_read_unlock();
+	return granted;
+}
+
+/* Replay the pending ranges of a user mm, and [start, end) with them when that
+ * is not empty.  The caller holds mmap_read_lock(), which may schedule and so
+ * stays outside the walk.
+ */
+int um_tlb_sync_locked(struct mm_struct *mm, unsigned long start,
+		       unsigned long end)
+{
 	if (WARN_ON_ONCE(mm == &init_mm))
 		return -EINVAL;
-	return __um_tlb_sync(mm, true);
+	return __um_tlb_sync(mm, true, start, end);
 }
 #endif
 
