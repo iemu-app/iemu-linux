@@ -282,26 +282,28 @@ static inline void set_pte(pte_t *pteptr, pte_t pteval)
 
 #define PFN_PTE_SHIFT		PAGE_SHIFT
 
-static inline void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start,
-				    unsigned long end)
+/* The caller holds mm->context.sync_tlb_lock. */
+static inline void um_tlb_mark_sync_locked(struct mm_struct *mm,
+					   unsigned long start,
+					   unsigned long end)
 {
 #ifdef UML_HOST_DARWIN
 	struct uml_tlb_sync_range *ranges = mm->context.sync_tlb_ranges;
 	unsigned int count;
 	unsigned long slot_size = 16UL * 1024;
-#endif
 
-	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
-
-#ifdef UML_HOST_DARWIN
 	count = mm->context.sync_tlb_range_count;
 	/*
-	 * Darwin commits complete 16 KiB host slots. Keep
-	 * unrelated slots disjoint instead of expanding one global envelope
+	 * Kernel mappings are Darwin VM, which changes in complete 16 KiB host
+	 * slots.  A user mm runs through the software MMU one Linux page at a
+	 * time, so its ranges stay exact: rounded to a slot, every page a 4 KiB
+	 * guest touches walks and publishes its three neighbours again.  Keep
+	 * unrelated ranges disjoint instead of expanding one global envelope
 	 * across per-thread stacks, heaps, and shared libraries.  Ten sibling
-	 * faults otherwise make one walker replay every PTE in the gaps while
-	 * all other vCPUs queue behind it.
+	 * faults otherwise make one walker replay every PTE in the gaps.
 	 */
+	if (mm != &init_mm)
+		slot_size = PAGE_SIZE;
 	start &= ~(slot_size - 1);
 	end = ALIGN(end, slot_size);
 	if (end <= start)
@@ -319,6 +321,13 @@ static inline void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start,
 			mm->context.sync_tlb_range_to = end;
 	}
 #endif
+}
+
+static inline void um_tlb_mark_sync(struct mm_struct *mm, unsigned long start,
+				    unsigned long end)
+{
+	guard(spinlock_irqsave)(&mm->context.sync_tlb_lock);
+	um_tlb_mark_sync_locked(mm, start, end);
 }
 
 #define set_ptes set_ptes
