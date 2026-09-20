@@ -68,6 +68,7 @@ struct virtio_uml_device {
 	u8 suspended:1;
 	u8 no_vq_suspend:1;
 	u8 has_shmem_region:1;
+	u8 req_fd_gone:1;
 
 	/* Recorded under req_lock, taken and cleared by vu_req_interrupt() */
 	bool config_changed_irq;
@@ -83,6 +84,7 @@ struct virtio_uml_vq_info {
 	int kick_fd, call_fd;
 	char name[32];
 	bool suspended;
+	bool backend_gone;
 };
 
 #define vu_err(vu_dev, ...)	dev_err(&(vu_dev)->pdev->dev, ##__VA_ARGS__)
@@ -185,6 +187,31 @@ static void vhost_user_check_reset(struct virtio_uml_device *vu_dev,
 	vu_dev->registered = 0;
 
 	schedule_work(&pdata->conn_broken_wk);
+}
+
+/*
+ * Stop a descriptor whose peer has gone, then break the device.
+ *
+ * Stopping the interrupt source cannot wait for the work item that
+ * vhost_user_check_reset() schedules. The host read registration is level
+ * triggered, so a descriptor at end of file stays readable and its handler is
+ * re-entered until the spurious interrupt detector disables the irq -- and
+ * even then the host poll loop keeps spinning, because nothing has removed
+ * the descriptor from it.
+ *
+ * os_del_epoll_fd() is the one teardown step that is safe from an interrupt
+ * handler. It allocates nothing, takes no sleeping lock, and frees no
+ * irq_entry that the interrupt loop is still walking, which is why the loop
+ * itself uses it to turn a descriptor off before touching its own structures.
+ * Freeing the irq and closing the descriptor need process context and stay in
+ * the device teardown the work item reaches.
+ */
+static void vu_backend_gone(struct virtio_uml_device *vu_dev, int polled_fd)
+{
+	if (polled_fd >= 0)
+		os_del_epoll_fd(polled_fd);
+
+	vhost_user_check_reset(vu_dev, -ECONNRESET);
 }
 
 #ifdef UML_HOST_DARWIN
@@ -650,6 +677,13 @@ static irqreturn_t vu_req_interrupt(int irq, void *data)
 	unsigned long flags;
 	uint64_t vq_map;
 
+	/*
+	 * This device's virtqueues share the irq number with the request
+	 * descriptor, so the chain still calls us after it has gone.
+	 */
+	if (unlikely(vu_dev->req_fd_gone))
+		return IRQ_HANDLED;
+
 #ifdef UML_HOST_DARWIN
 	/*
 	 * Darwin has no time-travel comm-handler dispatcher.  Its request fd is
@@ -662,8 +696,12 @@ static irqreturn_t vu_req_interrupt(int irq, void *data)
 #endif
 
 	if (vu_dev->recv_rc) {
-		vhost_user_check_reset(vu_dev, vu_dev->recv_rc);
-		return ret;
+		vu_dev->req_fd_gone = 1;
+		vu_err(vu_dev,
+		       "backend request descriptor returned %d, the vhost-user backend is gone\n",
+		       vu_dev->recv_rc);
+		vu_backend_gone(vu_dev, vu_dev->req_fd);
+		return IRQ_HANDLED;
 	}
 	/*
 	 * Deliver everything recorded. A request another reader drained leaves
@@ -1064,6 +1102,7 @@ static int vhost_user_set_vring_enable(struct virtio_uml_device *vu_dev,
 
 static bool vu_notify(struct virtqueue *vq)
 {
+	struct virtio_uml_device *vu_dev = to_virtio_uml_device(vq->vdev);
 	struct virtio_uml_vq_info *info = vq->priv;
 	const uint64_t n = 1;
 	int rc;
@@ -1071,38 +1110,78 @@ static bool vu_notify(struct virtqueue *vq)
 	if (info->suspended)
 		return true;
 
+	if (unlikely(info->backend_gone))
+		return false;
+
 	time_travel_propagate_time();
 
 	if (info->kick_fd < 0) {
-		struct virtio_uml_device *vu_dev;
-
-		vu_dev = to_virtio_uml_device(vq->vdev);
-
-		return vhost_user_set_vring_state(vu_dev, VHOST_USER_VRING_KICK,
-						  vq->index, 0) == 0;
+		/*
+		 * An in-band notification is a synchronous round trip on the
+		 * main socket. Its transient failures are already retried or
+		 * waited out inside that round trip, so anything it reports
+		 * here is a genuine transport failure.
+		 */
+		rc = vhost_user_set_vring_state(vu_dev, VHOST_USER_VRING_KICK,
+						vq->index, 0);
+		if (!rc)
+			return true;
+	} else {
+		do {
+			rc = os_write_file(info->kick_fd, &n, sizeof(n));
+		} while (rc == -EINTR);
+		if (rc == sizeof(n))
+			return true;
 	}
 
-	do {
-		rc = os_write_file(info->kick_fd, &n, sizeof(n));
-	} while (rc == -EINTR);
-	return !WARN(rc != sizeof(n), "write returned %d\n", rc);
+	info->backend_gone = true;
+	vu_err(vu_dev,
+	       "%s: kick returned %d, the vhost-user backend is gone\n",
+	       info->name, rc);
+	vu_backend_gone(vu_dev, info->call_fd);
+	return false;
 }
 
 static irqreturn_t vu_interrupt(int irq, void *opaque)
 {
 	struct virtqueue *vq = opaque;
+	struct virtio_uml_device *vu_dev = to_virtio_uml_device(vq->vdev);
 	struct virtio_uml_vq_info *info = vq->priv;
 	uint64_t n;
 	int rc;
 	irqreturn_t ret = IRQ_NONE;
+
+	/*
+	 * This device's other queues and its request descriptor share the
+	 * irq number, so the chain still calls us after this queue's call
+	 * descriptor has gone.
+	 */
+	if (unlikely(info->backend_gone))
+		return IRQ_HANDLED;
 
 	do {
 		rc = os_read_file(info->call_fd, &n, sizeof(n));
 		if (rc == sizeof(n))
 			ret |= vring_interrupt(irq, vq);
 	} while (rc == sizeof(n) || rc == -EINTR);
-	WARN(!os_error_is_would_block(rc), "read returned %d\n", rc);
-	return ret;
+
+	/* Nothing left to read is the ordinary end of a healthy pass. */
+	if (os_error_is_would_block(rc))
+		return ret;
+
+	if (rc > 0) {
+		/* A partial notification is a protocol error, not a dead peer. */
+		WARN(1, "read returned %d\n", rc);
+		return ret;
+	}
+
+	/* rc == 0 is end of file: the backend closed its end. */
+	info->backend_gone = true;
+	vu_err(vu_dev,
+	       "%s: call descriptor returned %d, the vhost-user backend is gone\n",
+	       info->name, rc);
+	vu_backend_gone(vu_dev, info->call_fd);
+	return IRQ_HANDLED;
 }
 
 
