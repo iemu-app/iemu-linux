@@ -87,6 +87,37 @@ int virtio_dma_buf_get_uuid(struct dma_buf *dma_buf,
 }
 EXPORT_SYMBOL(virtio_dma_buf_get_uuid);
 
+/**
+ * virtio_dma_buf_get_shm_region - names the virtio shared-memory region that
+ *	backs a virtio dma-buf
+ * @dma_buf: [in] buffer to query
+ * @id: [out] the exporting device's shared-memory region ID
+ * @offset: [out] the buffer's offset inside that region
+ * @size: [out] the extent reserved for the buffer inside that region
+ *
+ * A host-visible virtio buffer lives in a shared-memory region of the
+ * exporting device rather than in guest pages, so an importing virtio driver
+ * cannot describe it to its own device with guest-physical addresses. This
+ * names the region instead, which a host that serves both devices can resolve.
+ *
+ * Returns: 0 on success, negative on failure.
+ */
+int virtio_dma_buf_get_shm_region(struct dma_buf *dma_buf, u8 *id, u64 *offset,
+				  u64 *size)
+{
+	const struct virtio_dma_buf_ops *ops;
+
+	if (!is_virtio_dma_buf(dma_buf))
+		return -EINVAL;
+
+	ops = container_of(dma_buf->ops, const struct virtio_dma_buf_ops, ops);
+	if (!ops->get_shm_region)
+		return -ENODEV;
+
+	return ops->get_shm_region(dma_buf, id, offset, size);
+}
+EXPORT_SYMBOL(virtio_dma_buf_get_shm_region);
+
 MODULE_DESCRIPTION("dma-bufs for virtio exported objects");
 MODULE_LICENSE("GPL");
 MODULE_IMPORT_NS("DMA_BUF");

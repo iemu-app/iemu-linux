@@ -45,6 +45,37 @@ static int virtgpu_virtio_get_uuid(struct dma_buf *buf,
 	return 0;
 }
 
+/*
+ * A host-visible blob lives in the device's shared-memory region rather than
+ * in guest pages, so an importing virtio driver has no guest-physical address
+ * to give its own device. Name the region instead; a host that serves both
+ * devices resolves the offset to the same host memory.
+ */
+static int virtgpu_virtio_get_shm_region(struct dma_buf *buf, u8 *id,
+					 u64 *offset, u64 *size)
+{
+	struct drm_gem_object *obj = buf->priv;
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	struct virtio_gpu_device *vgdev = obj->dev->dev_private;
+	struct virtio_gpu_object_vram *vram;
+
+	if (!virtio_gpu_is_vram(bo) ||
+	    !(bo->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE))
+		return -ENODEV;
+
+	vram = to_virtio_gpu_vram(bo);
+	wait_event(vgdev->resp_wq, vram->map_state != STATE_INITIALIZING);
+	if (vram->map_state != STATE_OK ||
+	    !drm_mm_node_allocated(&vram->vram_node) ||
+	    vram->vram_node.start < vgdev->host_visible_region.addr)
+		return -ENODEV;
+
+	*id = VIRTIO_GPU_SHM_ID_HOST_VISIBLE;
+	*offset = vram->vram_node.start - vgdev->host_visible_region.addr;
+	*size = vram->vram_node.size;
+	return 0;
+}
+
 static struct sg_table *
 virtgpu_gem_map_dma_buf(struct dma_buf_attachment *attach,
 			enum dma_data_direction dir)
@@ -86,6 +117,7 @@ static const struct virtio_dma_buf_ops virtgpu_dmabuf_ops =  {
 	},
 	.device_attach = drm_gem_map_attach,
 	.get_uuid = virtgpu_virtio_get_uuid,
+	.get_shm_region = virtgpu_virtio_get_shm_region,
 };
 
 int virtio_gpu_resource_assign_uuid(struct virtio_gpu_device *vgdev,
