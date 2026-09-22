@@ -259,6 +259,13 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 		wait_event_timeout(vgdev->resp_wq, !vgdev->display_info_pending,
 				   5 * HZ);
 	}
+
+	/*
+	 * An in-kernel consumer that has to hand a buffer to the renderer
+	 * allocates it here rather than out of guest pages.
+	 */
+	virtio_gpu_host_blob_register(vgdev);
+
 	return 0;
 
 err_scanouts:
@@ -284,6 +291,7 @@ void virtio_gpu_deinit(struct drm_device *dev)
 {
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
+	virtio_gpu_host_blob_unregister(vgdev);
 	flush_work(&vgdev->obj_free_work);
 	flush_work(&vgdev->ctrlq.dequeue_work);
 	flush_work(&vgdev->cursorq.dequeue_work);

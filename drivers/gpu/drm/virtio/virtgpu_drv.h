@@ -522,6 +522,10 @@ int virtgpu_dma_buf_import_sgt(struct virtio_gpu_mem_entry **ents,
 /* virtgpu_debugfs.c */
 void virtio_gpu_debugfs_init(struct drm_minor *minor);
 
+/* virtgpu_host_blob.c */
+void virtio_gpu_host_blob_register(struct virtio_gpu_device *vgdev);
+void virtio_gpu_host_blob_unregister(struct virtio_gpu_device *vgdev);
+
 /* virtgpu_vram.c */
 bool virtio_gpu_is_vram(struct virtio_gpu_object *bo);
 int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
