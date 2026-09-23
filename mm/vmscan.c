@@ -711,7 +711,14 @@ static pageout_t pageout(struct folio *folio, struct address_space *mapping,
 		return PAGE_KEEP;
 	}
 
-	if (!shmem_mapping(mapping) && !folio_test_anon(folio))
+	/*
+	 * A shmem folio that swapin readahead left only in the swap cache
+	 * has the swap address space as its mapping and is not anonymous.
+	 * It can still be dirty (zswap dirties every folio it loads into
+	 * the swap cache), and swap_writeout() is its only writeback path.
+	 */
+	if (!shmem_mapping(mapping) && !folio_test_anon(folio) &&
+	    !folio_test_swapcache(folio))
 		return PAGE_ACTIVATE;
 	if (!folio_clear_dirty_for_io(folio))
 		return PAGE_CLEAN;
