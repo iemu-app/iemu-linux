@@ -39,6 +39,13 @@ static inline long regs_return_value(struct pt_regs *regs)
 	return PT_REGS_SYSCALL_RET(regs);
 }
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+/* The task's i386 TLS descriptors, as on Linux x86. */
+int ptrace_get_thread_area(struct task_struct *child, int index,
+			   void __user *address);
+int ptrace_set_thread_area(struct task_struct *child, int index,
+			   void __user *address);
+#else
 static inline int ptrace_get_thread_area(struct task_struct *child, int index,
 					 void __user *address)
 {
@@ -50,6 +57,7 @@ static inline int ptrace_set_thread_area(struct task_struct *child, int index,
 {
 	return -EIO;
 }
+#endif
 
 extern void arch_switch_to(struct task_struct *to);
 
