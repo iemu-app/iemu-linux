@@ -103,6 +103,19 @@ static inline void flush_cache_vunmap(unsigned long start, unsigned long end)
 }
 #endif
 
+/*
+ * process_vm_writev() stored into another mm through the frames it pinned.
+ * Coherent architectures need nothing; one that caches translated code by
+ * user address must forget what it cached for the range.
+ */
+#ifndef flush_icache_remote_user_range
+static inline void flush_icache_remote_user_range(struct mm_struct *mm,
+						  unsigned long start,
+						  unsigned long len)
+{
+}
+#endif
+
 #ifndef copy_to_user_page
 #define copy_to_user_page(vma, page, vaddr, dst, src, len)	\
 	do { \

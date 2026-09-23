@@ -5,5 +5,25 @@
 #define flush_cache_vmap flush_tlb_kernel_range
 #define flush_cache_vunmap flush_tlb_kernel_range
 
+#ifdef UML_HOST_DARWIN
+struct mm_struct;
+struct vm_area_struct;
+struct page;
+/*
+ * Darwin guests run translated code cached by address. A ptrace,
+ * /proc/pid/mem or process_vm_writev() store reaches another process's
+ * memory through the kernel's view of the frame, so tell the host which of
+ * that process's pages changed.
+ */
+extern void darwin_flush_icache_user_page(struct vm_area_struct *vma,
+					  struct page *page,
+					  unsigned long addr, int len);
+extern void darwin_flush_icache_remote_user_range(struct mm_struct *mm,
+						  unsigned long start,
+						  unsigned long len);
+#define flush_icache_user_page darwin_flush_icache_user_page
+#define flush_icache_remote_user_range darwin_flush_icache_remote_user_range
+#endif
+
 #include <asm-generic/cacheflush.h>
 #endif /* __UM_ASM_CACHEFLUSH_H */
