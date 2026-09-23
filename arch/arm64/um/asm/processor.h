@@ -7,6 +7,24 @@
 #include <linux/time-internal.h>
 #include <sysdep/faultinfo.h>
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+/*
+ * The x86 debug registers a tracer sees.  UML arms no hardware breakpoint,
+ * so they hold only what x86 Linux keeps without one: DR0 to DR3 addresses
+ * staged for a disabled breakpoint, with the length and type its checks
+ * apply to them, DR6 as the last #DB left it, and DR7 as last written.
+ */
+struct uml_x86_64_debugregs {
+	unsigned long address[4];
+	unsigned long dr6;
+	unsigned long dr7;
+	/* Slots holding a staged breakpoint, and each one's DR7 length
+	 * and type field. */
+	unsigned char staged;
+	unsigned char control[4];
+};
+#endif
+
 struct arch_thread {
 	unsigned long tpidr_el0;
 	void *darwin_task;
@@ -14,6 +32,9 @@ struct arch_thread {
 #ifdef CONFIG_UML_ARM64_SME
 	/* PR_SME_VL_INHERIT, which survives exec. */
 	bool sme_vl_inherit;
+#endif
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	struct uml_x86_64_debugregs debugregs;
 #endif
 };
 
@@ -23,6 +44,11 @@ struct arch_thread {
 static inline void arch_flush_thread(struct arch_thread *thread)
 {
 	thread->tpidr_el0 = 0;
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	/* Like flush_ptrace_hw_breakpoint(): exec drops every breakpoint
+	 * and clears DR6 and DR7. */
+	thread->debugregs = (struct uml_x86_64_debugregs) { 0 };
+#endif
 }
 
 static inline void arch_copy_thread(struct arch_thread *from,
@@ -31,6 +57,14 @@ static inline void arch_copy_thread(struct arch_thread *from,
 	to->tpidr_el0 = from->tpidr_el0;
 #ifdef CONFIG_UML_ARM64_SME
 	to->sme_vl_inherit = from->sme_vl_inherit;
+#endif
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	/* Like x86 copy_thread(): a child inherits DR6 and DR7 but none of
+	 * the parent's breakpoints. */
+	to->debugregs = (struct uml_x86_64_debugregs) {
+		.dr6 = from->debugregs.dr6,
+		.dr7 = from->debugregs.dr7,
+	};
 #endif
 }
 
