@@ -115,6 +115,35 @@ _Static_assert(UML_ARM64_SME_P_OFFSET(64, 3) ==
  * valid_user_regs() does, so saved, traced and signal-frame registers never
  * carry it.  Returns whether the bit was set for this entry.
  */
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+/*
+ * An x86 task steps with RFLAGS.TF, which raises #DB after one instruction.
+ * A task may set TF itself; only a flag the kernel forced is cleared again,
+ * so ptrace and signal frames observe the task's own value.
+ */
+#define DARWIN_GUEST_RFLAGS_TF (1UL << 8)
+/* DR6.BS: the #DB is a single step rather than ICEBP. */
+#define DARWIN_GUEST_DR6_BS (1UL << 14)
+
+extern int uml_x86_64_step_sets_trap_flag(const struct uml_pt_regs *regs);
+extern void uml_x86_64_note_debug_status(unsigned long debug_status);
+
+static int begin_guest_step(struct uml_pt_regs *regs)
+{
+	if (!singlestepping() ||
+	    (UPT_X86_64_RFLAGS(regs) & DARWIN_GUEST_RFLAGS_TF))
+		return 0;
+	UPT_X86_64_RFLAGS(regs) |= DARWIN_GUEST_RFLAGS_TF;
+	/* A stepped POPF or IRET writes TF itself: leave its result. */
+	return !uml_x86_64_step_sets_trap_flag(regs);
+}
+
+static void end_guest_step(struct uml_pt_regs *regs, int stepping)
+{
+	if (stepping)
+		UPT_X86_64_RFLAGS(regs) &= ~DARWIN_GUEST_RFLAGS_TF;
+}
+#else
 static int begin_guest_step(struct uml_pt_regs *regs)
 {
 	if (!singlestepping())
@@ -128,6 +157,7 @@ static void end_guest_step(struct uml_pt_regs *regs, int stepping)
 	if (stepping)
 		UPT_PSTATE(regs) &= ~DARWIN_GUEST_PSTATE_SS;
 }
+#endif
 
 /*
  * The dispatch flags of the guest registers hold facts about the task for
@@ -749,19 +779,37 @@ void userspace(struct uml_pt_regs *registers)
 		case DARWIN_UML_EVENT_BREAKPOINT:
 		{
 			siginfo_t signal_info = { 0 };
-
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+			/* The host reports a #DB's DR6 as its error code. */
+			unsigned long debug_status =
+				(unsigned long)registers->faultinfo.error_code;
+#else
 			/* A completed single step is the software-step exception,
 			 * which native arm64 reports as TRAP_TRACE at the next PC. */
 			int stepped = registers->faultinfo.trap_no ==
 				DARWIN_GUEST_SOFTWARE_STEP;
+#endif
 
 			registers->faultinfo.cr2 = UPT_IP(registers);
 #ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
-			if (registers->faultinfo.trap_no == 4 ||
-			    registers->faultinfo.trap_no == 5 ||
-			    registers->faultinfo.trap_no ==
-			    DARWIN_GUEST_X86_TRAP_SS ||
-			    registers->faultinfo.trap_no == 13) {
+			if (registers->faultinfo.trap_no == 1) {
+				/* #DB after an instruction.  As on native Linux, DR6.BS
+				 * marks a TF single step, reported as TRAP_TRACE, and
+				 * ICEBP leaves DR6 clear and gets TRAP_BRKPT; both name
+				 * the next instruction. */
+				registers->faultinfo.error_code = 0;
+				uml_x86_64_note_debug_status(debug_status);
+				signal_info.si_signo = SIGTRAP;
+				signal_info.si_errno = 0;
+				signal_info.si_code =
+					debug_status & DARWIN_GUEST_DR6_BS ?
+					TRAP_TRACE : TRAP_BRKPT;
+				signal_info.si_addr = (void *)UPT_IP(registers);
+			} else if (registers->faultinfo.trap_no == 4 ||
+				   registers->faultinfo.trap_no == 5 ||
+				   registers->faultinfo.trap_no ==
+				   DARWIN_GUEST_X86_TRAP_SS ||
+				   registers->faultinfo.trap_no == 13) {
 				/* #OF from INTO or INT 4, #BR from BOUND, #SS from a
 				 * non-canonical stack address, and a #GP such as RDTSC
 				 * under PR_TSC_SIGSEGV reach native userspace with
