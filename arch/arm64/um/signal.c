@@ -12,6 +12,7 @@
 #include <asm/elf.h>
 #include <asm/ptrace.h>
 #include <frame_kern.h>
+#include "x86_fpstate.h"
 #include "x86_syscall_abi.h"
 
 /* Keep these layouts independent from the host architecture headers.  They
@@ -63,57 +64,8 @@ struct uml_x86_64_rt_sigframe {
 	struct siginfo info;
 };
 
-struct uml_x86_64_fpx_sw_bytes {
-	unsigned int magic1;
-	unsigned int extended_size;
-	unsigned long xfeatures;
-	unsigned int xstate_size;
-	unsigned int padding[7];
-};
-
-struct uml_x86_64_fpstate {
-	unsigned short cwd;
-	unsigned short swd;
-	unsigned short twd;
-	unsigned short fop;
-	unsigned long rip;
-	unsigned long rdp;
-	unsigned int mxcsr;
-	unsigned int mxcsr_mask;
-	unsigned int st_space[32];
-	unsigned int xmm_space[64];
-	unsigned int reserved2[12];
-	union {
-		unsigned int reserved3[12];
-		struct uml_x86_64_fpx_sw_bytes sw_reserved;
-	};
-};
-
-struct uml_x86_64_xstate_header {
-	unsigned long xfeatures;
-	unsigned long reserved[7];
-};
-
-struct uml_x86_64_xstate {
-	struct uml_x86_64_fpstate fpstate;
-	struct uml_x86_64_xstate_header header;
-	unsigned int ymmh_space[64];
-};
-
-struct uml_x86_32_fpreg {
-	u16 significand[4];
-	u16 exponent;
-};
-
 struct uml_x86_32_fpstate_legacy {
-	u32 control;
-	u32 status;
-	u32 tag;
-	u32 instruction_pointer;
-	u32 code_selector;
-	u32 data_pointer;
-	u32 data_selector;
-	struct uml_x86_32_fpreg registers[8];
+	struct uml_x86_32_fsave fsave;
 	u16 saved_status;
 	u16 magic;
 };
@@ -184,18 +136,6 @@ struct uml_x86_32_sigframe {
 	u8 retcode[8];
 };
 
-/* The Darwin bridge stores sixteen 256-bit x86 vectors in the same 512-byte
- * payload used by the arm64 FPSIMD register array.  The remaining words are
- * x86 control state when the marker is present.
- */
-struct uml_x86_64_task_fpstate {
-	unsigned char vectors[16][32];
-	unsigned int mxcsr;
-	unsigned int x87_control_status;
-	unsigned int x87_tag_top;
-	unsigned int marker;
-};
-
 #define UML_X86_64_USER_CS 0x33
 #define UML_X86_64_USER_SS 0x2b
 #define UML_X86_64_UC_FP_XSTATE 0x1
@@ -203,13 +143,6 @@ struct uml_x86_64_task_fpstate {
 #define UML_X86_64_UC_STRICT_RESTORE_SS 0x4
 #define UML_X86_64_FP_XSTATE_MAGIC1 0x46505853U
 #define UML_X86_64_FP_XSTATE_MAGIC2 0x46505845U
-#define UML_X86_64_FP_MARKER 0x58383634U
-#define UML_X86_64_XFEATURE_X87 (1UL << 0)
-#define UML_X86_64_XFEATURE_SSE (1UL << 1)
-#define UML_X86_64_XFEATURE_AVX (1UL << 2)
-#define UML_X86_64_XFEATURES (UML_X86_64_XFEATURE_X87 | \
-	UML_X86_64_XFEATURE_SSE | UML_X86_64_XFEATURE_AVX)
-#define UML_X86_64_XSTATE_SIZE sizeof(struct uml_x86_64_xstate)
 #define UML_X86_64_XSTATE_FRAME_SIZE \
 	(UML_X86_64_XSTATE_SIZE + sizeof(unsigned int))
 #define UML_X86_32_FSAVE_HEADER_SIZE \
@@ -219,7 +152,6 @@ struct uml_x86_64_task_fpstate {
 #define UML_X86_64_X87_SIGNIFICAND_SLOT 19
 #define UML_X86_64_X87_EXPONENT_SLOT 27
 #define UML_X86_64_X87_TOP_MASK (7U << 11)
-#define UML_X86_64_MXCSR_MASK 0xffffU
 #define UML_X86_64_RFLAGS_TF (1UL << 8)
 #define UML_X86_64_RFLAGS_DF (1UL << 10)
 #define UML_X86_64_RFLAGS_RF (1UL << 16)
@@ -228,9 +160,6 @@ struct uml_x86_64_task_fpstate {
 #define UML_X86_32_NR_SIGRETURN 119
 #define UML_X86_32_NR_RT_SIGRETURN 173
 
-static_assert(sizeof(struct uml_x86_64_fpstate) == 512);
-static_assert(sizeof(struct uml_x86_64_xstate_header) == 64);
-static_assert(sizeof(struct uml_x86_64_xstate) == 832);
 static_assert(sizeof(struct uml_x86_32_fpstate_legacy) == 112);
 static_assert(sizeof(struct uml_x86_32_fpstate) == 624);
 static_assert(sizeof(struct uml_x86_32_xstate) == 944);
@@ -304,19 +233,16 @@ static void clear_x86_64_fpstate(struct uml_pt_regs *guest)
 	}
 }
 
-static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
-			       struct pt_regs *regs,
-			       unsigned int extended_size)
+void uml_x86_64_get_xstate(struct uml_pt_regs *guest,
+			   struct uml_x86_64_xstate *out)
 {
 	struct uml_x86_64_xstate state = { };
-	struct uml_pt_regs *guest = &regs->regs;
 	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
 	unsigned short control = 0x037f;
 	unsigned short status = 0;
 	unsigned short tag = 0xffff;
 	unsigned int top = 0;
 	unsigned int index;
-	unsigned int magic2 = UML_X86_64_FP_XSTATE_MAGIC2;
 	unsigned int mxcsr = 0x1f80;
 
 	if (task->marker == UML_X86_64_FP_MARKER) {
@@ -352,11 +278,22 @@ static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
 			       task->vectors[index] + 16, 16);
 		}
 	}
+	state.header.xfeatures = UML_X86_64_XFEATURES;
+	*out = state;
+}
+
+static int save_x86_64_fpstate(struct uml_x86_64_xstate __user *user_state,
+			       struct pt_regs *regs,
+			       unsigned int extended_size)
+{
+	struct uml_x86_64_xstate state;
+	unsigned int magic2 = UML_X86_64_FP_XSTATE_MAGIC2;
+
+	uml_x86_64_get_xstate(&regs->regs, &state);
 	state.fpstate.sw_reserved.magic1 = UML_X86_64_FP_XSTATE_MAGIC1;
 	state.fpstate.sw_reserved.extended_size = extended_size;
 	state.fpstate.sw_reserved.xfeatures = UML_X86_64_XFEATURES;
 	state.fpstate.sw_reserved.xstate_size = UML_X86_64_XSTATE_SIZE;
-	state.header.xfeatures = UML_X86_64_XFEATURES;
 
 	if (copy_to_user(user_state, &state, sizeof(state)))
 		return 1;
@@ -370,15 +307,12 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
 {
 	struct uml_x86_64_xstate state = { };
 	struct uml_pt_regs *guest = &regs->regs;
-	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
 	struct uml_x86_64_xstate __user *user_state =
 		(void __user *)user_address;
 	unsigned long present = UML_X86_64_XFEATURE_X87 |
 		UML_X86_64_XFEATURE_SSE;
 	unsigned int magic2;
-	unsigned int top;
 	unsigned int index;
-	unsigned short tag = 0xffff;
 	bool extended = false;
 
 	if (!user_address) {
@@ -421,19 +355,31 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
 		    !(present & UML_X86_64_XFEATURE_SSE))
 			return 1;
 	}
+	return uml_x86_64_set_xstate(guest, &state, present) ? 1 : 0;
+}
+
+int uml_x86_64_set_xstate(struct uml_pt_regs *guest,
+			  const struct uml_x86_64_xstate *state,
+			  unsigned long present)
+{
+	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
+	unsigned int top;
+	unsigned int index;
+	unsigned short tag = 0xffff;
+
 	if ((present & UML_X86_64_XFEATURE_SSE) &&
-	    (state.fpstate.mxcsr & ~UML_X86_64_MXCSR_MASK))
-		return 1;
+	    (state->fpstate.mxcsr & ~UML_X86_64_MXCSR_MASK))
+		return -EINVAL;
 
 	clear_x86_64_fpstate(guest);
 	if (present & UML_X86_64_XFEATURE_X87) {
-		top = (state.fpstate.swd >> 11) & 7;
+		top = (state->fpstate.swd >> 11) & 7;
 		for (index = 0; index < 8; index++) {
 			unsigned int physical = (top + index) & 7;
 			unsigned long significand;
 			unsigned short exponent;
-			unsigned char *slot =
-				(void *)&state.fpstate.st_space[index * 4];
+			const unsigned char *slot =
+				(const void *)&state->fpstate.st_space[index * 4];
 
 			memcpy(&significand, slot, sizeof(significand));
 			memcpy(&exponent, slot + sizeof(significand),
@@ -441,7 +387,7 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
 			UPT_X(guest, UML_X86_64_X87_SIGNIFICAND_SLOT + physical) =
 				significand;
 			x86_64_set_x87_exponent(guest, physical, exponent);
-			if (state.fpstate.twd & (1U << physical)) {
+			if (state->fpstate.twd & (1U << physical)) {
 				unsigned int shift = physical * 2;
 				unsigned short value;
 
@@ -450,55 +396,88 @@ static int restore_x86_64_fpstate(struct pt_regs *regs,
 				tag = (tag & ~(3U << shift)) | (value << shift);
 			}
 		}
-		task->x87_control_status = state.fpstate.cwd |
-			((unsigned int)(state.fpstate.swd &
+		task->x87_control_status = state->fpstate.cwd |
+			((unsigned int)(state->fpstate.swd &
 			  ~UML_X86_64_X87_TOP_MASK) << 16);
 		task->x87_tag_top = tag | (top << 16);
 	}
 	if (present & UML_X86_64_XFEATURE_SSE) {
-		task->mxcsr = state.fpstate.mxcsr;
+		task->mxcsr = state->fpstate.mxcsr;
 		for (index = 0; index < 16; index++)
 			memcpy(task->vectors[index],
-			       &state.fpstate.xmm_space[index * 4], 16);
+			       &state->fpstate.xmm_space[index * 4], 16);
 	}
 	if (present & UML_X86_64_XFEATURE_AVX)
 		for (index = 0; index < 16; index++)
 			memcpy(task->vectors[index] + 16,
-			       &state.ymmh_space[index * 4], 16);
+			       &state->ymmh_space[index * 4], 16);
 	return 0;
+}
+
+void uml_x86_32_get_fsave(struct uml_pt_regs *guest,
+			  struct uml_x86_32_fsave *fsave)
+{
+	struct uml_x86_64_xstate state;
+	unsigned int top;
+	unsigned int index;
+
+	uml_x86_64_get_xstate(guest, &state);
+	top = (state.fpstate.swd >> 11) & 7;
+	memset(fsave, 0, sizeof(*fsave));
+	fsave->cwd = state.fpstate.cwd | 0xffff0000U;
+	fsave->swd = state.fpstate.swd | 0xffff0000U;
+	fsave->twd = 0xffff0000U;
+	fsave->fcs = upt_x86_64_segment_selector(guest, 1);
+	fsave->fos = upt_x86_64_segment_selector(guest, 3) | 0xffff0000U;
+	for (index = 0; index < 8; index++) {
+		const unsigned char *slot =
+			(const void *)&state.fpstate.st_space[index * 4];
+		unsigned int physical = (top + index) & 7;
+		unsigned int tag = 3;
+
+		if (state.fpstate.twd & (1U << physical)) {
+			u64 significand;
+			u16 exponent;
+
+			memcpy(&significand, slot, sizeof(significand));
+			memcpy(&exponent, slot + sizeof(significand),
+			       sizeof(exponent));
+			tag = x86_64_x87_tag(significand, exponent);
+		}
+		fsave->twd |= tag << (physical * 2);
+		memcpy((u8 *)fsave->st_space + index * 10, slot, 10);
+	}
+}
+
+void uml_x86_32_set_fsave(struct uml_pt_regs *guest,
+			  const struct uml_x86_32_fsave *fsave)
+{
+	struct uml_x86_64_xstate state;
+	unsigned int index;
+
+	uml_x86_64_get_xstate(guest, &state);
+	state.fpstate.cwd = fsave->cwd;
+	state.fpstate.swd = fsave->swd;
+	state.fpstate.twd = 0;
+	state.fpstate.fop = fsave->fcs >> 16;
+	state.fpstate.rip = fsave->fip;
+	state.fpstate.rdp = fsave->foo;
+	for (index = 0; index < 8; index++) {
+		if (((fsave->twd >> (index * 2)) & 3) != 3)
+			state.fpstate.twd |= 1U << index;
+		memcpy(&state.fpstate.st_space[index * 4],
+		       (const u8 *)fsave->st_space + index * 10, 10);
+	}
+	uml_x86_64_set_xstate(guest, &state, UML_X86_64_XFEATURES);
 }
 
 static int save_x86_32_fpstate(struct uml_x86_32_xstate __user *user_state,
 			       struct pt_regs *regs)
 {
 	struct uml_x86_32_fpstate_legacy legacy = { };
-	struct uml_pt_regs *guest = &regs->regs;
-	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
-	unsigned int top = 0;
-	unsigned int index;
 
-	legacy.control = 0x037f;
-	legacy.tag = 0xffff;
-	if (task->marker == UML_X86_64_FP_MARKER) {
-		top = (task->x87_tag_top >> 16) & 7;
-		legacy.control = (u16)task->x87_control_status;
-		/* The task keeps TOP apart from its status word; sigreturn
-		 * reads it back from the status word. */
-		legacy.status = ((task->x87_control_status >> 16) &
-				 ~UML_X86_64_X87_TOP_MASK) | (top << 11);
-		legacy.saved_status = legacy.status;
-		legacy.tag = (u16)task->x87_tag_top;
-	}
-	for (index = 0; index < 8; index++) {
-		unsigned int physical = (top + index) & 7;
-		u64 significand = UPT_X(guest,
-			UML_X86_64_X87_SIGNIFICAND_SLOT + physical);
-
-		memcpy(legacy.registers[index].significand, &significand,
-		       sizeof(significand));
-		legacy.registers[index].exponent =
-			x86_64_x87_exponent(guest, physical);
-	}
+	uml_x86_32_get_fsave(&regs->regs, &legacy.fsave);
+	legacy.saved_status = legacy.fsave.swd;
 	if (copy_to_user(&user_state->fpstate.legacy, &legacy,
 			 sizeof(legacy)))
 		return 1;
@@ -512,13 +491,9 @@ static int restore_x86_32_fpstate(struct pt_regs *regs,
 				  unsigned long user_address)
 {
 	struct uml_x86_32_fpstate_legacy legacy;
-	struct uml_pt_regs *guest = &regs->regs;
-	struct uml_x86_64_task_fpstate *task = x86_64_task_fpstate(guest);
-	unsigned int top;
-	unsigned int index;
 
 	if (!user_address) {
-		clear_x86_64_fpstate(guest);
+		clear_x86_64_fpstate(&regs->regs);
 		return 0;
 	}
 	if (user_address > U32_MAX - UML_X86_32_XSTATE_FRAME_SIZE ||
@@ -529,23 +504,9 @@ static int restore_x86_32_fpstate(struct pt_regs *regs,
 		user_address + UML_X86_32_FSAVE_HEADER_SIZE,
 		UML_X86_32_XSTATE_FRAME_SIZE))
 		return 1;
-
-	top = ((u16)legacy.status >> 11) & 7;
-	for (index = 0; index < 8; index++) {
-		unsigned int physical = (top + index) & 7;
-		u64 significand;
-
-		memcpy(&significand, legacy.registers[index].significand,
-		       sizeof(significand));
-		UPT_X(guest, UML_X86_64_X87_SIGNIFICAND_SLOT + physical) =
-			significand;
-		x86_64_set_x87_exponent(guest, physical,
-			legacy.registers[index].exponent);
-	}
-	task->x87_control_status = (u16)legacy.control |
-		((unsigned int)((u16)legacy.status &
-		  ~UML_X86_64_X87_TOP_MASK) << 16);
-	task->x87_tag_top = (u16)legacy.tag | (top << 16);
+	/* As on Linux, the i387 image replaces the x87 state of the FXSAVE
+	 * image that follows it. */
+	uml_x86_32_set_fsave(&regs->regs, &legacy.fsave);
 	return 0;
 }
 
