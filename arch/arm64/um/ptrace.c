@@ -167,6 +167,55 @@ static void set_user_regs32(struct uml_pt_regs *guest,
 	upt_x86_64_set_segment_selector(guest, 2, regs->ss);
 }
 
+/*
+ * Like x86's is_setting_trap_flag(): whether the instruction a step is about
+ * to run is a POPF or IRET, which writes TF itself, so the flag the kernel
+ * set for the step must not be cleared afterwards. Runs in the stepping
+ * task before it enters the engine; an unreadable byte means no.
+ */
+int uml_x86_64_step_sets_trap_flag(const struct uml_pt_regs *regs)
+{
+	const bool compat = upt_x86_32_task_mode(regs);
+	unsigned long address = UPT_IP(regs);
+	unsigned char opcode;
+	int i;
+
+	for (i = 0; i < 15; i++, address++) {
+		if (compat)
+			address &= 0xffffffffUL;
+		if (copy_from_user_nofault(&opcode,
+					   (const void __user *)address, 1))
+			return 0;
+		switch (opcode) {
+		case 0x9d: /* popf */
+		case 0xcf: /* iret */
+			return 1;
+		case 0x26: case 0x2e: case 0x36: case 0x3e:
+		case 0x64: case 0x65: case 0x66: case 0x67:
+		case 0xf0: case 0xf2: case 0xf3:
+			continue;
+		case 0x40 ... 0x4f:
+			/* REX in long mode; INC or DEC in compat mode. */
+			if (compat)
+				return 0;
+			continue;
+		default:
+			return 0;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Like x86's exc_debug_user(): each #DB restarts the DR6 a tracer reads
+ * from the single-step bit of the status the host reports, so a step
+ * leaves BS set and ICEBP leaves it clear.
+ */
+void uml_x86_64_note_debug_status(unsigned long debug_status)
+{
+	current->thread.arch.debugregs.dr6 = debug_status & UML_X86_64_DR6_STEP;
+}
+
 unsigned long getreg(struct task_struct *child, int regno)
 {
 	struct user_regs_struct regs;
