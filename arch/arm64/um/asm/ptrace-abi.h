@@ -2,8 +2,11 @@
 #ifndef _ASM_UM_ARM64_PTRACE_ABI_H
 #define _ASM_UM_ARM64_PTRACE_ABI_H
 
+/* The x86-64 slice serves these in subarch_ptrace() with x86 layouts. */
+#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
 #define PTRACE_GETREGS 12
 #define PTRACE_SETREGS 13
+#endif
 #define PTRACE_GETFPREGS 14
 #define PTRACE_SETFPREGS 15
 #define PTRACE_OLDSETOPTIONS 21
