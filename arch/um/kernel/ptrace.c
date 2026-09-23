@@ -4,7 +4,6 @@
  */
 
 #include <linux/audit.h>
-#include <linux/compat.h>
 #include <linux/ptrace.h>
 #include <linux/sched.h>
 #include <linux/uaccess.h>
@@ -43,7 +42,7 @@ void ptrace_disable(struct task_struct *child)
 long arch_ptrace(struct task_struct *child, long request,
 		 unsigned long addr, unsigned long data)
 {
-	int i, ret;
+	int ret;
 	unsigned long __user *p = (void __user *)data;
 	void __user *vp = p;
 
@@ -65,6 +64,8 @@ long arch_ptrace(struct task_struct *child, long request,
 
 #ifdef PTRACE_GETREGS
 	case PTRACE_GETREGS: { /* Get all gp regs from the child. */
+		int i;
+
 		if (!access_ok(p, MAX_REG_OFFSET)) {
 			ret = -EIO;
 			break;
@@ -80,6 +81,8 @@ long arch_ptrace(struct task_struct *child, long request,
 #ifdef PTRACE_SETREGS
 	case PTRACE_SETREGS: { /* Set all gp regs in the child. */
 		unsigned long tmp = 0;
+		int i;
+
 		if (!access_ok(p, MAX_REG_OFFSET)) {
 			ret = -EIO;
 			break;
@@ -110,14 +113,6 @@ long arch_ptrace(struct task_struct *child, long request,
 
 	return ret;
 }
-
-#ifdef CONFIG_COMPAT
-long compat_arch_ptrace(struct task_struct *child, compat_long_t request,
-		       compat_ulong_t addr, compat_ulong_t data)
-{
-	return compat_ptrace_request(child, request, addr, data);
-}
-#endif
 
 static void send_sigtrap(struct uml_pt_regs *regs, int error_code)
 {
