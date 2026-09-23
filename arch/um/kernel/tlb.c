@@ -947,6 +947,27 @@ void darwin_tlb_flush_range(struct mm_struct *mm, unsigned long start,
 	darwin_tlb_flush_guest_range(mm, start, min(end, native_start));
 	darwin_tlb_flush_guest_range(mm, max(start, native_end), end);
 }
+
+void darwin_flush_icache_remote_user_range(struct mm_struct *mm,
+					   unsigned long start,
+					   unsigned long len)
+{
+	if (mm == &init_mm || len == 0)
+		return;
+	if (darwin_uml_vm_invalidate_code(mm->context.id.darwin_generation,
+					  start, len) < 0)
+		panic("Darwin: unable to invalidate guest mm %lu code %#lx+%#lx",
+		      mm->context.id.darwin_generation, start, len);
+}
+
+void darwin_flush_icache_user_page(struct vm_area_struct *vma,
+				   struct page *page, unsigned long addr,
+				   int len)
+{
+	(void)page;
+	if (len > 0)
+		darwin_flush_icache_remote_user_range(vma->vm_mm, addr, len);
+}
 #endif
 
 void flush_tlb_mm(struct mm_struct *mm)

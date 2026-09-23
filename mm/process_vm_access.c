@@ -118,6 +118,9 @@ static int process_vm_rw_single_vec(unsigned long addr,
 		rc = process_vm_rw_pages(process_pages,
 					 start_offset, bytes, iter,
 					 vm_write);
+		if (vm_write)
+			flush_icache_remote_user_range(mm, pa + start_offset,
+						       bytes);
 		len -= bytes;
 		start_offset = 0;
 		nr_pages -= pinned_pages;

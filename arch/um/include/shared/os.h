@@ -276,6 +276,9 @@ extern int darwin_uml_vm_walker_lock(unsigned long generation);
 extern int darwin_uml_vm_walker_unlock(unsigned long generation);
 extern int darwin_uml_vm_destroy(unsigned long generation);
 extern int darwin_uml_vm_flush_generation(unsigned long generation);
+extern int darwin_uml_vm_invalidate_code(unsigned long generation,
+					 unsigned long address,
+					 unsigned long length);
 extern int darwin_uml_vm_unmap_generation(unsigned long generation,
 					  void *address,
 					  unsigned long length);
