@@ -32,6 +32,7 @@
 #include <drm/drm_file.h>
 #include <drm/virtgpu_drm.h>
 
+#include "virtgpu_context_attach.h"
 #include "virtgpu_drv.h"
 
 #define VIRTGPU_BLOB_FLAG_USE_MASK (VIRTGPU_BLOB_FLAG_USE_MAPPABLE | \
@@ -65,7 +66,7 @@ static void virtio_gpu_name_context_owner(char *buf, size_t size,
 	scnprintf(buf, size, "%.*s%s", (int)room, name, suffix);
 }
 
-/* Must be called with &virtio_gpu_fpriv.struct_mutex held. */
+/* Must be called with &virtio_gpu_fpriv.context_lock held. */
 static void virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_fpriv *vfpriv)
 {
@@ -84,6 +85,7 @@ static void virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
 				      name);
 
 	vfpriv->context_created = true;
+	virtio_gpu_attach_pending_handles(vgdev, vfpriv);
 }
 
 void virtio_gpu_create_context(struct drm_device *dev, struct drm_file *file)
