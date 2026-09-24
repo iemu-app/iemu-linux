@@ -2288,6 +2288,10 @@ static enum compact_result __compact_finished(struct compact_control *cc)
 			return COMPACT_PARTIAL_SKIPPED;
 	}
 
+	/* A compactor with a time limit stops at it. */
+	if (cc->deadline && time_after(jiffies, cc->deadline))
+		return COMPACT_PARTIAL_SKIPPED;
+
 	if (cc->proactive_compaction) {
 		int score, wmark_low;
 		pg_data_t *pgdat;
@@ -2892,6 +2896,7 @@ enum compact_result try_to_compact_pages(gfp_t gfp_mask, unsigned int order,
  * compact_node() - compact all zones within a node
  * @pgdat: The node page data
  * @proactive: Whether the compaction is proactive
+ * @deadline: jiffies at which to stop, or 0 to compact until done
  *
  * For proactive compaction, compact till each zone's fragmentation score
  * reaches within proactive compaction thresholds (as determined by the
@@ -2899,7 +2904,8 @@ enum compact_result try_to_compact_pages(gfp_t gfp_mask, unsigned int order,
  * reaching score targets due to various back-off conditions, such as,
  * contention on per-node or per-zone locks.
  */
-static int compact_node(pg_data_t *pgdat, bool proactive)
+static int compact_node(pg_data_t *pgdat, bool proactive,
+			unsigned long deadline)
 {
 	int zoneid;
 	struct zone *zone;
@@ -2910,6 +2916,7 @@ static int compact_node(pg_data_t *pgdat, bool proactive)
 		.whole_zone = true,
 		.gfp_mask = GFP_KERNEL,
 		.proactive_compaction = proactive,
+		.deadline = deadline,
 	};
 
 	for (zoneid = 0; zoneid < MAX_NR_ZONES; zoneid++) {
@@ -2935,8 +2942,11 @@ static int compact_node(pg_data_t *pgdat, bool proactive)
 	return 0;
 }
 
-/* Compact all zones of all nodes in the system */
-static int compact_nodes(void)
+/*
+ * Compact all zones of all nodes in the system, stopping at @deadline in
+ * jiffies unless it is 0.
+ */
+int compact_nodes_until(unsigned long deadline)
 {
 	int ret, nid;
 
@@ -2944,12 +2954,18 @@ static int compact_nodes(void)
 	lru_add_drain_all();
 
 	for_each_online_node(nid) {
-		ret = compact_node(NODE_DATA(nid), false);
+		ret = compact_node(NODE_DATA(nid), false, deadline);
 		if (ret)
 			return ret;
 	}
 
 	return 0;
+}
+
+/* Compact all zones of all nodes in the system */
+static int compact_nodes(void)
+{
+	return compact_nodes_until(0);
 }
 
 static int compaction_proactiveness_sysctl_handler(const struct ctl_table *table, int write,
@@ -3011,7 +3027,7 @@ static ssize_t compact_store(struct device *dev,
 		/* Flush pending updates to the LRU lists */
 		lru_add_drain_all();
 
-		compact_node(NODE_DATA(nid), false);
+		compact_node(NODE_DATA(nid), false, 0);
 	}
 
 	return count;
@@ -3220,7 +3236,7 @@ static int kcompactd(void *p)
 			unsigned int prev_score, score;
 
 			prev_score = fragmentation_score_node(pgdat);
-			compact_node(pgdat, true);
+			compact_node(pgdat, true, 0);
 			score = fragmentation_score_node(pgdat);
 			/*
 			 * Defer proactive compaction if the fragmentation

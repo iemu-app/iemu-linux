@@ -44,6 +44,17 @@ void darwin_timer_kernel_checkpoint(void);
 
 extern void uml_pm_wake(void);
 
+/* page_cache_trim.c, for the management console's trim command. */
+struct page_cache_trim_pass {
+	unsigned long trimmed_kib;
+	unsigned long released_kib;
+	unsigned int reclaim_ms;
+	unsigned int compact_ms;
+	unsigned int release_ms;
+};
+extern void page_cache_trim_enable(int on);
+extern void page_cache_trim_now(struct page_cache_trim_pass *pass);
+
 extern int start_uml(void);
 extern void paging_init(void);
 extern int parse_iomem(char *str, int *add);
