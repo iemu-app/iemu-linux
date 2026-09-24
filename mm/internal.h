@@ -901,6 +901,7 @@ struct compact_control {
 					 * ensure forward progress.
 					 */
 	bool alloc_contig;		/* alloc_contig_range allocation */
+	unsigned long deadline;		/* jiffies to stop at, or 0 */
 };
 
 /*
