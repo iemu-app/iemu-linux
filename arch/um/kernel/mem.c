@@ -84,10 +84,12 @@ void __init arch_mm_preinit(void)
 	uml_reserved = brk_end;
 	min_low_pfn = PFN_UP(__pa(uml_reserved));
 	max_pfn = max_low_pfn;
+	uml_physmem_commit_init();
 }
 
 void __init mem_init(void)
 {
+	uml_physmem_commit_reserved();
 	kmalloc_ok = 1;
 }
 

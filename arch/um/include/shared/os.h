@@ -202,6 +202,10 @@ extern void uml_rtc_stop_alarm_thread(void);
 
 /* mem.c */
 extern int create_mem_file(unsigned long long len);
+extern int os_physmem_release(unsigned long long offset,
+			      unsigned long long length);
+extern int os_physmem_commit(unsigned long long offset,
+			     unsigned long long length);
 
 /* tlb.c */
 extern void report_enomem(void);

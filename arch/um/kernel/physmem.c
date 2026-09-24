@@ -4,10 +4,14 @@
  */
 
 #include <linux/module.h>
+#include <linux/bitmap.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
+#include <linux/page_reporting.h>
 #include <linux/pfn.h>
+#include <linux/scatterlist.h>
 #include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <asm/page.h>
 #include <asm/sections.h>
 #include <as-layout.h>
@@ -341,6 +345,244 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
 	min_low_pfn = PFN_UP(__pa(reserve_end));
 	max_low_pfn = min_low_pfn + (map_size >> PAGE_SHIFT);
 }
+
+#ifdef CONFIG_PAGE_REPORTING
+/*
+ * Guest RAM on demand.
+ *
+ * mem= is a ceiling, not a reservation. The host backs guest RAM with
+ * anonymous memory: macOS faults it in on first touch, and physical iOS wires
+ * it so that it is never compressed. Either way nothing gave pages back, so a
+ * guest that once peaked stayed expensive for the rest of its life, which is
+ * the wrong shape for a phone.
+ *
+ * Guest RAM therefore starts uncommitted. mem_init() commits what memblock
+ * handed out before the page allocator existed, and arch_alloc_page() commits
+ * a chunk the first time the allocator hands out one of its pages, outside
+ * the zone lock and before the caller can touch it. A host that wires guest
+ * RAM wires it then, so the footprint follows what the guest has used rather
+ * than what it was offered.
+ *
+ * The buddy allocator also knows which pages are free again. Free-page
+ * reporting hands them back to the host, which drops them from the process
+ * footprint and, on iOS, unwires them. A released range has to be committed
+ * again before the guest uses it: the host keeps its contents only until it
+ * needs the memory, counts it as free until then, and leaves it unwired.
+ *
+ * Releases and commits cover whole chunks of 2^UML_PHYSMEM_CHUNK_ORDER pages,
+ * the minimum reporting order, so one bit per chunk records what the host
+ * holds. The order is deliberately well below pageblock_order. A pageblock
+ * is 4 MiB, and a busy guest rarely has a whole one free; 128 KiB still
+ * amortizes one host call over 32 pages. A larger
+ * page_reporting.page_reporting_order= still works. A smaller one reports
+ * ranges this code leaves committed.
+ */
+#define UML_PAGE_REPORTING_ORDER 5
+#define UML_PHYSMEM_CHUNK_ORDER UML_PAGE_REPORTING_ORDER
+#define UML_PHYSMEM_CHUNK_PAGES (1UL << UML_PHYSMEM_CHUNK_ORDER)
+
+/* One bit per chunk the host does not hold for the guest. */
+static unsigned long *physmem_uncommitted;
+static unsigned long physmem_chunks;
+static atomic_long_t physmem_uncommitted_chunks = ATOMIC_LONG_INIT(0);
+static bool physmem_release_failed;
+static bool physmem_reporting;
+/* Ranges reporting has handed over, and chunks released, since boot. */
+static atomic_long_t physmem_reported_ranges = ATOMIC_LONG_INIT(0);
+static atomic_long_t physmem_released_chunks = ATOMIC_LONG_INIT(0);
+
+static void physmem_commit(unsigned long chunk, unsigned long count)
+{
+	unsigned long long offset = PFN_PHYS(chunk << UML_PHYSMEM_CHUNK_ORDER);
+	unsigned long long length =
+		(unsigned long long)count << (UML_PHYSMEM_CHUNK_ORDER + PAGE_SHIFT);
+	int err = os_physmem_commit(offset, length);
+
+	/*
+	 * The pages are usable either way; the host only failed to count or
+	 * wire them. Say so once rather than on every allocation.
+	 */
+	if (err)
+		pr_warn_once("Darwin guest RAM: host could not commit %llu bytes at %llx (%d)\n",
+			     length, offset, err);
+}
+
+void __init uml_physmem_commit_init(void)
+{
+	physmem_chunks = DIV_ROUND_UP(max_pfn, UML_PHYSMEM_CHUNK_PAGES);
+	physmem_uncommitted = memblock_alloc(
+		BITS_TO_LONGS(physmem_chunks) * sizeof(unsigned long),
+		SMP_CACHE_BYTES);
+	if (!physmem_uncommitted)
+		panic("Darwin guest RAM: no chunk map for %lu chunks\n",
+		      physmem_chunks);
+	bitmap_fill(physmem_uncommitted, physmem_chunks);
+}
+
+/*
+ * Called after memblock_free_all(), while memblock still describes what it
+ * handed out: the kernel image, the memory map, early page tables and every
+ * other allocation made before the page allocator existed. None of it passes
+ * arch_alloc_page(), so it is committed here.
+ */
+void __init uml_physmem_commit_reserved(void)
+{
+	phys_addr_t start, end;
+	unsigned long chunk, last;
+	u64 index;
+
+	for_each_reserved_mem_range(index, &start, &end) {
+		if (start >= end)
+			continue;
+		chunk = PHYS_PFN(start) >> UML_PHYSMEM_CHUNK_ORDER;
+		last = min((PHYS_PFN(end - 1) >> UML_PHYSMEM_CHUNK_ORDER) + 1,
+			   physmem_chunks);
+		while (chunk < last) {
+			unsigned long run;
+
+			chunk = find_next_bit(physmem_uncommitted, last, chunk);
+			if (chunk >= last)
+				break;
+			run = find_next_zero_bit(physmem_uncommitted, last,
+						 chunk) - chunk;
+			bitmap_clear(physmem_uncommitted, chunk, run);
+			physmem_commit(chunk, run);
+			chunk += run;
+		}
+	}
+	atomic_long_set(&physmem_uncommitted_chunks,
+			bitmap_weight(physmem_uncommitted, physmem_chunks));
+}
+
+void arch_alloc_page(struct page *page, int order)
+{
+	unsigned long pfn, chunk, last;
+
+	/* Once every chunk is committed and none is released, the allocation
+	 * fast path is one load. */
+	if (!atomic_long_read(&physmem_uncommitted_chunks))
+		return;
+	pfn = page_to_pfn(page);
+	chunk = pfn >> UML_PHYSMEM_CHUNK_ORDER;
+	last = (pfn + (1UL << order) - 1) >> UML_PHYSMEM_CHUNK_ORDER;
+	for (; chunk <= last && chunk < physmem_chunks; chunk++) {
+		if (!test_bit(chunk, physmem_uncommitted) ||
+		    !test_and_clear_bit(chunk, physmem_uncommitted))
+			continue;
+		atomic_long_dec(&physmem_uncommitted_chunks);
+		physmem_commit(chunk, 1);
+	}
+}
+
+static int uml_report_free_pages(struct page_reporting_dev_info *prdev,
+				 struct scatterlist *sgl, unsigned int nents)
+{
+	struct scatterlist *sg;
+	unsigned int index;
+
+	if (READ_ONCE(physmem_release_failed))
+		return 0;
+	atomic_long_add(nents, &physmem_reported_ranges);
+	for_each_sg(sgl, sg, nents, index) {
+		unsigned long pfn = page_to_pfn(sg_page(sg));
+		unsigned long pages = sg->length >> PAGE_SHIFT;
+		unsigned long chunk, count;
+		unsigned long long offset = PFN_PHYS(pfn);
+		int err;
+
+		/*
+		 * Only whole chunks of guest RAM are released. A reported range
+		 * is a free buddy block, so it is aligned to its own size; a
+		 * smaller one than a chunk stays committed.
+		 */
+		if (!IS_ALIGNED(pfn, UML_PHYSMEM_CHUNK_PAGES) ||
+		    !IS_ALIGNED(pages, UML_PHYSMEM_CHUNK_PAGES) ||
+		    offset + sg->length > physmem_size)
+			continue;
+		chunk = pfn >> UML_PHYSMEM_CHUNK_ORDER;
+		count = pages >> UML_PHYSMEM_CHUNK_ORDER;
+		if (chunk + count > physmem_chunks)
+			continue;
+		err = os_physmem_release(offset, sg->length);
+		if (err) {
+			/*
+			 * Stop trying rather than failing a reporting cycle
+			 * every two seconds for the rest of the boot. Losing
+			 * the optimization must not cost the guest anything
+			 * else.
+			 */
+			WRITE_ONCE(physmem_release_failed, true);
+			pr_warn("Darwin free-page reporting disabled: host refused to release %x bytes at %llx (%d)\n",
+				sg->length, offset, err);
+			return 0;
+		}
+		/*
+		 * The pages are isolated from the free lists until this callback
+		 * returns, and the zone lock orders these bits before any
+		 * allocation of them.
+		 */
+		for (; count; count--, chunk++) {
+			if (!test_and_set_bit(chunk, physmem_uncommitted)) {
+				atomic_long_inc(&physmem_uncommitted_chunks);
+				atomic_long_inc(&physmem_released_chunks);
+			}
+		}
+	}
+	return 0;
+}
+
+static struct page_reporting_dev_info uml_page_reporting = {
+	.report = uml_report_free_pages,
+	.order = UML_PAGE_REPORTING_ORDER,
+};
+
+static int __init uml_page_reporting_init(void)
+{
+	int err = page_reporting_register(&uml_page_reporting);
+
+	if (err) {
+		pr_warn("Darwin free-page reporting unavailable (%d)\n", err);
+		return 0;
+	}
+	WRITE_ONCE(physmem_reporting, true);
+	pr_info("Darwin free-page reporting returns free guest memory to the host\n");
+	return 0;
+}
+late_initcall(uml_page_reporting_init);
+
+/* Bounds uml_physmem_release_free() on a guest that keeps freeing memory. */
+#define UML_PHYSMEM_RELEASE_PASSES 64
+
+/*
+ * Reporting hands each free list over a sixteenth at a time, two seconds
+ * apart, so what a large reclaim frees reaches the host over half a minute.
+ * A host about to stop scheduling the guest cannot wait that long, and a
+ * system suspend freezes the reporting work. This runs reporting now, pass
+ * after pass, until one finds nothing left to hand over, and returns the
+ * bytes the host took back.
+ */
+unsigned long uml_physmem_release_free(void)
+{
+	long released = atomic_long_read(&physmem_released_chunks);
+	long reported;
+	int pass;
+
+	if (!READ_ONCE(physmem_reporting))
+		return 0;
+	/* Pages in per-CPU lists are not on the free lists reporting reads. */
+	drain_all_pages(NULL);
+	for (pass = 0; pass < UML_PHYSMEM_RELEASE_PASSES; pass++) {
+		reported = atomic_long_read(&physmem_reported_ranges);
+		mod_delayed_work(system_freezable_wq, &uml_page_reporting.work, 0);
+		flush_delayed_work(&uml_page_reporting.work);
+		if (READ_ONCE(physmem_release_failed) ||
+		    atomic_long_read(&physmem_reported_ranges) == reported)
+			break;
+	}
+	return (unsigned long)(atomic_long_read(&physmem_released_chunks) -
+			       released) << (UML_PHYSMEM_CHUNK_ORDER + PAGE_SHIFT);
+}
+#endif /* CONFIG_PAGE_REPORTING */
 
 int phys_mapping(unsigned long phys, unsigned long long *offset_out)
 {

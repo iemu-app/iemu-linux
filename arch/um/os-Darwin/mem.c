@@ -22,3 +22,27 @@ int create_mem_file(unsigned long long length)
 	}
 	return fd;
 }
+
+/*
+ * Hand a free range of guest RAM back to the host, or take a released one
+ * back before the guest uses it. The offsets are physical addresses, which is
+ * what the physical-memory backing is indexed by; the host decides what
+ * releasing and committing mean for its memory (iOS also unwires and wires).
+ */
+int os_physmem_release(unsigned long long offset, unsigned long long length)
+{
+	if (length == 0)
+		return 0;
+	if (darwin_uml_physmem_release(offset, length) < 0)
+		return -errno;
+	return 0;
+}
+
+int os_physmem_commit(unsigned long long offset, unsigned long long length)
+{
+	if (length == 0)
+		return 0;
+	if (darwin_uml_physmem_commit(offset, length) < 0)
+		return -errno;
+	return 0;
+}
