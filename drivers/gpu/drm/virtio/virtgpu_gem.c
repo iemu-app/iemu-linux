@@ -26,6 +26,7 @@
 #include <drm/drm_file.h>
 #include <drm/drm_fourcc.h>
 
+#include "virtgpu_context_attach.h"
 #include "virtgpu_drv.h"
 
 static int virtio_gpu_gem_create(struct drm_file *file,
@@ -99,12 +100,87 @@ fail:
 	return ret;
 }
 
+/*
+ * A handle opened while its file had no context, holding the object array
+ * that carries its attachment once the context exists. Few handles ever
+ * wait, and only until their file's first context-creating ioctl, so one
+ * list serves every file.
+ */
+struct virtio_gpu_pending_handle {
+	struct list_head link;
+	struct virtio_gpu_fpriv *vfpriv;
+	struct virtio_gpu_object_array *objs;
+};
+
+/* Nests inside virtio_gpu_fpriv.context_lock. */
+static DEFINE_MUTEX(virtio_gpu_pending_lock);
+static LIST_HEAD(virtio_gpu_pending_handles);
+
+void virtio_gpu_attach_pending_handles(struct virtio_gpu_device *vgdev,
+				       struct virtio_gpu_fpriv *vfpriv)
+{
+	struct virtio_gpu_pending_handle *pending, *next;
+	LIST_HEAD(attach);
+
+	mutex_lock(&virtio_gpu_pending_lock);
+	list_for_each_entry_safe(pending, next, &virtio_gpu_pending_handles,
+				 link) {
+		if (pending->vfpriv == vfpriv)
+			list_move_tail(&pending->link, &attach);
+	}
+	mutex_unlock(&virtio_gpu_pending_lock);
+
+	list_for_each_entry_safe(pending, next, &attach, link) {
+		virtio_gpu_cmd_context_attach_resource(vgdev, vfpriv->ctx_id,
+						       pending->objs);
+		list_del(&pending->link);
+		kfree(pending);
+	}
+}
+
+static int virtio_gpu_defer_handle(struct virtio_gpu_fpriv *vfpriv,
+				   struct virtio_gpu_object_array *objs)
+{
+	struct virtio_gpu_pending_handle *pending;
+
+	pending = kmalloc(sizeof(*pending), GFP_KERNEL);
+	if (!pending)
+		return -ENOMEM;
+	pending->vfpriv = vfpriv;
+	pending->objs = objs;
+	mutex_lock(&virtio_gpu_pending_lock);
+	list_add_tail(&pending->link, &virtio_gpu_pending_handles);
+	mutex_unlock(&virtio_gpu_pending_lock);
+	return 0;
+}
+
+static void virtio_gpu_forget_handle(struct virtio_gpu_fpriv *vfpriv,
+				     struct drm_gem_object *obj)
+{
+	struct virtio_gpu_pending_handle *pending, *found = NULL;
+
+	mutex_lock(&virtio_gpu_pending_lock);
+	list_for_each_entry(pending, &virtio_gpu_pending_handles, link) {
+		if (pending->vfpriv == vfpriv && pending->objs->objs[0] == obj) {
+			list_del(&pending->link);
+			found = pending;
+			break;
+		}
+	}
+	mutex_unlock(&virtio_gpu_pending_lock);
+	if (found) {
+		virtio_gpu_array_put_free(found->objs);
+		kfree(found);
+	}
+}
+
 int virtio_gpu_gem_object_open(struct drm_gem_object *obj,
 			       struct drm_file *file)
 {
 	struct virtio_gpu_device *vgdev = obj->dev->dev_private;
 	struct virtio_gpu_fpriv *vfpriv = file->driver_priv;
 	struct virtio_gpu_object_array *objs;
+	int ret;
 
 	if (!vgdev->has_virgl_3d)
 		goto out_notify;
@@ -115,14 +191,29 @@ int virtio_gpu_gem_object_open(struct drm_gem_object *obj,
 	if (!vgdev->has_context_init)
 		virtio_gpu_create_context(obj->dev, file);
 
-	if (vfpriv->context_created) {
-		objs = virtio_gpu_array_alloc(1);
-		if (!objs)
-			return -ENOMEM;
-		virtio_gpu_array_add_obj(objs, obj);
+	objs = virtio_gpu_array_alloc(1);
+	if (!objs)
+		return -ENOMEM;
+	virtio_gpu_array_add_obj(objs, obj);
 
+	mutex_lock(&vfpriv->context_lock);
+	if (vfpriv->context_created) {
 		virtio_gpu_cmd_context_attach_resource(vgdev, vfpriv->ctx_id, objs);
+		mutex_unlock(&vfpriv->context_lock);
+		goto out_notify;
 	}
+	/*
+	 * A file that initializes its context explicitly, or creates it on its
+	 * first transfer or submission, can import a buffer before it has a
+	 * context. The context must still see the buffer once it exists, or
+	 * every command naming the buffer through this file refers to a
+	 * resource the host never attached to it.
+	 */
+	ret = virtio_gpu_defer_handle(vfpriv, objs);
+	mutex_unlock(&vfpriv->context_lock);
+	if (ret)
+		virtio_gpu_array_put_free(objs);
+	return ret;
 
 out_notify:
 	virtio_gpu_notify(vgdev);
@@ -139,15 +230,22 @@ void virtio_gpu_gem_object_close(struct drm_gem_object *obj,
 	if (!vgdev->has_virgl_3d)
 		return;
 
-	if (vfpriv->context_created) {
-		objs = virtio_gpu_array_alloc(1);
-		if (!objs)
-			return;
-		virtio_gpu_array_add_obj(objs, obj);
-
-		virtio_gpu_cmd_context_detach_resource(vgdev, vfpriv->ctx_id,
-						       objs);
+	mutex_lock(&vfpriv->context_lock);
+	if (!vfpriv->context_created) {
+		/* It never joined a context, so there is nothing to detach. */
+		virtio_gpu_forget_handle(vfpriv, obj);
+		mutex_unlock(&vfpriv->context_lock);
+		return;
 	}
+	mutex_unlock(&vfpriv->context_lock);
+
+	objs = virtio_gpu_array_alloc(1);
+	if (!objs)
+		return;
+	virtio_gpu_array_add_obj(objs, obj);
+
+	virtio_gpu_cmd_context_detach_resource(vgdev, vfpriv->ctx_id,
+					       objs);
 	virtio_gpu_notify(vgdev);
 }
 
