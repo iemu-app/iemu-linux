@@ -15,6 +15,19 @@
 
 struct page;
 
+#if defined(UML_HOST_DARWIN) && defined(CONFIG_PAGE_REPORTING)
+/* Commit guest RAM with the host before the allocator gives it out. */
+#define HAVE_ARCH_ALLOC_PAGE
+void arch_alloc_page(struct page *page, int order);
+void uml_physmem_commit_init(void);
+void uml_physmem_commit_reserved(void);
+unsigned long uml_physmem_release_free(void);
+#else
+static inline void uml_physmem_commit_init(void) { }
+static inline void uml_physmem_commit_reserved(void) { }
+static inline unsigned long uml_physmem_release_free(void) { return 0; }
+#endif
+
 #include <linux/pfn.h>
 #include <linux/types.h>
 #include <asm/vm-flags.h>
