@@ -281,12 +281,6 @@ void close_chan(struct line *line)
 	}
 }
 
-void deactivate_chan(struct chan *chan, int irq)
-{
-	if (chan && chan->enabled)
-		deactivate_fd(chan->fd_in, irq);
-}
-
 int write_chan(struct chan *chan, const u8 *buf, size_t len, int write_irq)
 {
 	int n, ret = 0;
@@ -575,7 +569,7 @@ int parse_chan_pair(char *str, struct line *line, int device,
 	return 0;
 }
 
-void chan_interrupt(struct line *line, int irq)
+static void drain_chan(struct line *line)
 {
 	struct tty_port *port = &line->port;
 	struct chan *chan = line->chan_in;
@@ -607,4 +601,35 @@ void chan_interrupt(struct line *line, int irq)
 	}
  out:
 	tty_flip_buffer_push(port);
+}
+
+#define LINE_INPUT_DRAINING 0
+#define LINE_INPUT_PENDING 1
+
+/*
+ * The input IRQ, line_unthrottle() and the retry work all drain the input
+ * channel, from any CPU, and the IRQ can also interrupt a drain on its own
+ * CPU. The flip buffer takes one producer at a time, and two drains would
+ * also split and reorder the input they read. So the first caller drains,
+ * and a caller that finds a drain in progress only records that more input
+ * may be waiting. The drainer reads again until no record is left, then
+ * checks once more after it lets go. The host descriptor is edge-triggered,
+ * so an IRQ's record can be the only notice of new input; it is never lost.
+ */
+void chan_interrupt(struct line *line, int irq)
+{
+	set_bit(LINE_INPUT_PENDING, &line->input_state);
+	/*
+	 * Pairs with the barrier after the drainer lets go: either the drainer
+	 * sees this record, or this caller sees that the drain has ended.
+	 */
+	smp_mb__after_atomic();
+	while (!test_and_set_bit_lock(LINE_INPUT_DRAINING, &line->input_state)) {
+		while (test_and_clear_bit(LINE_INPUT_PENDING, &line->input_state))
+			drain_chan(line);
+		clear_bit_unlock(LINE_INPUT_DRAINING, &line->input_state);
+		smp_mb__after_atomic();
+		if (!test_bit(LINE_INPUT_PENDING, &line->input_state))
+			break;
+	}
 }
