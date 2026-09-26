@@ -24,7 +24,9 @@ get_frame_pointer(struct task_struct *task, struct pt_regs *segv_regs)
 	 * KSTK_EBP() reports the task's userspace frame pointer.  Following it
 	 * would walk guest memory as if it held kernel frames, and on hosts
 	 * that do not keep an idle task's userspace mapped it faults the
-	 * kernel outright.  A blocked task has no frame pointer worth reading.
+	 * kernel outright.  Those saved registers hold no kernel frame; the
+	 * Darwin dump_trace() starts another task's trace from the context it
+	 * saved when it switched away instead.
 	 */
 	return 0;
 }
@@ -44,8 +46,8 @@ static inline unsigned long
 	/*
 	 * KSTK_ESP() likewise reports the task's userspace stack pointer, which
 	 * never addresses kernel memory.  Report no stack rather than a guest
-	 * one: both walkers stop on NULL, so a dump of another task loses
-	 * nothing that was ever meaningful.
+	 * one, so show_stack() prints no raw stack words for another task; its
+	 * call trace still comes from dump_trace().
 	 */
 	return NULL;
 }

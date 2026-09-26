@@ -272,7 +272,8 @@ extern void mark_sigio_pending(void);
 /* util.c */
 extern void stack_protections(unsigned long address);
 #ifdef UML_HOST_DARWIN
-extern unsigned long os_current_thread_stack_top(void);
+extern int os_host_stack_bounds(unsigned long sp, unsigned long *low,
+				unsigned long *high);
 extern int darwin_uml_vm_activate(unsigned long generation);
 extern int darwin_uml_vm_batch_begin(unsigned long generation);
 extern int darwin_uml_vm_batch_end(void);

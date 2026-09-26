@@ -15,6 +15,8 @@ enum {
 
 #define PT_REGS_X(state, n) UPT_X(&(state)->regs, n)
 #define PT_REGS_FP(state) UPT_FP(&(state)->regs)
+/* UML's shared stack walker names the frame pointer BP, as on x86. */
+#define PT_REGS_BP(state) PT_REGS_FP(state)
 #define PT_REGS_LR(state) UPT_LR(&(state)->regs)
 #define PT_REGS_PSTATE(state) UPT_PSTATE(&(state)->regs)
 #define PT_REGS_ORIG_SYSCALL(state) PT_REGS_X(state, 8)
