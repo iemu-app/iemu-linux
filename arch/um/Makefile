@@ -78,6 +78,14 @@ USER_CFLAGS = $(patsubst $(KERNEL_DEFINES),,$(patsubst -I%,,$(KBUILD_CFLAGS))) \
 		-include $(srctree)/include/linux/compiler-version.h \
 		-include $(srctree)/include/linux/kconfig.h
 
+# Host objects are compiled against the host C library, whose types reuse the
+# kernel's names with host definitions (size_t, pid_t, sigset_t, struct
+# sigaction, ...). pahole would encode that DWARF into the kernel's BTF, so
+# omit debug information from host objects when BTF is generated.
+ifdef CONFIG_DEBUG_INFO_BTF
+USER_CFLAGS += -g0
+endif
+
 # This adjusts flags for the host operating system.  Upstream UML only has a
 # Linux host backend; the Darwin backend deliberately keeps that selection
 # explicit so Linux builds remain unchanged.
