@@ -209,6 +209,16 @@ void __init paging_init(void)
 	max_zone_pfn[ZONE_NORMAL] = end_iomem >> PAGE_SHIFT;
 	free_area_init(max_zone_pfn);
 
+#ifdef CONFIG_FLATMEM
+	/*
+	 * SLUB updates a slab's freelist and counters with one double-word
+	 * cmpxchg on its struct page, which HAVE_ALIGNED_STRUCT_PAGE aligns
+	 * for that.  The memory map is allocated with SMP_CACHE_BYTES
+	 * alignment, so that must cover it.
+	 */
+	BUILD_BUG_ON(SMP_CACHE_BYTES < __alignof__(struct page));
+#endif
+
 #if IS_ENABLED(CONFIG_ARCH_REUSE_HOST_VSYSCALL_AREA)
 	fixaddr_user_init();
 #endif
