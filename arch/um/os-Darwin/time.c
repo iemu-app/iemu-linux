@@ -160,7 +160,7 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
 		return;
 	now = (unsigned long long)os_nsecs();
 	if (consume_expired_timer(state, now)) {
-		int previous = um_set_signals(0);
+		int previous = darwin_mask_irqs_trace();
 
 		/*
 		 * Darwin does not provide Linux-style per-thread SIGIO ownership.
@@ -172,7 +172,7 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
 		if (cpu == 0)
 			sigio_handler(SIGIO, NULL, registers, NULL);
 		timer_handler(SIGALRM, NULL, registers);
-		um_set_signals(previous);
+		darwin_restore_irqs_trace(previous);
 	}
 }
 

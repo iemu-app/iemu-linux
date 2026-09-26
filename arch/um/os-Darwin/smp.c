@@ -214,7 +214,7 @@ static void drain_ipis(void)
 	 * guest boundary, so provide that outer save/disable/restore pairing in
 	 * both cases.
 	 */
-	previous = um_set_signals(0);
+	previous = darwin_mask_irqs_trace();
 	/*
 	 * A sender leaves one pipe edge when the target is in host kernel or idle
 	 * code.  Consume that edge whenever the corresponding pending mask is
@@ -225,7 +225,7 @@ static void drain_ipis(void)
 	darwin_ipi_idle_drain();
 	pending = __atomic_exchange_n(&pending_ipis[cpu], 0, __ATOMIC_ACQUIRE);
 	uml_ipi_handler_mask(pending);
-	um_set_signals(previous);
+	darwin_restore_irqs_trace(previous);
 }
 
 /*

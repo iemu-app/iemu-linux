@@ -241,7 +241,20 @@ void um_idle_sleep(void)
 
 void arch_cpu_idle(void)
 {
+#ifdef UML_HOST_DARWIN
+	/*
+	 * ct_cpuidle_enter() has told lockdep that hardirqs are enabled for the
+	 * wait, as a native CPU waits for an interrupt with them enabled.  Darwin
+	 * runs the timer, IPI and I/O work that ends the wait inside
+	 * um_idle_sleep() with them still disabled, as interrupt entry would, so
+	 * report them disabled until it returns.
+	 */
+	trace_hardirqs_off();
 	um_idle_sleep();
+	trace_hardirqs_on();
+#else
+	um_idle_sleep();
+#endif
 }
 
 void arch_cpu_idle_prepare(void)
