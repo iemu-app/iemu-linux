@@ -377,7 +377,7 @@ void userspace(struct uml_pt_regs *registers)
 		 * user mode; do the equivalent explicitly before both guest execution
 		 * and the syscall entry which follows it.
 		 */
-		unblock_signals();
+		darwin_unblock_signals_trace();
 
 		int result = darwin_uml_vm_activate(mm_id == NULL ? 0 :
 						    mm_id->darwin_generation);

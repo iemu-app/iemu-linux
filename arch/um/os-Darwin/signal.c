@@ -221,16 +221,16 @@ static void hard_handler(int signal, siginfo_t *info, void *pointer)
 			state->alarm_pending = 1;
 			return;
 		}
-		block_signals();
+		previous = darwin_mask_irqs_trace();
 		state->alarm_pending = 0;
 		state->alarm_active = 1;
 		run_timer(context);
 		state->alarm_active = 0;
-		um_set_signals(previous);
+		darwin_restore_irqs_trace(previous);
 	} else {
-		block_signals();
+		previous = darwin_mask_irqs_trace();
 		common_signal_handler(signal, info, context);
-		um_set_signals(previous);
+		darwin_restore_irqs_trace(previous);
 	}
 	errno = saved_errno;
 }
@@ -238,17 +238,18 @@ static void hard_handler(int signal, siginfo_t *info, void *pointer)
 void deliver_alarm(void)
 {
 	struct darwin_signal_state *state = local_signal_state();
+	int previous;
 
 	if (!state->enabled || state->alarm_active) {
 		state->alarm_pending = 1;
 		return;
 	}
-	block_signals();
+	previous = darwin_mask_irqs_trace();
 	state->alarm_pending = 0;
 	state->alarm_active = 1;
 	run_timer(NULL);
 	state->alarm_active = 0;
-	um_set_signals(1);
+	darwin_restore_irqs_trace(previous);
 }
 
 void timer_set_signal_handler(void)
@@ -382,7 +383,16 @@ int um_set_signals(int enable)
 
 int um_set_signals_trace(int enable)
 {
-	return um_set_signals(enable);
+	int previous = um_get_signals();
+
+	if (enable) {
+		darwin_trace_irqs_on(!previous);
+		unblock_signals();
+	} else {
+		block_signals();
+		darwin_trace_irqs_off(previous);
+	}
+	return previous;
 }
 
 void block_signals_hard(void)

@@ -5,8 +5,53 @@
 #include <pthread.h>
 #include <signal.h>
 #include <sysdep/archsetjmp.h>
+#include <os.h>
 
 #define DARWIN_IPI_SIGNAL SIGUSR1
+
+/*
+ * Lockdep keeps its own record of each CPU's hardirq state, which
+ * local_irq_*() update alongside the logical IRQ state in signal.c.  A Darwin
+ * path which masks or restores that state directly, to run a host signal, a
+ * timer deadline or an IPI, reports the change here as the generic wrappers
+ * would: a disable after it happens and an enable before it happens.
+ * Otherwise lockdep keeps the interrupted context's state inside interrupt
+ * handlers.  Without CONFIG_TRACE_IRQFLAGS these compile to nothing.
+ */
+static inline void darwin_trace_irqs_off(int was_enabled)
+{
+	if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && was_enabled)
+		um_trace_signals_off();
+}
+
+static inline void darwin_trace_irqs_on(int enabling)
+{
+	if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && enabling)
+		um_trace_signals_on();
+}
+
+/* Mask the logical IRQs and report it; returns the state to restore. */
+static inline int darwin_mask_irqs_trace(void)
+{
+	int previous = um_set_signals(0);
+
+	darwin_trace_irqs_off(previous);
+	return previous;
+}
+
+/* Report and restore the state darwin_mask_irqs_trace() returned. */
+static inline void darwin_restore_irqs_trace(int previous)
+{
+	darwin_trace_irqs_on(previous);
+	um_set_signals(previous);
+}
+
+static inline void darwin_unblock_signals_trace(void)
+{
+	if (IS_ENABLED(CONFIG_TRACE_IRQFLAGS) && !um_get_signals())
+		um_trace_signals_on();
+	unblock_signals();
+}
 
 int darwin_task_shutdown_requested(void);
 int darwin_reserve_embedded_thread(void);
