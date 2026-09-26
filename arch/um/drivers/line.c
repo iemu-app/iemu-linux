@@ -215,7 +215,13 @@ void line_throttle(struct tty_struct *tty)
 {
 	struct line *line = tty->driver_data;
 
-	deactivate_chan(line->chan_in, line->read_irq);
+	/*
+	 * Only record the throttle. Deactivating the input descriptor would
+	 * remove it from the host event set, and nothing adds it back, so
+	 * input would stop for good. While throttled, chan_interrupt() fills
+	 * the flip buffer only up to its memory limit, the delayed retry does
+	 * nothing, and line_unthrottle() drains what the host still holds.
+	 */
 	line->throttled = 1;
 }
 

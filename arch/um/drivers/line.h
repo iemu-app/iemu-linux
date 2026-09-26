@@ -42,6 +42,8 @@ struct line {
 	/*This lock is actually, mostly, local to*/
 	spinlock_t lock;
 	int throttled;
+	/* LINE_INPUT_* bits: chan_interrupt() drains from one caller at a time */
+	unsigned long input_state;
 	/* Yes, this is a real circular buffer.
 	 * XXX: And this should become a struct kfifo!
 	 *
