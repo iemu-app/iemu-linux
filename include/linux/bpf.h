@@ -1600,6 +1600,7 @@ struct bpf_prog_aux {
 	u32 id;
 	u32 func_cnt; /* used by non-func prog as the number of func progs */
 	u32 real_func_cnt; /* includes hidden progs, only used for JIT and freeing progs */
+	u32 interp_callbacks; /* interpreter callback slots bound to this prog */
 	u32 func_idx; /* 0 for non-func prog, the index in func array for func prog */
 	u32 attach_btf_id; /* in-kernel BTF type id to attach to */
 	u32 attach_st_ops_member_off;
@@ -2739,6 +2740,20 @@ int bpf_check(struct bpf_prog **fp, union bpf_attr *attr, bpfptr_t uattr, u32 ua
 
 #ifndef CONFIG_BPF_JIT_ALWAYS_ON
 void bpf_patch_call_args(struct bpf_insn *insn, u32 stack_depth);
+int bpf_interp_callback_bind(struct bpf_prog *prog, u32 start, u32 subprog,
+			     u32 stack_depth, bpf_callback_t *entry);
+void bpf_interp_callbacks_release(struct bpf_prog_aux *aux);
+void bpf_interp_callback_dump(const struct bpf_prog *prog,
+			      struct bpf_insn *insn, u32 idx);
+#else
+static inline void bpf_interp_callbacks_release(struct bpf_prog_aux *aux)
+{
+}
+
+static inline void bpf_interp_callback_dump(const struct bpf_prog *prog,
+					    struct bpf_insn *insn, u32 idx)
+{
+}
 #endif
 
 struct btf *bpf_get_btf_vmlinux(void);
