@@ -25,6 +25,14 @@ pahole-flags-$(call test-ge, $(pahole-ver), 126)  = -j$(JOBS) --btf_features=enc
 
 pahole-flags-$(call test-ge, $(pahole-ver), 130) += --btf_features=attributes
 
+# The default parallel encoder of pahole 1.27 can emit duplicate types, so
+# resolve_btfids finds several IDs for one name. Its reproducible_build mode
+# encodes in a fixed order and matches single-threaded output. pahole 1.29
+# and later always encode that way.
+ifeq ($(call test-le, $(pahole-ver), 128),y)
+pahole-flags-$(call test-ge, $(pahole-ver), 127) += --btf_features=reproducible_build
+endif
+
 ifneq ($(KBUILD_EXTMOD),)
 module-pahole-flags-$(call test-ge, $(pahole-ver), 128) += --btf_features=distilled_base
 endif
