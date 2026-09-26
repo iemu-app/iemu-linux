@@ -24,9 +24,29 @@ void stack_protections(unsigned long address)
 		panic("protecting stack failed, errno = %d", errno);
 }
 
-unsigned long os_current_thread_stack_top(void)
+/* Find the host stack holding sp on this thread: its native pthread stack or
+ * its signal stack.  A Linux task stack is guest memory, never a host stack.
+ */
+int os_host_stack_bounds(unsigned long sp, unsigned long *low,
+			 unsigned long *high)
 {
-	return (unsigned long)pthread_get_stackaddr_np(pthread_self());
+	pthread_t self = pthread_self();
+	unsigned long top = (unsigned long)pthread_get_stackaddr_np(self);
+	unsigned long bottom = top - pthread_get_stacksize_np(self);
+	stack_t signal_stack;
+
+	if (sp < bottom || sp >= top) {
+		if (sigaltstack(NULL, &signal_stack) < 0 ||
+		    (signal_stack.ss_flags & SS_DISABLE))
+			return -1;
+		bottom = (unsigned long)signal_stack.ss_sp;
+		top = bottom + signal_stack.ss_size;
+		if (sp < bottom || sp >= top)
+			return -1;
+	}
+	*low = bottom;
+	*high = top;
+	return 0;
 }
 
 /*
