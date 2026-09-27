@@ -444,12 +444,19 @@ static int strncpy_chunk_from_user(unsigned long from, int len, void *arg)
 	char **to_ptr = arg, *to = *to_ptr;
 	int n;
 
-	strncpy(to, (void *) from, len);
-	n = strnlen(to, len);
+	/*
+	 * Copy only the string.  strncpy() would also zero the rest of the
+	 * chunk, which runs to the end of the user page, one byte at a time.
+	 * The native strncpy_from_user() does not pad either.
+	 */
+	n = strnlen((void *) from, len);
+	memcpy(to, (void *) from, n);
 	*to_ptr += n;
 
-	if (n < len)
-	        return 1;
+	if (n < len) {
+		to[n] = '\0';
+		return 1;
+	}
 	return 0;
 }
 
