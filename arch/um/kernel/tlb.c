@@ -552,9 +552,13 @@ static int darwin_replay_user_ranges(struct mm_struct *mm, struct vm_ops *ops,
 			}
 			/* Commit the collected mappings while no PTE lock is held.
 			 * A concurrent synchronous invalidation changes the host
-			 * epoch; batch_end() then asks for this batch again.
+			 * epoch; batch_end() then asks for this batch again, in the
+			 * bridge's own value because the host's errno values are not
+			 * the kernel's.
 			 */
 			batch_ret = darwin_uml_vm_batch_end();
+			if (batch_ret == DARWIN_UML_VM_BATCH_REJECTED)
+				batch_ret = -EAGAIN;
 			full = ret == UML_TLB_SYNC_BATCH_FULL;
 			if (full)
 				ret = 0;

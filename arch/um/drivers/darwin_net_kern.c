@@ -8,6 +8,7 @@
 #include <darwin_net.h>
 #include <irq_kern.h>
 
+/* The bridge's DARWIN_UML_NET_FRAME_SIZE, which kernel code cannot include. */
 #define DARWIN_NET_FRAME_SIZE 2048
 
 struct darwin_net_private {

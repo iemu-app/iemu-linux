@@ -293,7 +293,6 @@ extern int darwin_uml_vm_map_generation(unsigned long generation,
 					unsigned long length,
 					int protection, int guest_code,
 					int guest_writable);
-extern int darwin_uml_vm_sync_to_backing(unsigned long address);
 extern int darwin_uml_vm_sync_from_backing(unsigned long address);
 extern int darwin_uml_vm_sync_from_buffer(unsigned long address,
 					  const void *buffer,

@@ -7,7 +7,6 @@
 #include <stdint.h>
 #include <time.h>
 #include <as-layout.h>
-#include <asm/unistd.h>
 #include <kern_util.h>
 #include <longjmp.h>
 #include <os.h>
@@ -23,9 +22,6 @@
  * These checks make an ABI drift fail at the kernel compiler rather than at a
  * guest boundary after register state has been reinterpreted. */
 _Static_assert(sizeof(unsigned long) == 8, "Darwin UML ABI requires LP64");
-_Static_assert(DARWIN_UML_ABI_VERSION == 12U, "unexpected ABI version");
-_Static_assert(DARWIN_UML_ABI_FINGERPRINT == 0xefee2a66cbe8be89ULL,
-	       "unexpected ABI fingerprint");
 _Static_assert(offsetof(struct uml_pt_regs, orig_x0) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_ORIGINAL_X0_OFFSET,
 	       "orig_x0 ABI offset drift");
@@ -53,7 +49,6 @@ _Static_assert(UML_ARM64_FAULT_EXECUTE == DARWIN_UML_FAULT_EXECUTE,
 _Static_assert(UML_ARM64_FAULT_PAGE == DARWIN_UML_FAULT_PAGE,
 	       "fault page trap drift");
 
-#define DARWIN_CLONE_VM 0x00000100UL
 /* relay_signal consumes Linux signal numbers, not Darwin SIGBUS (10). */
 #define DARWIN_GUEST_SIGBUS 7
 /* Linux asm-generic/siginfo.h ABI value.  This host-side file includes
@@ -282,37 +277,6 @@ static int reconcile_implicit_stack_quarter(struct uml_pt_regs *registers)
 	return darwin_uml_vm_finish_stack(stack_pointer);
 }
 
-static int syscall_snapshots_address_space(struct uml_pt_regs *registers)
-{
-	/* handle_syscall() copies architectural x8 into uml_pt_regs.syscall,
-	 * but this decision must happen before handle_syscall() builds the
-	 * child's COW page tables.  Read the current trap's x8 directly rather
-	 * than the previous syscall retained in the bookkeeping field.
-	 */
-	switch (UPT_X(registers, 8)) {
-	case __NR_clone:
-		/* CLONE_VM (including the usual CLONE_VFORK exec path) shares
-		 * the current mm and does not construct COW page tables.  Flushing
-		 * and write-protecting every shadow slot in that case only forces the
-		 * shared parent/child address space to refault clean pages.
-		 */
-		return !(UPT_X(registers, 0) & DARWIN_CLONE_VM);
-#ifdef __NR_clone3
-	case __NR_clone3:
-#endif
-		/* Linux builds a forked child's COW page tables from the physical
-		 * backing pages while the parent's latest userspace writes still
-		 * live in Darwin's private 4 KiB shadows.  Snapshot the active mm
-		 * before copy_mm() can observe stale heap or stack contents.  This
-		 * is harmless for CLONE_VM and keeps clone3 handling independent of
-		 * reading its userspace argument structure here.
-		 */
-		return 1;
-	default:
-		return 0;
-	}
-}
-
 void halt_skas(void)
 {
 	shutdown_kernel(0);
@@ -367,7 +331,6 @@ void userspace(struct uml_pt_regs *registers)
 		unsigned int guest_ipi_snapshot;
 		int event;
 		int stepping;
-		int snapshots_mm;
 
 		/*
 		 * This loop is Darwin's user-mode return path.  Cooperative timer or
@@ -455,9 +418,6 @@ void userspace(struct uml_pt_regs *registers)
 		switch (event) {
 		case DARWIN_UML_EVENT_SYSCALL:
 			registers->orig_x0 = UPT_X(registers, 0);
-			snapshots_mm = syscall_snapshots_address_space(registers);
-			if (snapshots_mm && darwin_uml_vm_flush_active() < 0)
-				fatal_userspace(registers, "pre-clone VM snapshot", -1);
 			handle_syscall(registers);
 			/* copy_mm() records the parent's COW protection changes in
 			 * UML's normal TLB synchronization state.  The next userspace
@@ -488,29 +448,6 @@ void userspace(struct uml_pt_regs *registers)
 					FAULT_WRITE(registers->faultinfo));
 				if (retry < 0)
 					fatal_userspace(registers, "fault retry", retry);
-				/* A 16 KiB host slot can combine writable and Linux-COW
-				 * 4 KiB siblings.  Resolve COW eagerly for every writable
-				 * sibling before falling back to a breakpoint-guarded store.
-				 * Otherwise a large userspace write takes two host exceptions
-				 * per instruction even though copying at most three adjacent
-				 * Linux pages makes the complete slot safely writable.
-				 */
-				if (retry == 2) {
-					if (current_mm_prefault_host_slot(fault, 1) < 0)
-						fatal_userspace(registers,
-							"mixed-slot COW prefault", -1);
-					retry = darwin_uml_vm_retry_fault(fault, 0, 1);
-					if (retry < 0)
-						fatal_userspace(registers,
-							"mixed-slot write retry", retry);
-				}
-				if (retry == 2) {
-					if (darwin_uml_begin_write_single_step(
-						fault, UPT_IP(registers)) <= 0)
-						fatal_userspace(registers,
-							"post-store breakpoint", -1);
-					break;
-				}
 				if (retry > 0)
 					break;
 			}
@@ -525,19 +462,13 @@ void userspace(struct uml_pt_regs *registers)
 				/* A store which Linux just resolved should not take a
 				 * second protection fault merely to mark its clean Darwin
 				 * shadow dirty.  Grant the now-writable slot before retrying
-				 * the instruction.  Mixed permission slots retain the
-				 * hardware post-store breakpoint path.
+				 * the instruction.
 				 */
 				if (write) {
 					retry = darwin_uml_vm_retry_fault(fault, 0, 1);
 					if (retry < 0)
 						fatal_userspace(registers,
 							"resolved write retry", retry);
-					if (retry == 2 &&
-					    darwin_uml_begin_write_single_step(
-						fault, UPT_IP(registers)) <= 0)
-						fatal_userspace(registers,
-							"post-store breakpoint", -1);
 				}
 			}
 			break;

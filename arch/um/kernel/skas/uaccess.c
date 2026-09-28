@@ -289,8 +289,6 @@ static struct page *maybe_map(unsigned long virt, int is_write)
 			if (darwin_uml_vm_rebind(virt, fd, offset) < 0)
 				goto fail;
 		}
-		if (darwin_uml_vm_sync_to_backing(virt) < 0)
-			goto fail;
 	}
 #endif
 
