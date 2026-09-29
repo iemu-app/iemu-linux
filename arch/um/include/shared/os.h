@@ -297,10 +297,8 @@ extern int darwin_uml_vm_sync_from_backing(unsigned long address);
 extern int darwin_uml_vm_sync_from_buffer(unsigned long address,
 					  const void *buffer,
 					  unsigned long length);
-extern int darwin_uml_vm_mapping_matches(unsigned long address, int fd,
-					 unsigned long long offset);
-extern int darwin_uml_vm_rebind(unsigned long address, int fd,
-					unsigned long long offset);
+extern int darwin_uml_vm_discard_if_stale(unsigned long address, int fd,
+					  unsigned long long offset);
 #endif
 extern int raw(int fd);
 extern void setup_machinename(char *machine_out);
