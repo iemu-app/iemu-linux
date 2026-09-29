@@ -63,11 +63,12 @@ struct uml_pt_regs {
 	unsigned long fpmr;
 	unsigned long svcr;
 	/*
-	 * Five guest-owned 128-bit pointer-authentication keys.  Each pair is
-	 * { low, high }.  They are task state rather than host-vCPU state and
-	 * therefore precede the flexible floating-point register tail.
+	 * The i386 TLS descriptors of an x86_64-userspace kernel's compat task,
+	 * one struct user_desc per pair; every other task leaves them zero.
+	 * They are task state rather than host-vCPU state and therefore precede
+	 * the flexible floating-point register tail.
 	 */
-	unsigned long pointer_auth_keys[5][2];
+	unsigned long compat_tls[3][2];
 	unsigned long fp[];
 };
 
