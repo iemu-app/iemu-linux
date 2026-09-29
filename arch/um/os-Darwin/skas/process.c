@@ -34,9 +34,9 @@ _Static_assert(offsetof(struct uml_pt_regs, syscall) ==
 _Static_assert(offsetof(struct uml_pt_regs, fpmr) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_FPMR_OFFSET,
 	       "fpmr ABI offset drift");
-_Static_assert(offsetof(struct uml_pt_regs, pointer_auth_keys) ==
-	      DARWIN_UML_ABI_GUEST_REGISTERS_POINTER_AUTH_KEYS_OFFSET,
-	       "pointer-auth ABI offset drift");
+_Static_assert(offsetof(struct uml_pt_regs, compat_tls) ==
+	      DARWIN_UML_ABI_GUEST_REGISTERS_COMPAT_TLS_OFFSET,
+	       "compat TLS ABI offset drift");
 _Static_assert(offsetof(struct uml_pt_regs, fp) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_SIZE,
 	       "uml_pt_regs ABI prefix size drift");
@@ -51,9 +51,6 @@ _Static_assert(UML_ARM64_FAULT_PAGE == DARWIN_UML_FAULT_PAGE,
 
 /* relay_signal consumes Linux signal numbers, not Darwin SIGBUS (10). */
 #define DARWIN_GUEST_SIGBUS 7
-/* Linux asm-generic/siginfo.h ABI value.  This host-side file includes
- * Darwin's signal.h, where the guest-only SEGV_CPERR name is unavailable. */
-#define DARWIN_GUEST_SEGV_CPERR 10
 /* Linux asm-generic/siginfo.h values differ from Darwin's floating-point
  * si_code values, so keep the guest ABI numbers explicit at this boundary. */
 #define DARWIN_GUEST_FPE_FLTDIV 3
@@ -554,28 +551,6 @@ void userspace(struct uml_pt_regs *registers)
 			registers->is_user = 1;
 			block_signals_trace();
 			relay_signal(DARWIN_GUEST_SIGBUS, (struct siginfo *)&signal_info,
-				     registers, NULL);
-			unblock_signals_trace();
-			registers->is_user = 0;
-			break;
-		}
-		case DARWIN_UML_EVENT_GCS_FAULT:
-		{
-			siginfo_t signal_info = { 0 };
-
-			/* Match native arm64: guarded-control-stack exceptions report
-			 * the faulting instruction address as SEGV_CPERR, not as an
-			 * ordinary page fault or an undefined instruction. */
-			registers->faultinfo.error_code = 0;
-			registers->faultinfo.cr2 = UPT_IP(registers);
-			registers->faultinfo.trap_no = 0;
-			signal_info.si_signo = SIGSEGV;
-			signal_info.si_errno = 0;
-			signal_info.si_code = DARWIN_GUEST_SEGV_CPERR;
-			signal_info.si_addr = (void *)UPT_IP(registers);
-			registers->is_user = 1;
-			block_signals_trace();
-			relay_signal(SIGSEGV, (struct siginfo *)&signal_info,
 				     registers, NULL);
 			unblock_signals_trace();
 			registers->is_user = 0;

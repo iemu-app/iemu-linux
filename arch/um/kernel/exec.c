@@ -32,8 +32,8 @@ void flush_thread(void)
 	 */
 	current_pt_regs()->regs.fpmr = 0;
 	current_pt_regs()->regs.svcr = 0;
-	memset(current_pt_regs()->regs.pointer_auth_keys, 0,
-	       sizeof(current_pt_regs()->regs.pointer_auth_keys));
+	memset(current_pt_regs()->regs.compat_tls, 0,
+	       sizeof(current_pt_regs()->regs.compat_tls));
 #endif
 }
 
