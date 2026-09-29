@@ -269,26 +269,20 @@ static struct page *maybe_map(unsigned long virt, int is_write)
 		unsigned long long offset;
 		unsigned long phys = page_to_phys(page);
 		int fd = phys_mapping(phys, &offset);
-		int mapping_state;
 
 		if (fd < 0 || darwin_uml_vm_activate(generation) < 0)
 			goto fail;
 		/* The software MMU can still map virt to a page this PTE no
 		 * longer names, for example after a sibling's copy-on-write.
-		 * matches() reports 1 for an equal mapping, 0 for one that
-		 * names other backing, and -1 for none.  Despite its bridge
-		 * name, darwin_uml_vm_rebind() never installs the pinned
-		 * page, because either side may be the stale one: it discards
-		 * a mapping that names other backing and leaves an absent one
-		 * absent.  This access goes through the kernel's alias of the
-		 * page; the guest's next access to virt then faults, and a
+		 * Either side may be the stale one, so the pinned page is
+		 * never installed: the host discards a mapping that names
+		 * other backing and leaves an absent or equal one as it is.
+		 * This access goes through the kernel's alias of the page;
+		 * the guest's next access to a discarded virt faults, and a
 		 * walker replays the current PTE.
 		 */
-		else if ((mapping_state = darwin_uml_vm_mapping_matches(
-				  virt, fd, offset)) <= 0) {
-			if (darwin_uml_vm_rebind(virt, fd, offset) < 0)
-				goto fail;
-		}
+		if (darwin_uml_vm_discard_if_stale(virt, fd, offset) < 0)
+			goto fail;
 	}
 #endif
 
