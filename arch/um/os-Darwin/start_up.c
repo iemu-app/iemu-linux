@@ -3,7 +3,6 @@
 #include <init.h>
 #include <kern_util.h>
 #include <os.h>
-#include <string.h>
 #include <unistd.h>
 
 #include "bridge.h"
@@ -32,34 +31,11 @@ void check_host_supports_tls(int *supports_tls, int *tls_min)
 void get_host_cpu_features(void (*flags_helper)(char *),
 			   void (*cache_helper)(char *))
 {
-	static const struct {
-		unsigned int bit;
-		const char *name;
-	} advertised[] = {
-		{ 0, "fp" },
-		{ 1, "asimd" },
-		{ 3, "aes" },
-		{ 4, "pmull" },
-		{ 5, "sha1" },
-		{ 6, "sha2" },
-		{ 7, "crc32" },
-		{ 8, "atomics" },
-		{ 17, "sha3" },
-		{ 21, "sha512" },
-	};
-	const unsigned long hwcap = darwin_uml_guest_hwcap();
-	char features[128] = "Features\t:";
+	/* arm64 /proc/cpuinfo names the AT_HWCAP and AT_HWCAP2 bits itself, so
+	 * this host reports no feature line, only its cache line. */
 	char cache[] = "cache_alignment\t: 64";
-	unsigned int i;
 
-	for (i = 0; i < sizeof(advertised) / sizeof(advertised[0]); ++i) {
-		if (!(hwcap & (1UL << advertised[i].bit)))
-			continue;
-		strcat(features, " ");
-		strcat(features, advertised[i].name);
-	}
-
-	flags_helper(features);
+	(void)flags_helper;
 	cache_helper(cache);
 }
 
