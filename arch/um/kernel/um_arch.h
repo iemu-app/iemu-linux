@@ -15,4 +15,11 @@ static inline void uml_dtb_init(void) { }
 
 extern int __init read_initrd(void);
 
+#ifdef CONFIG_UML_ARM64
+/* arm64 Linux's name for the hwcap numbered as its KERNEL_HWCAP_* constants
+ * number them: AT_HWCAP bit n is feature n, AT_HWCAP2 bit n is feature
+ * 64 + n.  NULL where arm64 Linux names no feature. */
+extern const char *uml_arm64_hwcap_name(unsigned int feature);
+#endif
+
 #endif
