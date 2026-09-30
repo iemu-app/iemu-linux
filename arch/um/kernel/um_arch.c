@@ -91,7 +91,7 @@ static const char * __maybe_unused uml_cpu_model_name(void)
 #endif
 }
 
-#ifdef CONFIG_UML_ARM64
+#if defined(CONFIG_UML_ARM64) && !defined(CONFIG_UML_X86_64_USERSPACE_ONLY)
 /*
  * arm64 userspace reads this file in arm64 Linux's format
  * (arch/arm64/kernel/cpuinfo.c), and software chooses its instructions from
@@ -201,6 +201,60 @@ static void show_arm64_cpuinfo(struct seq_file *m, int cpu)
 }
 #endif
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+/*
+ * This kernel is arm64, so it cannot execute CPUID to discover the CPU its own
+ * userspace sees.  Userspace can, and a great deal of software decides which
+ * instructions to issue by reading /proc/cpuinfo rather than by asking the
+ * CPU -- Debian's chromium launcher greps this file for sse3 and refuses to
+ * start without it.  Reporting the arm64 host's feature names to an x86
+ * program makes every one of those decisions wrong, so the words below carry
+ * exactly what the emulator's CPUID gadget returns.  The model name is not
+ * among them: it comes from the emulator directly, so it is the one CPUID
+ * answer this file cannot get out of step with.
+ *
+ * The capability words mirror darwin/cpu/x86_64/cpuid.hpp in the host emulator,
+ * as the arm64 slices mirror the emulator's MIDR_EL1, and the host's
+ * x86-64-gadget-bootstrap test fails if that table and the gadget ever
+ * disagree.  The indices are the x86 capability words that
+ * arch/x86/include/asm/cpufeature.h enumerates; the generated capflags.c this
+ * slice links names its bits by the same numbering.
+ */
+#define UML_X86_CAPABILITY_1_EDX		0
+#define UML_X86_CAPABILITY_8000_0001_EDX	1
+#define UML_X86_CAPABILITY_1_ECX		4
+#define UML_X86_CAPABILITY_8000_0001_ECX	6
+#define UML_X86_CAPABILITY_7_0_EBX		9
+#define UML_X86_CAPABILITY_7_1_EAX		12
+#define UML_X86_CAPABILITY_7_ECX		16
+#define UML_X86_CAPABILITY_7_EDX		18
+
+/* CPUID leaf 1 EAX 0x000306c3: family 6, model 0x3c, stepping 3. */
+static const char emulated_x86_vendor[] = "GenuineIntel";
+static const int emulated_x86_family = 6;
+static const int emulated_x86_model = 0x3c;
+static const int emulated_x86_stepping = 3;
+static const int emulated_x86_cpuid_level = 13;
+
+static void __init init_emulated_x86_cpu(void)
+{
+	__u32 *capability = boot_cpu_data.x86_capability;
+
+	capability[UML_X86_CAPABILITY_1_EDX] = 0x07888111;
+	capability[UML_X86_CAPABILITY_1_ECX] = 0x7ed83203;
+	capability[UML_X86_CAPABILITY_7_0_EBX] = 0x218c0329;
+	/* CPUID leaf 7 subleaf 1 EAX: AVX-VNNI, bit 4. */
+	capability[UML_X86_CAPABILITY_7_1_EAX] = 0x00000010;
+	capability[UML_X86_CAPABILITY_7_ECX] = 0x00400000;
+	capability[UML_X86_CAPABILITY_7_EDX] = 0x00000010;
+	capability[UML_X86_CAPABILITY_8000_0001_ECX] = 0x00000020;
+	capability[UML_X86_CAPABILITY_8000_0001_EDX] = 0x20100800;
+	/* CPUID leaf 1 EBX 0x00000800 reports the CLFLUSH line as eight
+	 * eight-byte units, so the cache line this CPU describes is 64 bytes. */
+	boot_cpu_data.cache_alignment = 64;
+}
+#endif
+
 static int show_cpuinfo(struct seq_file *m, void *v)
 {
 	int i = 0;
@@ -211,12 +265,21 @@ static int show_cpuinfo(struct seq_file *m, void *v)
 		return 0;
 #endif
 
-#ifdef CONFIG_UML_ARM64
+#if defined(CONFIG_UML_ARM64) && !defined(CONFIG_UML_X86_64_USERSPACE_ONLY)
 	show_arm64_cpuinfo(m, i);
 #else
 	seq_printf(m, "processor\t: %d\n", i);
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	seq_printf(m, "vendor_id\t: %s\n", emulated_x86_vendor);
+	seq_printf(m, "cpu family\t: %d\n", emulated_x86_family);
+	seq_printf(m, "model\t\t: %d\n", emulated_x86_model);
+	seq_printf(m, "model name\t: %s\n", uml_cpu_model_name());
+	seq_printf(m, "stepping\t: %d\n", emulated_x86_stepping);
+	seq_printf(m, "cpuid level\t: %d\n", emulated_x86_cpuid_level);
+#else
 	seq_printf(m, "vendor_id\t: User Mode Linux\n");
 	seq_printf(m, "model name\t: %s\n", uml_cpu_model_name());
+#endif
 	seq_printf(m, "mode\t\t: skas\n");
 	seq_printf(m, "host\t\t: %s\n", host_info);
 	seq_printf(m, "fpu\t\t: %s\n", str_yes_no(cpu_has(&boot_cpu_data, X86_FEATURE_FPU)));
@@ -567,7 +630,11 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
 	/* OS sanity checks that need to happen before the kernel runs */
 	os_early_checks();
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	init_emulated_x86_cpu();
+#else
 	get_host_cpu_features(parse_host_cpu_flags, parse_cache_line);
+#endif
 
 	brk_start = (unsigned long) sbrk(0);
 #ifdef UML_HOST_DARWIN
