@@ -20,7 +20,13 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
 	um_arch.o umid.o kmsg_dump.o skas/
 obj-y += load_file.o page_cache_trim.o
 
+ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+# The kernel is arm64, but /proc/cpuinfo describes the CPU its userspace runs
+# on, so this slice names features the way x86 Linux does.
+obj-y += capflags.o
+else
 obj-$(CONFIG_UML_ARM64) += hwcaps_arm64.o
+endif
 obj-$(CONFIG_UML_X86) += capflags.o
 
 obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
