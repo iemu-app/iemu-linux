@@ -11,6 +11,10 @@ struct arch_thread {
 	unsigned long tpidr_el0;
 	void *darwin_task;
 	struct faultinfo faultinfo;
+#ifdef CONFIG_UML_ARM64_SME
+	/* PR_SME_VL_INHERIT, which survives exec. */
+	bool sme_vl_inherit;
+#endif
 };
 
 #define INIT_ARCH_THREAD { .tpidr_el0 = 0, .darwin_task = NULL, \
@@ -25,7 +29,24 @@ static inline void arch_copy_thread(struct arch_thread *from,
 			    struct arch_thread *to)
 {
 	to->tpidr_el0 = from->tpidr_el0;
+#ifdef CONFIG_UML_ARM64_SME
+	to->sme_vl_inherit = from->sme_vl_inherit;
+#endif
 }
+
+#ifdef CONFIG_UML_ARM64_SME
+/* SME task state (arch/arm64/um/sme.c), hooked into the common UML task
+ * lifecycle and prctl(). */
+struct task_struct;
+extern void uml_arm64_sme_dup_task(struct task_struct *dst);
+extern int uml_arm64_sme_copy_thread(struct task_struct *p,
+				     unsigned long clone_flags);
+extern void uml_arm64_sme_flush_thread(void);
+extern int uml_arm64_sme_set_current_vl(unsigned long arg);
+extern int uml_arm64_sme_get_current_vl(void);
+#define SME_SET_VL(arg) uml_arm64_sme_set_current_vl(arg)
+#define SME_GET_VL() uml_arm64_sme_get_current_vl()
+#endif
 
 #define current_sp() ({ void *sp; asm("mov %0, sp" : "=r"(sp)); sp; })
 #define current_bp() ({ unsigned long fp; asm("mov %0, x29" : "=r"(fp)); fp; })

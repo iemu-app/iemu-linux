@@ -4,7 +4,12 @@
 
 #include <asm/user.h>
 #include <asm/ptrace.h>
-#include <uapi/asm/hwcap.h>
+/*
+ * The native header, which uapi/asm/ptrace.h also includes, defines ELF_HWCAP
+ * and friends for the native CPU feature code; including it first lets the
+ * definitions below replace those in every file.
+ */
+#include <asm/hwcap.h>
 #include <uapi/linux/elf.h>
 
 #define CORE_DUMP_USE_REGSET
@@ -30,6 +35,9 @@
  * every path selected for that engine; it never copies an unchecked host mask
  * into the guest auxiliary vector.
  */
+#undef ELF_HWCAP
+#undef ELF_HWCAP2
+#undef ELF_HWCAP3
 #ifdef UML_HOST_DARWIN
 extern unsigned long darwin_uml_guest_hwcap(void);
 extern unsigned long darwin_uml_guest_hwcap2(void);
@@ -75,6 +83,18 @@ typedef struct uml_arm64_fpsimd_state elf_fpregset_t;
 
 #define FIXADDR_USER_START 0
 #define FIXADDR_USER_END 0
+
+#ifdef CONFIG_UML_ARM64_SME
+/*
+ * With SME, AT_MINSIGSTKSZ gives the stack the largest signal frame needs,
+ * as on native arm64; without it the vector stays as it was.
+ */
+extern unsigned long uml_arm64_minsigstksz;
+#define ARCH_DLINFO do { \
+	if (uml_arm64_minsigstksz) \
+		NEW_AUX_ENT(AT_MINSIGSTKSZ, uml_arm64_minsigstksz); \
+} while (0)
+#endif
 
 #ifdef UML_HOST_DARWIN
 /* Maps the page that holds the sigreturn trampoline (signal.c). */

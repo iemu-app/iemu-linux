@@ -21,6 +21,11 @@ config UML_ARM64
 	select ARCH_USE_QUEUED_RWLOCKS
 	select UML_SUBARCH_SUPPORTS_SMP
 
+# Every arm64 task carries SME registers in its Darwin bridge tail, and gets
+# SME task state when the host implements SME for the run.
+config UML_ARM64_SME
+	def_bool y
+
 config ARCH_MMAP_RND_BITS_MIN
 	int
 	default 18

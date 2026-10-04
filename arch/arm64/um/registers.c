@@ -4,12 +4,21 @@
 #include <linux/string.h>
 #include <longjmp.h>
 #include <registers.h>
+#include <sysdep/sme.h>
 
-unsigned long host_fp_size = sizeof(elf_fpregset_t);
+/* The register tail every task hands the Darwin host: an arm64 task's FP
+ * registers and SME registers. */
+#ifdef CONFIG_UML_ARM64_SME
+#define UML_ARM64_HOST_FP_SIZE UML_ARM64_TASK_TAIL_SIZE
+#else
+#define UML_ARM64_HOST_FP_SIZE sizeof(elf_fpregset_t)
+#endif
+
+unsigned long host_fp_size = UML_ARM64_HOST_FP_SIZE;
 
 int arch_init_registers(int pid)
 {
-	host_fp_size = sizeof(elf_fpregset_t);
+	host_fp_size = UML_ARM64_HOST_FP_SIZE;
 	return 0;
 }
 
