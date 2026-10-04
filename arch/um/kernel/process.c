@@ -182,6 +182,11 @@ int copy_thread(struct task_struct * p, const struct kernel_clone_args *args)
 		 */
 		memcpy(p->thread.regs.regs.fp,
 		       current_pt_regs()->regs.fp, host_fp_size);
+#ifdef CONFIG_UML_ARM64_SME
+		ret = uml_arm64_sme_copy_thread(p, clone_flags);
+		if (ret)
+			return ret;
+#endif
 		PT_REGS_SET_SYSCALL_RETURN(&p->thread.regs, 0);
 		if (sp != 0)
 			REGS_SP(p->thread.regs.regs.gp) = sp;
@@ -227,6 +232,9 @@ int arch_dup_task_struct(struct task_struct *dst,
 	} else {
 		memcpy(dst, src, arch_task_struct_size);
 	}
+#ifdef CONFIG_UML_ARM64_SME
+	uml_arm64_sme_dup_task(dst);
+#endif
 
 	return 0;
 }

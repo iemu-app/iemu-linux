@@ -15,6 +15,7 @@
 #include <smp.h>
 #include <sys/mman.h>
 #include <sysdep/ptrace.h>
+#include <sysdep/sme.h>
 #include "../bridge.h"
 #include "../internal.h"
 
@@ -48,6 +49,26 @@ _Static_assert(UML_ARM64_FAULT_EXECUTE == DARWIN_UML_FAULT_EXECUTE,
 	       "fault execute bit drift");
 _Static_assert(UML_ARM64_FAULT_PAGE == DARWIN_UML_FAULT_PAGE,
 	       "fault page trap drift");
+/* The kernel side reads an arm64 task's SME registers through its mirror. */
+_Static_assert(UML_ARM64_FP_REGISTERS_SIZE ==
+	       DARWIN_UML_ABI_GUEST_SME_REGISTERS_OFFSET,
+	       "SME registers offset drift");
+_Static_assert(UML_ARM64_TASK_TAIL_SIZE == DARWIN_UML_ABI_GUEST_ARM64_TAIL_SIZE,
+	       "arm64 task tail size drift");
+_Static_assert(offsetof(struct uml_arm64_sme_registers, state) ==
+	       offsetof(struct darwin_uml_guest_sme_registers, state) &&
+	       offsetof(struct uml_arm64_sme_registers, svl) ==
+	       offsetof(struct darwin_uml_guest_sme_registers, svl),
+	       "SME registers layout drift");
+_Static_assert(UML_ARM64_SME_P_OFFSET(64, 3) ==
+	       DARWIN_UML_GUEST_SME_P_OFFSET(64, 3) &&
+	       UML_ARM64_SME_ZA_OFFSET(32, 5) ==
+	       DARWIN_UML_GUEST_SME_ZA_OFFSET(32, 5) &&
+	       UML_ARM64_SME_STATE_SIZE(16) ==
+	       DARWIN_UML_GUEST_SME_STATE_SIZE(16) &&
+	       UML_ARM64_SME_STATE_SIZE(256) ==
+	       DARWIN_UML_GUEST_SME_STATE_SIZE(256),
+	       "SME storage layout drift");
 
 /* relay_signal consumes Linux signal numbers, not Darwin SIGBUS (10). */
 #define DARWIN_GUEST_SIGBUS 7
@@ -414,6 +435,10 @@ void userspace(struct uml_pt_regs *registers)
 		UPT_SYSCALL_NR(registers) = -1;
 		switch (event) {
 		case DARWIN_UML_EVENT_SYSCALL:
+#ifdef CONFIG_UML_ARM64_SME
+			if (registers->svcr & UML_ARM64_SVCR_SM)
+				uml_arm64_sme_syscall_enter();
+#endif
 			registers->orig_x0 = UPT_X(registers, 0);
 			handle_syscall(registers);
 			/* copy_mm() records the parent's COW protection changes in
@@ -472,6 +497,15 @@ void userspace(struct uml_pt_regs *registers)
 		}
 		case DARWIN_UML_EVENT_INTERRUPT:
 			break;
+#ifdef CONFIG_UML_ARM64_SME
+		case DARWIN_UML_EVENT_SME_ACCESS:
+			/* Storage for the instruction, which the host retries;
+			 * a failed allocation has already killed the task. */
+			if (uml_arm64_sme_access() == -EINVAL)
+				fatal_userspace(registers, "SME access without SME",
+						-EINVAL);
+			break;
+#endif
 		case DARWIN_UML_EVENT_FLOATING_POINT_TRAP:
 		{
 			siginfo_t signal_info = { 0 };

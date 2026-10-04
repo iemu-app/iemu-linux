@@ -22,6 +22,10 @@
 
 void flush_thread(void)
 {
+#ifdef CONFIG_UML_ARM64_SME
+	/* Before the registers below, which hold the storage pointer. */
+	uml_arm64_sme_flush_thread();
+#endif
 	arch_flush_thread(&current->thread.arch);
 
 	get_safe_registers(current_pt_regs()->regs.gp,
