@@ -1306,6 +1306,7 @@ static void vms_complete_munmap_vmas(struct vma_munmap_struct *vms,
 {
 	struct vm_area_struct *vma;
 	struct mm_struct *mm;
+	bool shared = false;
 
 	mm = current->mm;
 	mm->map_count -= vms->vma_count;
@@ -1331,10 +1332,14 @@ static void vms_complete_munmap_vmas(struct vma_munmap_struct *vms,
 
 	/* Remove and clean up vmas */
 	mas_set(mas_detach, 0);
-	mas_for_each(mas_detach, vma, ULONG_MAX)
+	mas_for_each(mas_detach, vma, ULONG_MAX) {
+		shared |= !!(vma->vm_flags & VM_MAYSHARE);
 		remove_vma(vma);
+	}
 
 	vm_unacct_memory(vms->nr_accounted);
+	if (shared)
+		arch_munmap_shared(mm);
 	validate_mm(mm);
 	if (vms->unlock)
 		mmap_read_unlock(mm);
@@ -2808,6 +2813,8 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
 	}
 
 	ret = __mmap_region(file, addr, len, vm_flags, pgoff, uf);
+	if ((vm_flags & VM_MAYSHARE) && !IS_ERR_VALUE(ret))
+		arch_mmap_shared(current->mm);
 
 	/* Clear our write mapping regardless of error. */
 	if (writable_file_mapping)

@@ -14,6 +14,9 @@ extern void new_thread_handler(void);
 extern void handle_syscall(struct uml_pt_regs *regs);
 extern unsigned long current_stub_stack(void);
 extern struct mm_id *current_mm_id(void);
+#ifdef CONFIG_UML_DARWIN_MM_SHARED
+extern int current_mm_shared(void);
+#endif
 extern unsigned long current_tls(void);
 extern void current_set_tls(unsigned long tls);
 extern void current_mm_sync(void);

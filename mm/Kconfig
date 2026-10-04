@@ -1097,6 +1097,13 @@ config IDLE_PAGE_TRACKING
 	  See Documentation/admin-guide/mm/idle_page_tracking.rst for
 	  more details.
 
+# The architecture defines arch_mmap_shared(), arch_munmap_shared(),
+# arch_ring_pin() and arch_ring_unpin() (linux/mmu_context.h) to learn when
+# memory of an mm becomes reachable by an agent other than its own tasks, and
+# io_uring records the mm whose pages a ring pins for it.
+config ARCH_HAS_MM_SHARED_HOOKS
+	bool
+
 # Architectures which implement cpu_dcache_is_aliasing() to query
 # whether the data caches are aliased (VIVT or VIPT with dcache
 # aliasing) need to select this.

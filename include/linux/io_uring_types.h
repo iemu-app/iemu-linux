@@ -91,6 +91,10 @@ struct io_mapped_region {
 	void			*ptr;
 	unsigned		nr_pages;
 	unsigned		flags;
+#ifdef CONFIG_ARCH_HAS_MM_SHARED_HOOKS
+	/* the mm whose pages a user-provided region pins */
+	struct mm_struct	*mm;
+#endif
 };
 
 /*

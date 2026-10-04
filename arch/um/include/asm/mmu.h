@@ -17,6 +17,16 @@
 
 typedef struct mm_context {
 	struct mm_id id;
+#ifdef CONFIG_UML_DARWIN_MM_SHARED
+	/*
+	 * What lets an agent other than the mm's own tasks see its memory,
+	 * besides a second user, which current_mm_shared() reads at every
+	 * guest entry: whether the mm maps a VM_MAYSHARE vma (written under
+	 * mmap_lock), and how many io_uring regions hold pinned pages of it.
+	 */
+	int darwin_maps_shared;
+	atomic_t darwin_ring_pins;
+#endif
 	struct mutex turnstile;
 
 	struct list_head list;

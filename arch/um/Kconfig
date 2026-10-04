@@ -91,6 +91,15 @@ config HZ
 config UML_SUBARCH_SUPPORTS_SMP
 	bool
 
+# Whether every guest entry tells the Darwin host if an agent other than the
+# task can observe the memory of its mm (DARWIN_UML_DISPATCH_MM_SHARED), for a
+# host that relaxes x86's memory order while none can.  Only the x86-64 JIT
+# reads the flag, so only the x86-64 userspace slice selects this; elsewhere
+# the flag stays clear and no mm path does this work.
+config UML_DARWIN_MM_SHARED
+	bool
+	select ARCH_HAS_MM_SHARED_HOOKS
+
 config SMP
 	bool "Symmetric multi-processing support"
 	default y

@@ -8,6 +8,8 @@
 #include <linux/vmalloc.h>
 #include <linux/io_uring.h>
 #include <linux/io_uring_types.h>
+#include <linux/mmu_context.h>
+#include <linux/sched/mm.h>
 #include <asm/shmparam.h>
 
 #include "memmap.h"
@@ -103,6 +105,13 @@ void io_free_region(struct user_struct *user, struct io_mapped_region *mr)
 
 		kvfree(mr->pages);
 	}
+#ifdef CONFIG_ARCH_HAS_MM_SHARED_HOOKS
+	if (mr->mm) {
+		/* Nothing writes the ring any more. */
+		arch_ring_unpin(mr->mm);
+		mmdrop(mr->mm);
+	}
+#endif
 	if ((mr->flags & IO_REGION_F_VMAP) && mr->ptr)
 		vunmap(mr->ptr);
 	if (mr->nr_pages && user)
@@ -144,6 +153,15 @@ static int io_region_pin_pages(struct io_mapped_region *mr,
 	if (WARN_ON_ONCE(nr_pages != mr->nr_pages))
 		return -EFAULT;
 
+#ifdef CONFIG_ARCH_HAS_MM_SHARED_HOOKS
+	/*
+	 * The ring now lives in the task's own memory, which other CPUs fill
+	 * or read: a completion, or another ring's IORING_OP_MSG_RING.
+	 */
+	mr->mm = current->mm;
+	mmgrab(mr->mm);
+	arch_ring_pin(mr->mm);
+#endif
 	mr->pages = pages;
 	mr->flags |= IO_REGION_F_USER_PROVIDED;
 	return 0;
