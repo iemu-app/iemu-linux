@@ -36,6 +36,40 @@ static inline unsigned long mm_untag_mask(struct mm_struct *mm)
 }
 #endif
 
+/*
+ * Memory of @mm that an agent other than the mm's own tasks can reach comes
+ * and goes.  mmap_region() calls arch_mmap_shared() once it has mapped a
+ * VM_MAYSHARE vma, which another mm may map too, and the munmap path calls
+ * arch_munmap_shared() once it has removed one, both with mmap_lock held.
+ * io_uring calls arch_ring_pin() when it pins user memory of @mm to keep a
+ * ring in, which other CPUs fill, and arch_ring_unpin() when it unpins it,
+ * possibly from another task.  An architecture that must know selects
+ * ARCH_HAS_MM_SHARED_HOOKS and defines them.
+ */
+#ifndef arch_mmap_shared
+static inline void arch_mmap_shared(struct mm_struct *mm)
+{
+}
+#endif
+
+#ifndef arch_munmap_shared
+static inline void arch_munmap_shared(struct mm_struct *mm)
+{
+}
+#endif
+
+#ifndef arch_ring_pin
+static inline void arch_ring_pin(struct mm_struct *mm)
+{
+}
+#endif
+
+#ifndef arch_ring_unpin
+static inline void arch_ring_unpin(struct mm_struct *mm)
+{
+}
+#endif
+
 #ifndef arch_pgtable_dma_compat
 static inline bool arch_pgtable_dma_compat(struct mm_struct *mm)
 {

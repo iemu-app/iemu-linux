@@ -59,8 +59,17 @@ enum darwin_uml_guest_event {
  * for one entry. The kernel sets them before it enters the guest and clears
  * them on return, so they never become part of the task's saved PSTATE. */
 enum {
-	/* clone(CLONE_VM) without CLONE_VFORK has shared the task's mm with
-	 * another task since the mm was created. */
+	/* Another agent may observe the memory of the task's mm during this
+	 * entry: another task may run on the mm (a vfork child does not count
+	 * its waiting parent), the mm maps memory that another mm may map too
+	 * (MAP_SHARED of any kind or SysV shm), or io_uring holds pinned
+	 * memory of the mm for a ring. The kernel works it out for each entry,
+	 * so it clears again once none of these holds. Every store made by
+	 * another agent before the condition ended is visible to the entry
+	 * that first lacks the flag. A host may rely on this meaning from
+	 * bridge ABI 19 in a kernel of the x86-64 userspace slice, the only
+	 * one that sets the flag; the arm64 kernels never set it, and the
+	 * arm64 host does not read it. */
 	DARWIN_UML_DISPATCH_MM_SHARED = 1U << 0,
 };
 

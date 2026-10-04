@@ -106,6 +106,38 @@ static void end_guest_step(struct uml_pt_regs *regs, int stepping)
 		UPT_PSTATE(regs) &= ~DARWIN_GUEST_PSTATE_SS;
 }
 
+/*
+ * The dispatch flags of the guest registers hold facts about the task for
+ * one entry (enum DARWIN_UML_DISPATCH_*).  They are set just before it and
+ * cleared right after, so no saved, traced or signal-frame register ever
+ * carries them.  The kernel works each one out afresh for every entry, after
+ * whatever ended the last one.  Returns the flags set for this entry.
+ */
+static unsigned int begin_guest_dispatch(struct uml_pt_regs *regs,
+					 struct mm_id *mm_id)
+{
+	unsigned int *flags = (unsigned int *)((char *)regs +
+		DARWIN_UML_ABI_GUEST_REGISTERS_DISPATCH_FLAGS_OFFSET);
+	unsigned int set = 0;
+
+#ifdef CONFIG_UML_DARWIN_MM_SHARED
+	if (mm_id != NULL && current_mm_shared())
+		set |= DARWIN_UML_DISPATCH_MM_SHARED;
+#endif
+	if (set)
+		*flags |= set;
+	return set;
+}
+
+static void end_guest_dispatch(struct uml_pt_regs *regs, unsigned int set)
+{
+	unsigned int *flags = (unsigned int *)((char *)regs +
+		DARWIN_UML_ABI_GUEST_REGISTERS_DISPATCH_FLAGS_OFFSET);
+
+	if (set)
+		*flags &= ~set;
+}
+
 static pthread_mutex_t shutdown_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t shutdown_condition = PTHREAD_COND_INITIALIZER;
 static int shutdown_mode = -1;
@@ -323,6 +355,7 @@ void userspace(struct uml_pt_regs *registers)
 		unsigned long guest_tls;
 		const unsigned int *guest_ipi_sequence;
 		unsigned int guest_ipi_snapshot;
+		unsigned int dispatch;
 		int event;
 		int stepping;
 
@@ -368,12 +401,14 @@ void userspace(struct uml_pt_regs *registers)
 			guest_ipi_sequence, guest_ipi_snapshot) < 0)
 			fatal_userspace(registers, "interrupt registration", -1);
 		stepping = begin_guest_step(registers);
+		dispatch = begin_guest_dispatch(registers, mm_id);
 		darwin_ipi_guest_begin();
 		event = darwin_uml_enter_guest(registers, registers->fp,
 				host_fp_size,
 				mm_id == NULL ? 0 : mm_id->darwin_generation,
 				&guest_tls);
 		darwin_ipi_guest_end();
+		end_guest_dispatch(registers, dispatch);
 		end_guest_step(registers, stepping);
 		if (event == DARWIN_UML_EVENT_STOP)
 			darwin_host_stop();
