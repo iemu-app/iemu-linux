@@ -271,30 +271,6 @@ void __attribute__((noreturn)) darwin_host_stop(void)
 	__builtin_unreachable();
 }
 
-static int reconcile_implicit_stack_quarter(struct uml_pt_regs *registers)
-{
-	unsigned long stack_pointer = UPT_SP(registers);
-	int signal_code;
-	int staged;
-
-	staged = darwin_uml_vm_stage_stack(stack_pointer);
-	if (staged <= 0)
-		return staged;
-	/*
-	 * The 16 KiB host slot made this otherwise-unmapped 4 KiB stack page
-	 * temporarily accessible.  Resolve the Linux write fault now, then let
-	 * the runtime merge the bytes staged from the anonymous host quarter
-	 * into the newly allocated Linux physical page.
-	 */
-	if (handle_page_fault(stack_pointer, UPT_IP(registers), 1, 1,
-			      &signal_code) < 0) {
-		(void)darwin_uml_vm_finish_stack(stack_pointer);
-		return -1;
-	}
-	current_mm_force_sync(stack_pointer);
-	return darwin_uml_vm_finish_stack(stack_pointer);
-}
-
 void halt_skas(void)
 {
 	shutdown_kernel(0);
@@ -424,10 +400,6 @@ void userspace(struct uml_pt_regs *registers)
 		 */
 		darwin_timer_poll(registers);
 		registers->is_user = 0;
-		result = reconcile_implicit_stack_quarter(registers);
-		if (result < 0)
-			fatal_userspace(registers, "stack-quarter reconciliation",
-					result);
 		/* Only a syscall event runs a system call.  Signal delivery fails or
 		 * restarts an interrupted call by this number, so a fault or an
 		 * interrupt must not leave the previous call's number here for it
