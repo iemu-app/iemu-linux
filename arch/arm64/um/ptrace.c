@@ -10,8 +10,13 @@
 #ifdef CONFIG_UML_ARM64_SME
 #include <asm/sigcontext.h>
 #include <uapi/asm/ptrace.h>
-#include "sme.h"
 #endif
+#include "sme.h"
+
+/* Native arm64's third regset, after the two asm/ptrace.h names. */
+enum {
+	REGSET_TLS = REGSET_FP + 1,
+};
 
 static int register_index(int regno)
 {
@@ -140,6 +145,38 @@ static int fpregs_set(struct task_struct *target,
 		target->thread.regs.regs.fp, 0, sizeof(elf_fpregset_t));
 }
 
+/* NT_ARM_TLS, as native: TPIDR_EL0, then TPIDR2_EL0, which reads as zero
+ * and ignores writes while the virtual CPU has no SME. */
+static int tls_get(struct task_struct *target,
+		   const struct user_regset *regset, struct membuf to)
+{
+	membuf_store(&to, target->thread.arch.tpidr_el0);
+	if (uml_arm64_sme_vl)
+		return membuf_store(&to,
+				    uml_arm64_sme_registers(target)->tpidr2);
+	return membuf_zero(&to, sizeof(u64));
+}
+
+static int tls_set(struct task_struct *target,
+		   const struct user_regset *regset, unsigned int pos,
+		   unsigned int count, const void *kbuf,
+		   const void __user *ubuf)
+{
+	unsigned long tls[2] = { target->thread.arch.tpidr_el0 };
+	int error;
+
+	if (uml_arm64_sme_vl)
+		tls[1] = uml_arm64_sme_registers(target)->tpidr2;
+	error = user_regset_copyin(&pos, &count, &kbuf, &ubuf, tls, 0,
+				   sizeof(tls));
+	if (error)
+		return error;
+	target->thread.arch.tpidr_el0 = tls[0];
+	if (uml_arm64_sme_vl)
+		uml_arm64_sme_registers(target)->tpidr2 = tls[1];
+	return 0;
+}
+
 static const struct user_regset uml_arm64_regsets[] = {
 	[REGSET_GENERAL] = {
 		USER_REGSET_NOTE_TYPE(PRSTATUS),
@@ -157,16 +194,16 @@ static const struct user_regset uml_arm64_regsets[] = {
 		.regset_get = fpregs_get,
 		.set = fpregs_set,
 	},
-#ifdef CONFIG_UML_ARM64_SME
-	/* Only the SME view below has these, as native arm64 with SME. */
-	{
+	[REGSET_TLS] = {
 		USER_REGSET_NOTE_TYPE(ARM_TLS),
 		.n = 2,
 		.size = sizeof(void *),
 		.align = sizeof(void *),
-		.regset_get = uml_arm64_tls_get,
-		.set = uml_arm64_tls_set,
+		.regset_get = tls_get,
+		.set = tls_set,
 	},
+#ifdef CONFIG_UML_ARM64_SME
+	/* Only the SME view below has these, as native arm64 with SME. */
 	{
 		USER_REGSET_NOTE_TYPE(ARM_SSVE),
 		.n = DIV_ROUND_UP(SVE_PT_SIZE(UML_ARM64_SME_VQ_MAX,
@@ -202,7 +239,7 @@ static const struct user_regset_view uml_arm64_view = {
 	.name = "aarch64",
 	.e_machine = EM_AARCH64,
 	.regsets = uml_arm64_regsets,
-	.n = REGSET_FP + 1,
+	.n = REGSET_TLS + 1,
 };
 
 #ifdef CONFIG_UML_ARM64_SME

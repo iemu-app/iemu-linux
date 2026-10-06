@@ -276,35 +276,8 @@ core_initcall(sme_sysctl_init);
 /*
  * Regsets (native ptrace.c).  There is no NT_ARM_SVE: without non-streaming
  * SVE the streaming registers are NT_ARM_SSVE, present while SM is set.
+ * NT_ARM_TLS, which every task has, is in ptrace.c.
  */
-
-/* NT_ARM_TLS: TPIDR_EL0, then TPIDR2_EL0. */
-int uml_arm64_tls_get(struct task_struct *target,
-		      const struct user_regset *regset, struct membuf to)
-{
-	membuf_store(&to, target->thread.arch.tpidr_el0);
-	return membuf_store(&to, uml_arm64_sme_registers(target)->tpidr2);
-}
-
-int uml_arm64_tls_set(struct task_struct *target,
-		      const struct user_regset *regset, unsigned int pos,
-		      unsigned int count, const void *kbuf,
-		      const void __user *ubuf)
-{
-	unsigned long tls[2] = {
-		target->thread.arch.tpidr_el0,
-		uml_arm64_sme_registers(target)->tpidr2,
-	};
-	int error;
-
-	error = user_regset_copyin(&pos, &count, &kbuf, &ubuf, tls, 0,
-				   sizeof(tls));
-	if (error)
-		return error;
-	target->thread.arch.tpidr_el0 = tls[0];
-	uml_arm64_sme_registers(target)->tpidr2 = tls[1];
-	return 0;
-}
 
 static unsigned int sme_vq(void)
 {
