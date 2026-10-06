@@ -63,7 +63,6 @@ int uml_arm64_##name##_set(struct task_struct *target, \
 			   const struct user_regset *regset, \
 			   unsigned int pos, unsigned int count, \
 			   const void *kbuf, const void __user *ubuf)
-UML_ARM64_SME_REGSET_OPS(tls);
 UML_ARM64_SME_REGSET_OPS(ssve);
 UML_ARM64_SME_REGSET_OPS(za);
 UML_ARM64_SME_REGSET_OPS(zt);
