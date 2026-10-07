@@ -69,6 +69,7 @@ extern void do_uml_exitcalls(void);
 extern int __uml_cant_sleep(void);
 extern int get_current_pid(void);
 extern int current_is_x86_32_userspace(void);
+extern unsigned long current_x86_ldt(void);
 extern int copy_from_user_proc(void *to, void *from, int size);
 extern char *uml_strdup(const char *string);
 int uml_need_resched(void);
