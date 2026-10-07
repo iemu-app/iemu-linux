@@ -129,7 +129,11 @@ int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm)
 	if (READ_ONCE(oldmm->context.darwin_maps_shared) && maps_shared(mm))
 		WRITE_ONCE(mm->context.darwin_maps_shared, 1);
 #endif
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	return uml_x86_ldt_dup(oldmm, mm);
+#else
 	return 0;
+#endif
 }
 
 int arch_unmap_one(struct mm_struct *mm, struct vm_area_struct *vma,
@@ -163,6 +167,10 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
 	mm->context.darwin_maps_shared = 0;
 	atomic_set(&mm->context.darwin_ring_pins, 0);
 #endif
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	mm->context.x86_ldt = NULL;
+	mm->context.x86_ldt_entries = 0;
+#endif
 	id->stack = 0;
 	id->sock = -1;
 	id->syscall_data_len = 0;
@@ -181,4 +189,7 @@ void destroy_context(struct mm_struct *mm)
 		      id->darwin_generation);
 	id->darwin_context = NULL;
 	id->pid = -1;
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	uml_x86_ldt_free(mm);
+#endif
 }
