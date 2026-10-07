@@ -23,4 +23,8 @@ struct uml_x86_32_user_desc {
 
 int uml_x86_32_set_task_tls(struct task_struct *task, unsigned long descriptor);
 
+/* Whether a stack selector names a present, writable DPL-3 data segment
+ * of the task's GDT (the flat one or a TLS entry) or its mm's LDT. */
+bool uml_x86_writable_data_selector(struct task_struct *task, u16 selector);
+
 #endif
