@@ -31,19 +31,6 @@ enum {
 	UML_X86_32_TLS_ENTRIES = 3,
 };
 
-struct uml_x86_32_user_desc {
-	u32 entry_number;
-	u32 base_addr;
-	u32 limit;
-	u32 seg_32bit : 1;
-	u32 contents : 2;
-	u32 read_exec_only : 1;
-	u32 limit_in_pages : 1;
-	u32 seg_not_present : 1;
-	u32 useable : 1;
-	u32 reserved : 25;
-};
-
 /* The guest registers carry one descriptor per compat_tls pair. */
 static_assert(sizeof(struct uml_x86_32_user_desc) ==
 	sizeof(((struct uml_pt_regs *)0)->compat_tls[0]));
