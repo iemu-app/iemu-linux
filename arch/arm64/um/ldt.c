@@ -159,6 +159,32 @@ SYSCALL_DEFINE3(modify_ldt, int, func, void __user *, ptr,
 	return (unsigned int)result;
 }
 
+bool uml_x86_writable_data_selector(struct task_struct *task, u16 selector)
+{
+	const struct uml_x86_32_user_desc *tls;
+	unsigned int index = selector >> 3;
+	u64 *table;
+	u64 type;
+
+	if (!(selector & 4)) {
+		/* GDT_ENTRY_DEFAULT_USER_DS and the TLS entries 12 to 14. */
+		if (index == 5)
+			return true;
+		if (index < 12 || index > 14)
+			return false;
+		tls = (const void *)task->thread.regs.regs.compat_tls[index - 12];
+		return tls->contents <= 1 && !tls->read_exec_only &&
+			!tls->seg_not_present && tls->seg_32bit;
+	}
+	table = smp_load_acquire(&task->mm->context.x86_ldt);
+	if (table == NULL)
+		return false;
+	/* S, P and DPL 3 with a writable data type, accessed or not and
+	 * expand-down or not. */
+	type = READ_ONCE(table[index]) >> 40;
+	return (type & 0xfa) == 0xf2;
+}
+
 unsigned long current_x86_ldt(void)
 {
 	struct mm_struct *mm = current->mm;
