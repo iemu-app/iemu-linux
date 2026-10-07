@@ -12,6 +12,7 @@
 #include <asm/elf.h>
 #include <asm/ptrace.h>
 #include <frame_kern.h>
+#include "x86_32.h"
 #include "x86_fpstate.h"
 #include "x86_syscall_abi.h"
 
@@ -780,8 +781,10 @@ save_x86_64_mcontext(struct uml_x86_64_sigcontext __user *context,
 	state.sp = UPT_X86_64(guest, UML_X86_64_RSP);
 	state.ip = UPT_X86_64_RIP(guest);
 	state.flags = UPT_X86_64_RFLAGS(guest);
-	state.cs = UML_X86_64_USER_CS;
-	state.ss = UML_X86_64_USER_SS;
+	/* The code and stack selectors the task ran with: 0x23 when the
+	 * signal interrupted 32-bit code, as Wine's WoW64 runs it. */
+	state.cs = upt_x86_64_segment_selector(guest, 1);
+	state.ss = upt_x86_64_segment_selector(guest, 2);
 	state.err = guest->faultinfo.error_code;
 	state.trapno = guest->faultinfo.trap_no;
 	state.oldmask = oldmask;
@@ -790,9 +793,18 @@ save_x86_64_mcontext(struct uml_x86_64_sigcontext __user *context,
 	return copy_to_user(context, &state, sizeof(state));
 }
 
+/*
+ * x86-64 Linux returns to the frame's CS and SS, with RPL 3, by IRET, which
+ * faults for a selector it cannot load: the Darwin host checks both as it
+ * enters the task and delivers that fault.  A frame without
+ * UC_STRICT_RESTORE_SS, from a signal that interrupted 32-bit code, has its
+ * SS replaced by the flat one when it returns to 64-bit code with an SS
+ * that is no writable data segment, as force_valid_ss() does.
+ */
 static int
 restore_x86_64_mcontext(struct pt_regs *regs,
-			struct uml_x86_64_sigcontext __user *context)
+			struct uml_x86_64_sigcontext __user *context,
+			unsigned long uc_flags)
 {
 	struct uml_x86_64_sigcontext state;
 	struct uml_pt_regs *guest = &regs->regs;
@@ -820,11 +832,14 @@ restore_x86_64_mcontext(struct pt_regs *regs,
 	UPT_X86_64_RFLAGS(guest) =
 		(flags & ~UML_X86_RFLAGS_RESTORE_MASK) |
 		(state.flags & UML_X86_RFLAGS_RESTORE_MASK) | 2;
-	if ((state.cs | 3) != UML_X86_64_USER_CS ||
-	    (state.ss | 3) != UML_X86_64_USER_SS)
-		return 1;
-	upt_x86_64_set_segment_selector(guest, 1, state.cs | 3);
-	upt_x86_64_set_segment_selector(guest, 2, state.ss | 3);
+	state.cs |= 3;
+	state.ss |= 3;
+	if (!(uc_flags & UML_X86_64_UC_STRICT_RESTORE_SS) &&
+	    state.cs == UML_X86_64_USER_CS &&
+	    !uml_x86_writable_data_selector(current, state.ss))
+		state.ss = UML_X86_64_USER_SS;
+	upt_x86_64_set_segment_selector(guest, 1, state.cs);
+	upt_x86_64_set_segment_selector(guest, 2, state.ss);
 	if (restore_x86_64_fpstate(regs, state.fpstate,
 				    UML_X86_64_XSTATE_FRAME_SIZE))
 		return 1;
@@ -868,7 +883,9 @@ static int setup_x86_64_signal_stack(unsigned long stack_top,
 	error |= put_user(restorer, &frame->pretcode);
 	error |= put_user(UML_X86_64_UC_FP_XSTATE |
 			  UML_X86_64_UC_SIGCONTEXT_SS |
-			  UML_X86_64_UC_STRICT_RESTORE_SS,
+			  (upt_x86_64_segment_selector(&regs->regs, 1) ==
+			   UML_X86_64_USER_CS ?
+			   UML_X86_64_UC_STRICT_RESTORE_SS : 0),
 			  &frame->uc.uc_flags);
 	error |= put_user(0, &frame->uc.uc_link);
 	error |= __save_altstack(&frame->uc.uc_stack,
@@ -915,15 +932,17 @@ SYSCALL_DEFINE0(rt_sigreturn)
 	struct pt_regs *regs = current_pt_regs();
 	struct uml_x86_64_rt_sigframe __user *frame;
 	unsigned long sp = UPT_X86_64(&regs->regs, UML_X86_64_RSP);
+	unsigned long uc_flags;
 	sigset_t set;
 
 	frame = (void __user *)(sp - sizeof(unsigned long));
 	if (!access_ok(frame, sizeof(*frame)))
 		goto bad_frame;
-	if (copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)))
+	if (copy_from_user(&set, &frame->uc.uc_sigmask, sizeof(set)) ||
+	    get_user(uc_flags, &frame->uc.uc_flags))
 		goto bad_frame;
 	set_current_blocked(&set);
-	if (restore_x86_64_mcontext(regs, &frame->uc.uc_mcontext))
+	if (restore_x86_64_mcontext(regs, &frame->uc.uc_mcontext, uc_flags))
 		goto bad_frame;
 	if (restore_altstack(&frame->uc.uc_stack))
 		goto bad_frame;
