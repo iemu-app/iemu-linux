@@ -45,6 +45,16 @@ typedef struct mm_context {
 	 */
 	struct task_struct *darwin_fork_flusher;
 #endif
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+	/*
+	 * The x86 LDT of the mm's tasks, all 8192 descriptors from the first
+	 * modify_ldt() write on, or NULL; arch/arm64/um/ldt.c.  The Darwin
+	 * host reads it while the tasks run, so it changes one descriptor at
+	 * a time and is freed only with the mm.
+	 */
+	u64 *x86_ldt;
+	unsigned int x86_ldt_entries;
+#endif
 	struct mutex turnstile;
 
 	struct list_head list;
