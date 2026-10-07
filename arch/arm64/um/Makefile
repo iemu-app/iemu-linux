@@ -9,7 +9,7 @@ obj-$(CONFIG_UML_ARM64_VDSO) += vdso/
 obj-$(CONFIG_UML_ARM64_AARCH32) += aarch32.o aarch32_pages.o \
 	armv8_deprecated.o ptrace32.o signal32.o sys32.o sys_compat.o
 obj-$(CONFIG_COMPAT) += x86_32_syscalls.o
-obj-$(CONFIG_UML_X86_64_USERSPACE_ONLY) += x86_syscall_tables.o
+obj-$(CONFIG_UML_X86_64_USERSPACE_ONLY) += ldt.o x86_syscall_tables.o
 
 x86-syscalltbl := $(srctree)/scripts/syscalltbl.sh
 x86-syscall-32 := $(srctree)/arch/x86/entry/syscalls/syscall_32.tbl
