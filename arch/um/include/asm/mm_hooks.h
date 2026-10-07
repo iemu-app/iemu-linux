@@ -6,6 +6,12 @@
 struct mm_struct;
 struct vm_area_struct;
 
+#ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
+/* arch/arm64/um/ldt.c: a fork child gets a copy of its parent's LDT. */
+int uml_x86_ldt_dup(struct mm_struct *oldmm, struct mm_struct *mm);
+void uml_x86_ldt_free(struct mm_struct *mm);
+#endif
+
 int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm);
 
 void arch_exit_mmap(struct mm_struct *mm);
