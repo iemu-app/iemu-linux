@@ -2,7 +2,24 @@
 #ifndef __UM_ARM64_X86_32_H
 #define __UM_ARM64_X86_32_H
 
+#include <linux/types.h>
+
 struct task_struct;
+
+/* struct user_desc of set_thread_area() and modify_ldt(); x86-64's has the
+ * lm bit next, which a descriptor from user space never sets. */
+struct uml_x86_32_user_desc {
+	u32 entry_number;
+	u32 base_addr;
+	u32 limit;
+	u32 seg_32bit : 1;
+	u32 contents : 2;
+	u32 read_exec_only : 1;
+	u32 limit_in_pages : 1;
+	u32 seg_not_present : 1;
+	u32 useable : 1;
+	u32 reserved : 25;
+};
 
 int uml_x86_32_set_task_tls(struct task_struct *task, unsigned long descriptor);
 

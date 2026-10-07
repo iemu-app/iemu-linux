@@ -96,6 +96,7 @@ _Static_assert(UML_ARM64_SME_P_OFFSET(64, 3) ==
 /* Linux's ILL_ILLOPN, which Darwin's signal.h numbers 4, for x86 #UD. */
 #define DARWIN_GUEST_ILL_ILLOPN 2
 #define DARWIN_GUEST_X86_TRAP_UD 6
+#define DARWIN_GUEST_X86_TRAP_NP 11
 #define DARWIN_GUEST_X86_TRAP_SS 12
 #define DARWIN_GUEST_X86_TRAP_MF 16
 #define DARWIN_GUEST_X86_TRAP_XM 19
@@ -504,6 +505,8 @@ void userspace(struct uml_pt_regs *registers)
 #ifdef CONFIG_UML_X86_64_USERSPACE_ONLY
 		upt_x86_32_set_task_mode(registers,
 					 current_is_x86_32_userspace());
+		/* Bridge ABI 20: the host reads the mm's LDT from here. */
+		UPT_FP(registers) = current_x86_ldt();
 #endif
 		guest_tls = current_tls();
 		/* Snapshot before polling so an IPI racing with the poll remains
@@ -808,17 +811,23 @@ void userspace(struct uml_pt_regs *registers)
 			} else if (registers->faultinfo.trap_no == 4 ||
 				   registers->faultinfo.trap_no == 5 ||
 				   registers->faultinfo.trap_no ==
+				   DARWIN_GUEST_X86_TRAP_NP ||
+				   registers->faultinfo.trap_no ==
 				   DARWIN_GUEST_X86_TRAP_SS ||
 				   registers->faultinfo.trap_no == 13) {
-				/* #OF from INTO or INT 4, #BR from BOUND, #SS from a
-				 * non-canonical stack address, and a #GP such as RDTSC
+				/* #OF from INTO or INT 4, #BR from BOUND, #NP and
+				 * #SS from a segment that is not present or a stack
+				 * access outside its segment, and a #GP such as RDTSC
 				 * under PR_TSC_SIGSEGV reach native userspace with
 				 * Linux SI_KERNEL, a name Darwin's signal.h does not
-				 * define, and no fault address: #SS as SIGBUS and the
-				 * rest as SIGSEGV.  The host's error code stays, as
-				 * the selector index a #GP from INT n names. */
+				 * define, and no fault address: #NP and #SS as
+				 * SIGBUS and the rest as SIGSEGV.  The host's error
+				 * code stays, as the selector a segment fault or a
+				 * #GP from INT n names. */
 				registers->faultinfo.cr2 = 0;
 				signal_info.si_signo =
+					registers->faultinfo.trap_no ==
+					DARWIN_GUEST_X86_TRAP_NP ||
 					registers->faultinfo.trap_no ==
 					DARWIN_GUEST_X86_TRAP_SS ?
 					DARWIN_GUEST_SIGBUS : SIGSEGV;
