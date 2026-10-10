@@ -2,6 +2,7 @@
 
 #include <linux/export.h>
 #include <linux/fb.h>
+#include <linux/highmem.h>
 
 #include <drm/drm_drv.h>
 #include <drm/drm_fbdev_shmem.h>
@@ -108,11 +109,20 @@ static int drm_fbdev_shmem_helper_fb_dirty(struct drm_fb_helper *helper,
 					   struct drm_clip_rect *clip)
 {
 	struct drm_device *dev = helper->dev;
+	unsigned int pitch = helper->fb->pitches[0];
 	int ret;
 
 	/* Call damage handlers only if necessary */
 	if (!(clip->x1 < clip->x2 && clip->y1 < clip->y2))
 		return 0;
+
+	/*
+	 * The fbdev drawing helpers write the vmapped buffer while the device
+	 * reads the pages behind it. Where a kernel alias is not coherent with
+	 * those pages, the damaged lines must reach them first.
+	 */
+	flush_kernel_vmap_range(helper->info->screen_buffer + clip->y1 * pitch,
+				(clip->y2 - clip->y1) * pitch);
 
 	if (helper->fb->funcs->dirty) {
 		ret = helper->fb->funcs->dirty(helper->fb, NULL, 0, 0, clip, 1);
