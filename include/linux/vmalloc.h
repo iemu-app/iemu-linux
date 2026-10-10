@@ -14,6 +14,21 @@
 
 #include <asm/vmalloc.h>
 
+/*
+ * An architecture that maps kernel virtual memory in units of
+ * PAGE_SIZE << arch_vmap_group_order() keeps such a unit coherent with the
+ * other aliases of its frames only while it maps one naturally aligned,
+ * physically contiguous group of pages. vmalloc() then aligns every area to
+ * the unit and allocates whole groups; vmap() aligns its areas so that a
+ * caller passing grouped pages gets whole groups too.
+ */
+#ifndef arch_vmap_group_order
+static inline unsigned int arch_vmap_group_order(void)
+{
+	return 0;
+}
+#endif
+
 struct vm_area_struct;		/* vma defining user mapping in mm_types.h */
 struct notifier_block;		/* in notifier.h */
 struct iov_iter;		/* in uio.h */
