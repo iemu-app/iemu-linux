@@ -3,7 +3,9 @@
 
 #include <asm/tlbflush.h>
 #define flush_cache_vmap flush_tlb_kernel_range
+#ifndef UML_HOST_DARWIN
 #define flush_cache_vunmap flush_tlb_kernel_range
+#endif
 
 #ifdef UML_HOST_DARWIN
 struct mm_struct;
@@ -23,6 +25,18 @@ extern void darwin_flush_icache_remote_user_range(struct mm_struct *mm,
 						  unsigned long len);
 #define flush_icache_user_page darwin_flush_icache_user_page
 #define flush_icache_remote_user_range darwin_flush_icache_remote_user_range
+
+/*
+ * With 4 KiB pages on a 16 KiB host, a kernel alias whose host page does not
+ * map one aligned group of four consecutive frames is a private copy, and
+ * behaves like a virtually indexed cache line toward the other aliases of
+ * its frames. See arch_vmap_group_order().
+ */
+#define ARCH_IMPLEMENTS_FLUSH_KERNEL_VMAP_RANGE 1
+extern void flush_kernel_vmap_range(void *vaddr, int size);
+extern void invalidate_kernel_vmap_range(void *vaddr, int size);
+extern void flush_cache_vunmap(unsigned long start, unsigned long end);
+#define flush_cache_vunmap flush_cache_vunmap
 #endif
 
 #include <asm-generic/cacheflush.h>
