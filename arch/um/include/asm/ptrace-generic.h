@@ -21,6 +21,14 @@ struct pt_regs {
 #define PT_REGS_IP(r) UPT_IP(&(r)->regs)
 #define PT_REGS_SP(r) UPT_SP(&(r)->regs)
 
+/*
+ * The stack pointer the user program sees.  A port whose 32-bit tasks keep it
+ * in another register overrides user_stack_pointer() and this setter.
+ */
+#ifndef PT_REGS_SET_USER_SP
+#define PT_REGS_SET_USER_SP(r, val) (PT_REGS_SP(r) = (val))
+#endif
+
 #define PT_REGS_RESTART_SYSCALL(r) UPT_RESTART_SYSCALL(&(r)->regs)
 
 #define PT_REGS_SYSCALL_NR(r) UPT_SYSCALL_NR(&(r)->regs)

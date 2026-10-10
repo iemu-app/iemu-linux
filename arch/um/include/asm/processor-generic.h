@@ -50,7 +50,27 @@ struct thread_struct {
  */
 extern unsigned long task_size;
 
+#ifdef CONFIG_COMPAT
+/*
+ * A TIF_32BIT task sees a smaller address space with its own stack top and
+ * mmap base.  A compat-capable port defines these in asm/processor.h before
+ * it includes this file:
+ *
+ *   UML_COMPAT_TASK_SIZE		first address a 32-bit task cannot use
+ *   UML_COMPAT_STACK_TOP		top of its stack mapping
+ *   UML_COMPAT_TASK_UNMAPPED_BASE	where its legacy mmap area starts
+ *
+ * task_size stays the largest task, which sizes the page directory.
+ */
+#define TASK_SIZE \
+	(test_thread_flag(TIF_32BIT) ? UML_COMPAT_TASK_SIZE : task_size)
+#define TASK_SIZE_OF(task) \
+	(test_tsk_thread_flag((task), TIF_32BIT) ? \
+	 UML_COMPAT_TASK_SIZE : task_size)
+#else
 #define TASK_SIZE (task_size)
+#define TASK_SIZE_OF(task) TASK_SIZE
+#endif
 
 #undef STACK_TOP
 #undef STACK_TOP_MAX
@@ -58,8 +78,15 @@ extern unsigned long task_size;
 extern unsigned long stacksizelim;
 
 #define STACK_ROOM	(stacksizelim)
+#ifdef CONFIG_COMPAT
+#define STACK_TOP \
+	(test_thread_flag(TIF_32BIT) ? UML_COMPAT_STACK_TOP : \
+	 task_size - 2 * PAGE_SIZE)
+#define STACK_TOP_MAX	(task_size - 2 * PAGE_SIZE)
+#else
 #define STACK_TOP	(TASK_SIZE - 2 * PAGE_SIZE)
 #define STACK_TOP_MAX	STACK_TOP
+#endif
 
 /* This decides where the kernel will search for a free chunk of vm
  * space during mmap's.
@@ -71,7 +98,13 @@ extern unsigned long stacksizelim;
  * above that host reservation.  Linux still owns the guest virtual address
  * space; the Darwin shadow-MMU maps these addresses into this process.
  */
+#ifdef CONFIG_COMPAT
+#define TASK_UNMAPPED_BASE \
+	(test_thread_flag(TIF_32BIT) ? UML_COMPAT_TASK_UNMAPPED_BASE : \
+	 UML_DARWIN_TASK_UNMAPPED_BASE)
+#else
 #define TASK_UNMAPPED_BASE	(UML_DARWIN_TASK_UNMAPPED_BASE)
+#endif
 #else
 #define TASK_UNMAPPED_BASE	(0x40000000)
 #endif

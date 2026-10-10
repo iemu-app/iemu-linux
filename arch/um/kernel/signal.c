@@ -14,6 +14,14 @@
 #include <kern_util.h>
 #include <os.h>
 
+/*
+ * The number a restart_syscall() restart puts in the syscall-number register.
+ * A port whose 32-bit tasks number it differently defines the macro.
+ */
+#ifndef PT_REGS_RESTART_SYSCALL_NR
+#define PT_REGS_RESTART_SYSCALL_NR(regs) __NR_restart_syscall
+#endif
+
 EXPORT_SYMBOL(block_signals);
 EXPORT_SYMBOL(unblock_signals);
 
@@ -78,7 +86,7 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 		}
 	}
 
-	sp = PT_REGS_SP(regs);
+	sp = user_stack_pointer(regs);
 	if ((ksig->ka.sa.sa_flags & SA_ONSTACK) && (sas_ss_flags(sp) == 0))
 		sp = current->sas_ss_sp + current->sas_ss_size;
 
@@ -114,7 +122,8 @@ void do_signal(struct pt_regs *regs)
 			PT_REGS_RESTART_SYSCALL(regs);
 			break;
 		case -ERESTART_RESTARTBLOCK:
-			PT_REGS_ORIG_SYSCALL(regs) = __NR_restart_syscall;
+			PT_REGS_ORIG_SYSCALL(regs) =
+				PT_REGS_RESTART_SYSCALL_NR(regs);
 			PT_REGS_RESTART_SYSCALL(regs);
 			break;
 		}

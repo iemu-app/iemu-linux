@@ -15,6 +15,30 @@
 #include <asm/delay.h>
 
 /*
+ * A port with more than one syscall ABI defines these in asm/syscall.h:
+ *
+ *   UML_SYSCALL_TABLE(r)		the table of the task's current ABI
+ *   UML_SYSCALL_COUNT(r)		its number of entries
+ *   UML_SYSCALL_SCHED_YIELD(r)		its sched_yield number
+ *   UML_SYSCALL_OUT_OF_TABLE(r, nr)	the result for a number past the
+ *					table (ARM's private syscalls)
+ *
+ * Each takes the task's struct uml_pt_regs.
+ *
+ * The number itself comes from UPT_SYSCALL_ARCH_NR().
+ */
+#ifndef UML_SYSCALL_TABLE
+#define UML_SYSCALL_TABLE(r) sys_call_table
+#define UML_SYSCALL_COUNT(r) __NR_syscalls
+#define UML_SYSCALL_SCHED_YIELD(r) __NR_sched_yield
+#define UML_SYSCALL_OUT_OF_TABLE(r, nr) (-ENOSYS)
+#endif
+
+#ifndef UPT_SYSCALL_ARCH_NR
+#define UPT_SYSCALL_ARCH_NR(regs) PT_SYSCALL_NR((regs)->gp)
+#endif
+
+/*
  * A port whose first argument register is also its return register (arm64's
  * x0) defines these in sysdep/ptrace.h, so that the register holds the
  * argument for as long as the task is stopped at the system call's entry:
@@ -43,7 +67,7 @@ void handle_syscall(struct uml_pt_regs *r)
 	int syscall;
 
 	/* Initialize the syscall number and default return value. */
-	UPT_SYSCALL_NR(r) = PT_SYSCALL_NR(r->gp);
+	UPT_SYSCALL_NR(r) = UPT_SYSCALL_ARCH_NR(r);
 	if (UPT_SYSCALL_PRESET_ENOSYS(r))
 		PT_REGS_SET_SYSCALL_RETURN(regs, -ENOSYS);
 
@@ -63,18 +87,22 @@ void handle_syscall(struct uml_pt_regs *r)
 	 */
 	if ((time_travel_mode == TT_MODE_INFCPU ||
 	     time_travel_mode == TT_MODE_EXTERNAL) &&
-	    syscall == __NR_sched_yield)
+	    syscall == UML_SYSCALL_SCHED_YIELD(r))
 		tt_extra_sched_jiffies += 1;
 
-	if (syscall >= 0 && syscall < __NR_syscalls) {
+	if (syscall >= UML_SYSCALL_COUNT(r)) {
+		PT_REGS_SET_SYSCALL_RETURN(regs,
+					   UML_SYSCALL_OUT_OF_TABLE(r, syscall));
+	} else if (syscall >= 0) {
 		unsigned long ret;
+		const sys_call_ptr_t *table = UML_SYSCALL_TABLE(r);
 
-		ret = (*sys_call_table[syscall])(UPT_SYSCALL_ARG1(&regs->regs),
-						 UPT_SYSCALL_ARG2(&regs->regs),
-						 UPT_SYSCALL_ARG3(&regs->regs),
-						 UPT_SYSCALL_ARG4(&regs->regs),
-						 UPT_SYSCALL_ARG5(&regs->regs),
-						 UPT_SYSCALL_ARG6(&regs->regs));
+		ret = (*table[syscall])(UPT_SYSCALL_ARG1(&regs->regs),
+					UPT_SYSCALL_ARG2(&regs->regs),
+					UPT_SYSCALL_ARG3(&regs->regs),
+					UPT_SYSCALL_ARG4(&regs->regs),
+					UPT_SYSCALL_ARG5(&regs->regs),
+					UPT_SYSCALL_ARG6(&regs->regs));
 
 		PT_REGS_SET_SYSCALL_RETURN(regs, ret);
 
