@@ -88,12 +88,35 @@ enum {
 	IO_REGION_F_USER_PROVIDED		= 2,
 	/* only the first page in the array is ref'ed */
 	IO_REGION_F_SINGLE_REF			= 4,
+	/* the array holds whole vmap groups, see io_region_nr_backing() */
+	IO_REGION_F_GROUPED			= 8,
 };
+
+/*
+ * An architecture that maps vmalloc space in groups of pages shares a vmap
+ * of a region with the user's mapping of it only while it maps whole aligned
+ * groups of contiguous pages (see arch_vmap_group_order()). The pages the
+ * kernel allocates for a region it vmaps are therefore allocated in whole
+ * groups, and a region the user provides must already be such groups, or
+ * one folio that the kernel reaches through the linear map.
+ */
+static unsigned int io_region_group(void)
+{
+	return 1U << arch_vmap_group_order();
+}
+
+/* Pages the array of @mr holds: its size, rounded up to whole groups. */
+static unsigned long io_region_nr_backing(const struct io_mapped_region *mr)
+{
+	if (mr->flags & IO_REGION_F_GROUPED)
+		return ALIGN(mr->nr_pages, io_region_group());
+	return mr->nr_pages;
+}
 
 void io_free_region(struct user_struct *user, struct io_mapped_region *mr)
 {
 	if (mr->pages) {
-		long nr_refs = mr->nr_pages;
+		long nr_refs = io_region_nr_backing(mr);
 
 		if (mr->flags & IO_REGION_F_SINGLE_REF)
 			nr_refs = 1;
@@ -120,6 +143,24 @@ void io_free_region(struct user_struct *user, struct io_mapped_region *mr)
 	memset(mr, 0, sizeof(*mr));
 }
 
+static bool io_region_pages_grouped(struct page **pages, int nr_pages)
+{
+	const unsigned int group = io_region_group();
+	int i, j;
+
+	if (nr_pages % group)
+		return false;
+	for (i = 0; i < nr_pages; i += group) {
+		if (page_to_pfn(pages[i]) & (group - 1))
+			return false;
+		for (j = 1; j < group; j++)
+			if (page_to_pfn(pages[i + j]) !=
+			    page_to_pfn(pages[i]) + j)
+				return false;
+	}
+	return true;
+}
+
 static int io_region_init_ptr(struct io_mapped_region *mr)
 {
 	struct io_imu_folio_data ifd;
@@ -131,7 +172,18 @@ static int io_region_init_ptr(struct io_mapped_region *mr)
 			return 0;
 		}
 	}
-	ptr = vmap(mr->pages, mr->nr_pages, VM_MAP, PAGE_KERNEL);
+	/*
+	 * The user's pages cannot be moved. Where the kernel's alias of them
+	 * would be a private copy, refuse them, as io_register_pbuf_ring()
+	 * does where the user and kernel mappings must be coloured alike: the
+	 * application can provide a huge page or use IORING_SETUP_NO_MMAP,
+	 * IOU_PBUF_RING_MMAP and a kernel-allocated region instead.
+	 */
+	if (arch_vmap_group_order() &&
+	    (mr->flags & IO_REGION_F_USER_PROVIDED) &&
+	    !io_region_pages_grouped(mr->pages, mr->nr_pages))
+		return -EINVAL;
+	ptr = vmap(mr->pages, io_region_nr_backing(mr), VM_MAP, PAGE_KERNEL);
 	if (!ptr)
 		return -ENOMEM;
 
@@ -167,6 +219,26 @@ static int io_region_pin_pages(struct io_mapped_region *mr,
 	return 0;
 }
 
+/* Allocate @nr_pages, a multiple of the group, in whole groups. */
+static unsigned long io_region_alloc_groups(gfp_t gfp, struct page **pages,
+					    unsigned long nr_pages)
+{
+	const unsigned int order = arch_vmap_group_order();
+	unsigned long i;
+	int j;
+
+	for (i = 0; i < nr_pages; i += 1UL << order) {
+		struct page *page = alloc_pages(gfp, order);
+
+		if (!page)
+			break;
+		split_page(page, order);
+		for (j = 0; j < 1 << order; j++)
+			pages[i + j] = page + j;
+	}
+	return i;
+}
+
 static int io_region_allocate_pages(struct io_mapped_region *mr,
 				    struct io_uring_region_desc *reg,
 				    unsigned long mmap_offset)
@@ -174,16 +246,31 @@ static int io_region_allocate_pages(struct io_mapped_region *mr,
 	gfp_t gfp = GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_NOWARN;
 	size_t size = (size_t) mr->nr_pages << PAGE_SHIFT;
 	unsigned long nr_allocated;
+	unsigned long nr_backing;
 	struct page **pages;
 	void *p;
 
-	pages = kvmalloc_array(mr->nr_pages, sizeof(*pages), gfp);
+	nr_backing = ALIGN(mr->nr_pages, io_region_group());
+	pages = kvmalloc_array(nr_backing, sizeof(*pages), gfp);
 	if (!pages)
 		return -ENOMEM;
 
 	p = io_mem_alloc_compound(pages, mr->nr_pages, size, gfp);
 	if (!IS_ERR(p)) {
 		mr->flags |= IO_REGION_F_SINGLE_REF;
+		goto done;
+	}
+
+	if (arch_vmap_group_order()) {
+		/* The region is vmapped: give it whole groups to map. */
+		nr_allocated = io_region_alloc_groups(gfp, pages, nr_backing);
+		if (nr_allocated != nr_backing) {
+			if (nr_allocated)
+				release_pages(pages, nr_allocated);
+			kvfree(pages);
+			return -ENOMEM;
+		}
+		mr->flags |= IO_REGION_F_GROUPED;
 		goto done;
 	}
 
