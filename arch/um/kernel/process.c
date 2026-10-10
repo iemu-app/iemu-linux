@@ -189,7 +189,7 @@ int copy_thread(struct task_struct * p, const struct kernel_clone_args *args)
 #endif
 		PT_REGS_SET_SYSCALL_RETURN(&p->thread.regs, 0);
 		if (sp != 0)
-			REGS_SP(p->thread.regs.regs.gp) = sp;
+			PT_REGS_SET_USER_SP(&p->thread.regs, sp);
 
 		handler = fork_handler;
 

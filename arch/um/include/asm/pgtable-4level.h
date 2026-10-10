@@ -42,7 +42,8 @@
 #define PTRS_PER_PUD (1U << UML_PGTABLE_SHIFT)
 #define PTRS_PER_PGD (1U << UML_PGTABLE_SHIFT)
 
-#define USER_PTRS_PER_PGD ((TASK_SIZE + (PGDIR_SIZE - 1)) / PGDIR_SIZE)
+/* The page directory spans the largest task, not the current one. */
+#define USER_PTRS_PER_PGD ((task_size + (PGDIR_SIZE - 1)) / PGDIR_SIZE)
 
 #define pte_ERROR(e) \
         printk("%s:%d: bad pte %p(%016lx).\n", __FILE__, __LINE__, &(e), \
