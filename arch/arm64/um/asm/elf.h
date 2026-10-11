@@ -49,7 +49,14 @@ extern unsigned long darwin_uml_guest_hwcap2(void);
 #endif
 #define ELF_EXEC_PAGESIZE PAGE_SIZE
 #define ELF_ET_DYN_BASE (TASK_SIZE * 2 / 3)
+#ifdef CONFIG_UML_ARM64_AARCH32
+/* 8 MiB of VA for an AArch32 task's stack, 1 GiB for an AArch64 one. */
+#define STACK_RND_MASK \
+	(test_thread_flag(TIF_32BIT) ? 0x7ff >> (PAGE_SHIFT - 12) : \
+	 0x3ffff >> (PAGE_SHIFT - 12))
+#else
 #define STACK_RND_MASK (0x3ffff >> (PAGE_SHIFT - 12))
+#endif
 
 #define elf_check_arch(header) ((header)->e_machine == EM_AARCH64)
 
@@ -57,9 +64,16 @@ extern unsigned long darwin_uml_guest_hwcap2(void);
 	PT_REGS_X((regs), 0) = 0; \
 } while (0)
 
+#ifdef CONFIG_COMPAT
+#define SET_PERSONALITY(executable) do { \
+	clear_thread_flag(TIF_32BIT); \
+	current->personality &= ~READ_IMPLIES_EXEC; \
+} while (0)
+#else
 #define SET_PERSONALITY(executable) do { \
 	current->personality &= ~READ_IMPLIES_EXEC; \
 } while (0)
+#endif
 
 typedef unsigned long elf_greg_t;
 #define ELF_NGREG 34
@@ -83,6 +97,50 @@ typedef struct uml_arm64_fpsimd_state elf_fpregset_t;
 
 #define FIXADDR_USER_START 0
 #define FIXADDR_USER_END 0
+
+#ifdef CONFIG_UML_ARM64_AARCH32
+/*
+ * AArch32 executables, which fs/compat_binfmt_elf.c loads with the compat_*
+ * and COMPAT_* names below.  The auxiliary vector carries the compat HWCAPs
+ * the run's engine reports (zero without AArch32, which makes compat exec
+ * fail with ENOEXEC) and no AT_SYSINFO_EHDR or AT_MINSIGSTKSZ: there is no
+ * 32-bit vDSO, and the 64-bit frame size is no 32-bit task's.
+ */
+#define COMPAT_ELF_PLATFORM		("v8l")
+#undef COMPAT_ELF_HWCAP
+#undef COMPAT_ELF_HWCAP2
+#undef COMPAT_ELF_HWCAP3
+#define COMPAT_ELF_HWCAP		(uml_arm64_compat_hwcap)
+#define COMPAT_ELF_HWCAP2		(uml_arm64_compat_hwcap2)
+/* PIE load location for compat arm. Must match ARM ELF_ET_DYN_BASE. */
+#define COMPAT_ELF_ET_DYN_BASE		0x000400000UL
+#define COMPAT_ARCH_DLINFO
+#define EF_ARM_EABI_MASK		0xff000000
+
+typedef unsigned int compat_elf_greg_t;
+typedef compat_elf_greg_t compat_elf_gregset_t[COMPAT_ELF_NGREG];
+
+struct elf32_hdr;
+extern int compat_elf_check_arch(const struct elf32_hdr *hdr);
+#define compat_elf_check_arch		compat_elf_check_arch
+
+/*
+ * Unlike the native SET_PERSONALITY macro, the compat version maintains
+ * READ_IMPLIES_EXEC across an execve() since this is the behaviour on
+ * arch/arm.
+ */
+#define COMPAT_SET_PERSONALITY(ex) set_thread_flag(TIF_32BIT)
+#define compat_elf_read_implies_exec(ex, stk) ((stk) == EXSTACK_DEFAULT)
+extern void compat_start_thread(struct pt_regs *regs, unsigned long pc,
+				unsigned long sp);
+#define compat_start_thread		compat_start_thread
+
+/* The vectors page with the kuser helpers, and the signal-return page. */
+#define compat_arch_setup_additional_pages aarch32_setup_additional_pages
+struct linux_binprm;
+extern int aarch32_setup_additional_pages(struct linux_binprm *bprm,
+					  int uses_interp);
+#endif
 
 #ifdef CONFIG_UML_ARM64_SME
 /*

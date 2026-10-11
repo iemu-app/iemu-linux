@@ -27,6 +27,10 @@ typedef struct mm_context {
 	int darwin_maps_shared;
 	atomic_t darwin_ring_pins;
 #endif
+#ifdef CONFIG_COMPAT
+	/* Where the signal-return trampolines of a 32-bit task are mapped. */
+	unsigned long compat_sigpage;
+#endif
 	struct mutex turnstile;
 
 	struct list_head list;

@@ -8,12 +8,30 @@
  */
 
 #include <linux/kernel.h>
+#include <linux/log2.h>
 #include <asm/hwcap.h>
 
 #include "um_arch.h"
 #include "hwcap_str.h"
+#ifdef CONFIG_UML_ARM64_AARCH32
+#include "compat_hwcap_str.h"
+#endif
 
 const char *uml_arm64_hwcap_name(unsigned int feature)
 {
 	return feature < ARRAY_SIZE(hwcap_str) ? hwcap_str[feature] : NULL;
 }
+
+#ifdef CONFIG_UML_ARM64_AARCH32
+const char *uml_arm64_compat_hwcap_name(unsigned int feature)
+{
+	return feature < ARRAY_SIZE(compat_hwcap_str) ?
+		compat_hwcap_str[feature] : NULL;
+}
+
+const char *uml_arm64_compat_hwcap2_name(unsigned int feature)
+{
+	return feature < ARRAY_SIZE(compat_hwcap2_str) ?
+		compat_hwcap2_str[feature] : NULL;
+}
+#endif

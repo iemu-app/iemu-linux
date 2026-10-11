@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <linux/bits.h>
+#include <linux/compat.h>
 #include <linux/elf.h>
 #include <linux/regset.h>
 #include <linux/sched.h>
@@ -55,8 +56,15 @@ unsigned long getreg(struct task_struct *child, int regno)
  * valid_user_regs(), reduce it to NZCV and report that, so rt_sigreturn raises
  * SIGSEGV and a tracer's register write fails with -EINVAL.
  */
-bool uml_arm64_valid_user_pstate(unsigned long *pstate)
+bool uml_arm64_valid_user_pstate(struct task_struct *task,
+				 unsigned long *pstate)
 {
+#ifdef CONFIG_UML_ARM64_AARCH32
+	/* The task's ABI, not the value, decides: a tracer cannot switch
+	 * the execution state. */
+	if (test_tsk_thread_flag(task, TIF_32BIT))
+		return uml_arm64_valid_compat_pstate(pstate);
+#endif
 	*pstate &= ~(UML_ARM64_PSTATE_RES0 | UML_ARM64_PSTATE_SS);
 	if (!(*pstate & UML_ARM64_PSTATE_MODE_DAIF))
 		return true;
@@ -70,7 +78,7 @@ int putreg(struct task_struct *child, int regno, unsigned long value)
 
 	if (index < 0)
 		return index;
-	if (index == HOST_PSTATE && !uml_arm64_valid_user_pstate(&value))
+	if (index == HOST_PSTATE && !uml_arm64_valid_user_pstate(child, &value))
 		return -EINVAL;
 	child->thread.regs.regs.gp[index] = value;
 	return 0;
@@ -121,7 +129,7 @@ static int genregs_set(struct task_struct *target,
 				 sizeof(regs));
 	if (ret)
 		return ret;
-	if (!uml_arm64_valid_user_pstate(&regs[HOST_PSTATE]))
+	if (!uml_arm64_valid_user_pstate(target, &regs[HOST_PSTATE]))
 		return -EINVAL;
 	memcpy(target->thread.regs.regs.gp, regs, sizeof(regs));
 	return 0;
@@ -254,6 +262,10 @@ static const struct user_regset_view uml_arm64_sme_view = {
 const struct user_regset_view *
 task_user_regset_view(struct task_struct *task)
 {
+#ifdef CONFIG_UML_ARM64_AARCH32
+	if (test_tsk_thread_flag(task, TIF_32BIT) || is_compat_task())
+		return uml_arm64_aarch32_regset_view(task);
+#endif
 #ifdef CONFIG_UML_ARM64_SME
 	if (uml_arm64_sme_vl)
 		return &uml_arm64_sme_view;

@@ -38,6 +38,9 @@ _Static_assert(offsetof(struct uml_pt_regs, fpmr) ==
 _Static_assert(offsetof(struct uml_pt_regs, compat_tls) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_COMPAT_TLS_OFFSET,
 	       "compat TLS ABI offset drift");
+_Static_assert(offsetof(struct uml_pt_regs, tpidrro) ==
+	      DARWIN_UML_ABI_GUEST_REGISTERS_TPIDRRO_OFFSET,
+	       "TPIDRURO ABI offset drift");
 _Static_assert(offsetof(struct uml_pt_regs, fp) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_SIZE,
 	       "uml_pt_regs ABI prefix size drift");
@@ -123,6 +126,11 @@ static unsigned int begin_guest_dispatch(struct uml_pt_regs *regs,
 #ifdef CONFIG_UML_DARWIN_MM_SHARED
 	if (mm_id != NULL && current_mm_shared())
 		set |= DARWIN_UML_DISPATCH_MM_SHARED;
+#endif
+#ifdef CONFIG_UML_ARM64_AARCH32
+	/* The CP15 barrier operations execute unless abi.cp15_barrier is 0. */
+	if (UPT_AARCH32(regs) && uml_arm64_cp15_barrier_enabled())
+		set |= DARWIN_UML_DISPATCH_A32_CP15BEN;
 #endif
 	if (set)
 		*flags |= set;
@@ -535,6 +543,8 @@ void userspace(struct uml_pt_regs *registers)
 		case DARWIN_UML_EVENT_ILLEGAL_INSTRUCTION:
 		{
 			siginfo_t signal_info = { 0 };
+			int signal_number = SIGILL;
+			int signal_code = ILL_ILLOPC;
 
 			/* UDF and other architecturally undefined instructions are
 			 * guest events, not failures of the host dispatcher.  Preserve
@@ -544,13 +554,44 @@ void userspace(struct uml_pt_regs *registers)
 			registers->faultinfo.error_code = 0;
 			registers->faultinfo.cr2 = UPT_IP(registers);
 			registers->faultinfo.trap_no = 0;
-			signal_info.si_signo = SIGILL;
+#ifdef CONFIG_UML_ARM64_AARCH32
+			if (UPT_AARCH32(registers)) {
+				/* The three encodings a debugger plants on an
+				 * AArch32 program are breakpoints, as on arm64
+				 * Linux; the instructions abi.* makes the kernel
+				 * emulate retire here, or raise their own
+				 * signal. */
+				if (uml_arm64_aarch32_break(registers)) {
+					signal_number = SIGTRAP;
+					signal_code = TRAP_BRKPT;
+				} else {
+					int emulated =
+						uml_arm64_aarch32_emulate(registers);
+
+					if (emulated == UML_ARM64_A32_SIGNALLED)
+						break;
+					if (emulated == UML_ARM64_A32_RETIRED) {
+						/* A stepped entry ends with the
+						 * emulation, as it does for
+						 * any retired instruction:
+						 * TRAP_TRACE at the next PC. */
+						if (!stepping)
+							break;
+						signal_number = SIGTRAP;
+						signal_code = TRAP_TRACE;
+						registers->faultinfo.cr2 =
+							UPT_IP(registers);
+					}
+				}
+			}
+#endif
+			signal_info.si_signo = signal_number;
 			signal_info.si_errno = 0;
-			signal_info.si_code = ILL_ILLOPC;
+			signal_info.si_code = signal_code;
 			signal_info.si_addr = (void *)UPT_IP(registers);
 			registers->is_user = 1;
 			block_signals_trace();
-			relay_signal(SIGILL, (struct siginfo *)&signal_info,
+			relay_signal(signal_number, (struct siginfo *)&signal_info,
 				     registers, NULL);
 			unblock_signals_trace();
 			registers->is_user = 0;

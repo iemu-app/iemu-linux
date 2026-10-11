@@ -20,6 +20,11 @@ extern int __init read_initrd(void);
  * number them: AT_HWCAP bit n is feature n, AT_HWCAP2 bit n is feature
  * 64 + n.  NULL where arm64 Linux names no feature. */
 extern const char *uml_arm64_hwcap_name(unsigned int feature);
+#ifdef CONFIG_UML_ARM64_AARCH32
+/* The same for an AArch32 task's AT_HWCAP and AT_HWCAP2 bit n. */
+extern const char *uml_arm64_compat_hwcap_name(unsigned int feature);
+extern const char *uml_arm64_compat_hwcap2_name(unsigned int feature);
+#endif
 #endif
 
 #endif
