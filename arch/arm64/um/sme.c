@@ -17,6 +17,7 @@
  * only while the task is out of the guest.
  */
 
+#include <linux/compat.h>
 #include <linux/init.h>
 #include <linux/log2.h>
 #include <linux/prctl.h>
@@ -226,7 +227,8 @@ int uml_arm64_sme_set_current_vl(unsigned long arg)
 	unsigned long vl = arg & PR_SME_VL_LEN_MASK;
 	int error;
 
-	if (!uml_arm64_sme_vl)
+	/* An AArch32 task has no SME, as on arm64 Linux. */
+	if (!uml_arm64_sme_vl || is_compat_task())
 		return -EINVAL;
 	error = uml_arm64_sme_set_vector_length(current, vl, arg & ~vl);
 	return error ?: sme_prctl_status();
@@ -235,7 +237,8 @@ int uml_arm64_sme_set_current_vl(unsigned long arg)
 /* PR_SME_GET_VL */
 int uml_arm64_sme_get_current_vl(void)
 {
-	return uml_arm64_sme_vl ? sme_prctl_status() : -EINVAL;
+	return uml_arm64_sme_vl && !is_compat_task() ? sme_prctl_status() :
+		-EINVAL;
 }
 
 #ifdef CONFIG_SYSCTL

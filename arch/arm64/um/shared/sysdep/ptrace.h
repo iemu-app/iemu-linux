@@ -23,6 +23,20 @@
 #define UPT_PSTATE(regs) REGS_PSTATE((regs)->gp)
 
 /*
+ * PSTATE.nRW: the task runs AArch32 code, whose R0-R14 are x0-x14 and whose
+ * syscall number is r7 rather than x8 (asm/aarch32.h).  The stack pointer
+ * that UPT_SP() names is the A64 one; an AArch32 task's is x13.
+ */
+#define UML_ARM64_PSTATE_NRW 0x10UL
+#define UML_ARM64_PSTATE_T 0x20UL
+#define UPT_AARCH32(regs) ((UPT_PSTATE(regs) & UML_ARM64_PSTATE_NRW) != 0)
+#define UPT_USER_SP(regs) \
+	(UPT_AARCH32(regs) ? UPT_X((regs), 13) : UPT_SP(regs))
+#define UPT_SYSCALL_ARCH_NR(regs) \
+	(UPT_AARCH32(regs) ? (unsigned int)UPT_X((regs), 7) : \
+	 UPT_X((regs), 8))
+
+/*
  * x0 is both the first argument and the return-value register, and, as on
  * native arm64, it is the argument until the call returns: a tracer reads it
  * at the entry stop, and what it writes there is what the call gets.  orig_x0
@@ -69,6 +83,11 @@ struct uml_pt_regs {
 	 * the flexible floating-point register tail.
 	 */
 	unsigned long compat_tls[3][2];
+	/*
+	 * TPIDRURO of an AArch32 task, in bits 31:0, which the host reads and
+	 * never writes; zero for every other task.
+	 */
+	unsigned long tpidrro;
 	unsigned long fp[];
 };
 
@@ -80,10 +99,30 @@ struct uml_pt_regs {
 	/* AArch64 returns syscall results in x0, which is also argument 1. \
 	 * Restore it before re-executing SVC; unlike x86, rewinding the PC \
 	 * alone would retry with -ERESTART* as the first argument. \
+	 * AArch32 rewinds its 16-bit Thumb SVC by 2 bytes and its ARM SVC \
+	 * by 4 and, like arm64 Linux, leaves ITSTATE as the call left it. \
 	 */ \
 	UPT_X((regs), 0) = (regs)->orig_x0; \
-	UPT_IP(regs) -= 4; \
+	UPT_IP(regs) -= (UPT_AARCH32(regs) && \
+			 (UPT_PSTATE(regs) & UML_ARM64_PSTATE_T)) ? 2 : 4; \
 } while (0)
+
+/* Whether the undefined instruction at an AArch32 task's pc is one of the
+ * encodings which stand for a breakpoint to a debugger (aarch32.c). */
+extern int uml_arm64_aarch32_break(struct uml_pt_regs *regs);
+/* Whether abi.cp15_barrier lets an AArch32 task execute CP15 barriers. */
+extern int uml_arm64_cp15_barrier_enabled(void);
+
+/*
+ * What uml_arm64_aarch32_emulate() made of the undefined instruction at an
+ * AArch32 task's pc (armv8_deprecated.c): it is not one the kernel emulates
+ * here, so the task gets SIGILL; it was emulated and the pc is past it; or
+ * it raised a signal itself and left the pc at the instruction.
+ */
+#define UML_ARM64_A32_UNDEFINED 0
+#define UML_ARM64_A32_RETIRED 1
+#define UML_ARM64_A32_SIGNALLED 2
+extern int uml_arm64_aarch32_emulate(struct uml_pt_regs *regs);
 
 extern unsigned long host_fp_size;
 extern int arch_init_registers(int pid);

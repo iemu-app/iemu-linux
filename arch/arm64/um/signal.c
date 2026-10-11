@@ -149,7 +149,8 @@ static int restore_mcontext(struct pt_regs *regs,
 	error |= get_user(PT_REGS_SP(regs), &context->sp);
 	error |= get_user(PT_REGS_IP(regs), &context->pc);
 	error |= get_user(PT_REGS_PSTATE(regs), &context->pstate);
-	if (!error && !uml_arm64_valid_user_pstate(&PT_REGS_PSTATE(regs)))
+	if (!error && !uml_arm64_valid_user_pstate(current,
+						   &PT_REGS_PSTATE(regs)))
 		error = -EINVAL;
 	if (!error && uml_arm64_sme_vl)
 		error = uml_arm64_sme_restore_sigframe(regs, (void __user *)
@@ -170,6 +171,11 @@ int setup_signal_stack_si(unsigned long stack_top, struct ksignal *ksig,
 	unsigned long restorer;
 	int error = 0;
 
+#ifdef CONFIG_UML_ARM64_AARCH32
+	if (UPT_AARCH32(&regs->regs))
+		return uml_arm64_compat_setup_signal_stack(stack_top, ksig,
+							   regs, mask);
+#endif
 	if (uml_arm64_sme_vl) {
 		long size = uml_arm64_sme_sigframe_size();
 

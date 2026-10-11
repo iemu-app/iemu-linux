@@ -9,6 +9,7 @@
 #include <linux/mm.h>
 #include <linux/ctype.h>
 #include <linux/module.h>
+#include <linux/personality.h>
 #include <linux/panic_notifier.h>
 #include <linux/seq_file.h>
 #include <linux/string.h>
@@ -133,12 +134,47 @@ static void show_arm64_cpuinfo(struct seq_file *m, int cpu)
 	const unsigned long hwcaps[] = { ELF_HWCAP, ELF_HWCAP2 };
 	const unsigned long lpj = uml_arm64_timer_lpj();
 	unsigned int feature;
+#ifdef CONFIG_UML_ARM64_AARCH32
+	/* As arm64 Linux's c_show(), the format follows the reader's
+	 * personality, not its width: bionic sets PER_LINUX32 in every
+	 * 32-bit process, glibc and musl do not. */
+	bool compat = personality(current->personality) == PER_LINUX32;
+#endif
 
 	seq_printf(m, "processor\t: %d\n", cpu);
+#ifdef CONFIG_UML_ARM64_AARCH32
+	if (compat)
+		seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
+			   UML_ARM64_MIDR & 0xf, COMPAT_ELF_PLATFORM);
+#endif
 	seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
 		   lpj / (500000UL / HZ),
 		   lpj / (5000UL / HZ) % 100);
 	seq_puts(m, "Features\t:");
+#ifdef CONFIG_UML_ARM64_AARCH32
+	if (compat) {
+		for (feature = 0; feature < 32; feature++) {
+			const char *name;
+
+			if (!(uml_arm64_compat_hwcap & BIT(feature)))
+				continue;
+			name = uml_arm64_compat_hwcap_name(feature);
+			if (WARN_ON_ONCE(!name))
+				continue;
+			seq_printf(m, " %s", name);
+		}
+		for (feature = 0; feature < 32; feature++) {
+			const char *name;
+
+			if (!(uml_arm64_compat_hwcap2 & BIT(feature)))
+				continue;
+			name = uml_arm64_compat_hwcap2_name(feature);
+			if (WARN_ON_ONCE(!name))
+				continue;
+			seq_printf(m, " %s", name);
+		}
+	} else
+#endif
 	for (feature = 0; feature < ARRAY_SIZE(hwcaps) * BITS_PER_LONG;
 	     feature++) {
 		const char *name;

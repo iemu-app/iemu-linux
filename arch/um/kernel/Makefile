@@ -34,7 +34,7 @@ USER_OBJS := config.o
 
 include $(srctree)/arch/um/scripts/Makefile.rules
 
-targets := config.c config.tmp capflags.c hwcap_str.h
+targets := config.c config.tmp capflags.c hwcap_str.h compat_hwcap_str.h
 
 # Keep this transformation in POSIX awk.  GNU and BSD sed disagree on the
 # syntax of an appended line, which otherwise prevents UML from being built on
@@ -72,7 +72,19 @@ quiet_cmd_hwcap_str = GEN     $@
 $(obj)/hwcap_str.h: $(srctree)/arch/arm64/kernel/cpuinfo.c FORCE
 	$(call if_changed,hwcap_str)
 
-$(obj)/hwcaps_arm64.o: $(obj)/hwcap_str.h
+# The same for the AT_HWCAP and AT_HWCAP2 names of an AArch32 task, which
+# /proc/cpuinfo prints to a PER_LINUX32 reader.
+quiet_cmd_compat_hwcap_str = GEN     $@
+      cmd_compat_hwcap_str = awk 'index($$0, "define COMPAT_KERNEL_HWCAP(x)") == 2 { p = 1 } \
+		  p { print } p && $$0 == "};" && ++tables == 2 { exit }' $< > $@ && \
+		  grep -q '\[COMPAT_KERNEL_HWCAP(NEON)]' $@ && \
+		  grep -q 'compat_hwcap2_str\[]' $@ || \
+		  { rm -f $@; echo "$<: no compat hwcap tables" >&2; exit 1; }
+
+$(obj)/compat_hwcap_str.h: $(srctree)/arch/arm64/kernel/cpuinfo.c FORCE
+	$(call if_changed,compat_hwcap_str)
+
+$(obj)/hwcaps_arm64.o: $(obj)/hwcap_str.h $(obj)/compat_hwcap_str.h
 
 quiet_cmd_quote2 = QUOTE   $@
       cmd_quote2 = awk -v config='$(obj)/config.tmp' \

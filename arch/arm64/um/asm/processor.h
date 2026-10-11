@@ -76,6 +76,19 @@ static __always_inline void cpu_relax(void)
 
 #define task_pt_regs(task) (&(task)->thread.regs)
 
+#ifdef CONFIG_UML_ARM64_AARCH32
+/*
+ * An AArch32 task's address space, as arm64 Linux's: the last page of 4 GiB
+ * is not the task's, its stack ends at the kuser helpers' page, and its
+ * legacy mmap area starts a quarter of the way up.
+ */
+#define AARCH32_VECTORS_BASE		0xffff0000UL
+#define UML_COMPAT_TASK_SIZE		(0x100000000UL - PAGE_SIZE)
+#define UML_COMPAT_STACK_TOP		AARCH32_VECTORS_BASE
+#define UML_COMPAT_TASK_UNMAPPED_BASE \
+	PAGE_ALIGN(UML_COMPAT_TASK_SIZE / 4)
+#endif
+
 #include <asm/processor-generic.h>
 
 #endif
