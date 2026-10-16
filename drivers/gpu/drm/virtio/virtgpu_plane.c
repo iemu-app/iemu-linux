@@ -36,6 +36,14 @@
 static const uint32_t virtio_gpu_formats[] = {
 	DRM_FORMAT_HOST_XRGB8888,
 	DRM_FORMAT_HOST_ARGB8888,
+#ifdef CONFIG_DRM_VIRTIO_GPU_STANDARD_FORMATS
+	DRM_FORMAT_BGRX8888,
+	DRM_FORMAT_BGRA8888,
+	DRM_FORMAT_RGBX8888,
+	DRM_FORMAT_RGBA8888,
+	DRM_FORMAT_XBGR8888,
+	DRM_FORMAT_ABGR8888,
+#endif
 };
 
 static const uint32_t virtio_gpu_cursor_formats[] = {
@@ -59,6 +67,18 @@ uint32_t virtio_gpu_translate_format(uint32_t drm_fourcc)
 	case DRM_FORMAT_BGRA8888:
 		format = VIRTIO_GPU_FORMAT_A8R8G8B8_UNORM;
 		break;
+	case DRM_FORMAT_RGBX8888:
+		format = VIRTIO_GPU_FORMAT_X8B8G8R8_UNORM;
+		break;
+	case DRM_FORMAT_RGBA8888:
+		format = VIRTIO_GPU_FORMAT_A8B8G8R8_UNORM;
+		break;
+	case DRM_FORMAT_XBGR8888:
+		format = VIRTIO_GPU_FORMAT_R8G8B8X8_UNORM;
+		break;
+	case DRM_FORMAT_ABGR8888:
+		format = VIRTIO_GPU_FORMAT_R8G8B8A8_UNORM;
+		break;
 	default:
 		/*
 		 * This should not happen, we handle everything listed
@@ -69,6 +89,16 @@ uint32_t virtio_gpu_translate_format(uint32_t drm_fourcc)
 	}
 	WARN_ON(format == 0);
 	return format;
+}
+
+bool virtio_gpu_is_scanout_format(uint32_t drm_fourcc)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(virtio_gpu_formats); i++)
+		if (virtio_gpu_formats[i] == drm_fourcc)
+			return true;
+	return false;
 }
 
 static struct
