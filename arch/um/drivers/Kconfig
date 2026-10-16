@@ -177,6 +177,16 @@ config UML_VNC_INPUT
 	  inherited host descriptor. The Darwin VNC frontend uses this to pass
 	  remote client input into the guest Linux input subsystem.
 
+config UML_VNC_INPUT_TOUCHSCREEN
+	bool "Present the VNC pointer as a direct touchscreen only"
+	depends on UML_VNC_INPUT
+	help
+	  Advertise the absolute pointer as a pure direct touchscreen, with
+	  BTN_TOUCH, ABS_X and ABS_Y only, and discard the mouse buttons and
+	  wheel events a desktop guest uses. Android and its recovery must
+	  see a touchscreen rather than a hybrid tablet and mouse, so an
+	  Android guest kernel enables this. Desktop guests leave it off.
+
 config UML_RTC
 	bool "UML RTC driver"
 	depends on RTC_CLASS
