@@ -46,6 +46,15 @@ static void deliver_event(const struct uml_vnc_input_event *wire)
 	if (type == EV_SYN) {
 		input_sync(keyboard);
 		input_sync(pointer);
+	} else if (IS_ENABLED(CONFIG_UML_VNC_INPUT_TOUCHSCREEN) &&
+		   (type == EV_REL || (type == EV_KEY && code >= BTN_MISC))) {
+		/*
+		 * A touchscreen reports only contacts. Current frontends send
+		 * BTN_TOUCH; a primary click from an older one becomes a
+		 * contact, and other buttons and the wheel are discarded.
+		 */
+		if (type == EV_KEY && (code == BTN_TOUCH || code == BTN_LEFT))
+			input_event(pointer, EV_KEY, BTN_TOUCH, value);
 	} else if (type == EV_ABS || type == EV_REL ||
 		   (type == EV_KEY && code >= BTN_MISC)) {
 		input_event(pointer, type, code, value);
@@ -98,7 +107,8 @@ static void configure_keyboard(struct input_dev *device)
 
 static void configure_pointer(struct input_dev *device)
 {
-	device->name = "Darwin UML VNC Tablet";
+	device->name = IS_ENABLED(CONFIG_UML_VNC_INPUT_TOUCHSCREEN) ?
+		"Darwin UML Touchscreen" : "Darwin UML VNC Tablet";
 	device->phys = "uml/vnc/input1";
 	device->id.bustype = BUS_VIRTUAL;
 	/*
@@ -113,11 +123,17 @@ static void configure_pointer(struct input_dev *device)
 	 */
 	__set_bit(INPUT_PROP_DIRECT, device->propbit);
 	input_set_capability(device, EV_KEY, BTN_TOUCH);
-	input_set_capability(device, EV_KEY, BTN_LEFT);
-	input_set_capability(device, EV_KEY, BTN_MIDDLE);
-	input_set_capability(device, EV_KEY, BTN_RIGHT);
-	input_set_capability(device, EV_REL, REL_WHEEL);
-	input_set_capability(device, EV_REL, REL_HWHEEL);
+	/*
+	 * Android and its recovery enter pointer mode for a device that also
+	 * reports mouse buttons, so a touchscreen-only kernel offers none.
+	 */
+	if (!IS_ENABLED(CONFIG_UML_VNC_INPUT_TOUCHSCREEN)) {
+		input_set_capability(device, EV_KEY, BTN_LEFT);
+		input_set_capability(device, EV_KEY, BTN_MIDDLE);
+		input_set_capability(device, EV_KEY, BTN_RIGHT);
+		input_set_capability(device, EV_REL, REL_WHEEL);
+		input_set_capability(device, EV_REL, REL_HWHEEL);
+	}
 	input_set_abs_params(device, ABS_X, 0, 32767, 0, 0);
 	input_set_abs_params(device, ABS_Y, 0, 32767, 0, 0);
 }
@@ -166,8 +182,9 @@ static int __init vnc_input_init(void)
 	if (error)
 		pr_warn("uml_vnc_input: input cannot wake the guest: %d\n",
 			error);
-	pr_info("uml_vnc_input: registered keyboard and tablet at fd=%d\n",
-		input_fd);
+	pr_info("uml_vnc_input: registered keyboard and %s at fd=%d\n",
+		IS_ENABLED(CONFIG_UML_VNC_INPUT_TOUCHSCREEN) ?
+		"touchscreen" : "tablet", input_fd);
 	return 0;
 
 unregister_pointer:
