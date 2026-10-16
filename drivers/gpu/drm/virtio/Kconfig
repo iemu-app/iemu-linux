@@ -23,3 +23,16 @@ config DRM_VIRTIO_GPU_KMS
 	   required.
 
 	   If unsure, say Y.
+
+config DRM_VIRTIO_GPU_STANDARD_FORMATS
+	bool "Offer every 32-bit RGB byte order on the primary plane"
+	depends on DRM_VIRTIO_GPU_KMS && !CPU_BIG_ENDIAN
+	help
+	   The primary plane normally offers XRGB8888 and ARGB8888. Android's
+	   composer scans out its RGBA and RGBX buffers (ABGR8888 and
+	   XBGR8888) directly, and expects the standard 32-bit formats on the
+	   plane. Say Y to also offer BGRX8888, BGRA8888, RGBX8888, RGBA8888,
+	   XBGR8888 and ABGR8888, which the device translates to its own
+	   formats. XRGB8888 stays first.
+
+	   If unsure, say N.
