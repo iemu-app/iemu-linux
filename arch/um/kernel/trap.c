@@ -368,12 +368,10 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 		 * Kernel has pending updates from set_ptes that were not
 		 * flushed yet. Force the exact faulting Linux page into this
 		 * snapshot even when an interrupted outer walker already cleared
-		 * its pending range.
+		 * its pending range or a walk already marked its PTE applied.
 		 */
 #ifdef UML_HOST_DARWIN
-		unsigned long page = address & PAGE_MASK;
-
-		um_tlb_mark_sync(&init_mm, page, page + PAGE_SIZE);
+		um_tlb_force_kernel_page(address);
 #endif
 		err = um_tlb_sync(&init_mm);
 		if (err == -ENOMEM)
