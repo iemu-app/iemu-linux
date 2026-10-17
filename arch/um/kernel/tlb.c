@@ -130,6 +130,62 @@ static int kern_unmap(struct mm_id *mm_idp,
 }
 
 #ifdef UML_HOST_DARWIN
+/*
+ * A kernel PTE whose host mapping has been applied loses _PAGE_NEEDSYNC, and
+ * a kernel-range walk applies only PTEs that carry it.  A vmalloc purge
+ * flushes the whole span between the areas it frees, which mostly holds live
+ * mappings the host already has, and the walk leaves those alone.  The bit is
+ * cleared only while the PTE still holds the applied value: a writer that
+ * changed it meanwhile has set the bit again, as set_pte() and pte_clear()
+ * always do, and the flush that writer publishes applies the new value.  User
+ * PTEs keep the bit; their walk does not read it.
+ */
+static void darwin_init_mm_pte_applied(pte_t *pte, pte_t applied)
+{
+	unsigned long value = pte_val(applied);
+
+	if (value & _PAGE_NEEDSYNC)
+		(void)try_cmpxchg(&pte_val(*pte), &value,
+				  value & ~_PAGE_NEEDSYNC);
+}
+
+/*
+ * The exact repair of a kernel-address fault applies the faulting page even
+ * when its PTE says the host already has it.
+ */
+void um_tlb_force_kernel_page(unsigned long page)
+{
+	unsigned long value;
+	pgd_t *pgd;
+	p4d_t *p4d;
+	pud_t *pud;
+	pmd_t *pmd;
+	pte_t *pte;
+
+	page &= PAGE_MASK;
+	pgd = pgd_offset_k(page);
+	if (pgd_none(*pgd))
+		goto mark;
+	p4d = p4d_offset(pgd, page);
+	if (p4d_none(*p4d))
+		goto mark;
+	pud = pud_offset(p4d, page);
+	if (pud_none(*pud))
+		goto mark;
+	pmd = pmd_offset(pud, page);
+	if (pmd_none(*pmd))
+		goto mark;
+	pte = pte_offset_kernel(pmd, page);
+	value = READ_ONCE(pte_val(*pte));
+	while (!(value & _PAGE_NEEDSYNC) &&
+	       !try_cmpxchg(&pte_val(*pte), &value, value | _PAGE_NEEDSYNC))
+		;
+mark:
+	um_tlb_mark_sync(&init_mm, page, page + PAGE_SIZE);
+}
+#endif
+
+#ifdef UML_HOST_DARWIN
 #define DARWIN_HOST_PAGE_SIZE	(16UL * 1024)
 
 static_assert(PAGE_SIZE == 4096);
@@ -208,6 +264,62 @@ static bool darwin_init_mm_slot_congruent(const pte_t *snapshots, int *fd_out,
 	return true;
 }
 
+static int darwin_apply_init_mm_slot(struct vm_ops *ops, unsigned long addr,
+				     const pte_t *snapshots)
+{
+	unsigned int index;
+	__u64 offset;
+	int prot;
+	int ret;
+	int fd;
+
+	/* A congruent slot needs no shadow: map it as one shared host page.
+	 * The host publishes the dirty quarters of a shadow it replaces, and
+	 * stores that reach that shadow meanwhile wait for the shared page.
+	 * Kernel aliases stay data-only, as the shadows they replace were.
+	 */
+	if (darwin_init_mm_slot_congruent(snapshots, &fd, &offset, &prot))
+		return os_map_memory((void *)addr, fd, offset,
+				     DARWIN_HOST_PAGE_SIZE, 1,
+				     prot & UM_PROT_WRITE, 0);
+	for (index = 0; index < 4; ++index)
+		if (pte_present(snapshots[index]))
+			break;
+	if (index == 4)
+		return ops->unmap(ops->mm_idp, addr, DARWIN_HOST_PAGE_SIZE);
+
+	/* Flush every dirty quarter in the existing 16 KiB shadow before a newly
+	 * present quarter is loaded from the same backing. This call never removes
+	 * a mapping; an error leaves the whole slot unapplied for retry.
+	 */
+	ret = os_drop_memory((void *)addr, DARWIN_HOST_PAGE_SIZE);
+	if (ret)
+		return ret;
+
+	/* Install every present quarter before removing any absent one. A kernel
+	 * thread can execute from this slot while the logical update is applied;
+	 * keeping at least one intended mapping live prevents a transient 16 KiB
+	 * host hole during moves between quarters.
+	 */
+	for (index = 0; index < 4; ++index) {
+		if (!pte_present(snapshots[index]))
+			continue;
+		ret = darwin_map_init_mm_pte(ops, addr + index * PAGE_SIZE,
+					      snapshots[index]);
+		if (ret)
+			return ret;
+	}
+	for (index = 0; index < 4; ++index) {
+		if (pte_present(snapshots[index]))
+			continue;
+		ret = ops->unmap(ops->mm_idp, addr + index * PAGE_SIZE,
+				 PAGE_SIZE);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 static noinline int update_init_mm_pte_slot(pmd_t *pmd,
 					     unsigned long addr,
 					     struct vm_ops *ops)
@@ -216,10 +328,7 @@ static noinline int update_init_mm_pte_slot(pmd_t *pmd,
 	pte_t *pte;
 	spinlock_t *ptl;
 	unsigned int index;
-	__u64 offset;
-	int prot;
 	int ret;
-	int fd;
 
 	if (WARN_ON_ONCE(ops->mm != &init_mm ||
 			 (addr & (DARWIN_HOST_PAGE_SIZE - 1))))
@@ -241,51 +350,18 @@ static noinline int update_init_mm_pte_slot(pmd_t *pmd,
 		snapshots[index] = ptep_get(pte + index);
 	spin_unlock(ptl);
 
-	/* A congruent slot needs no shadow: map it as one shared host page.
-	 * The host publishes the dirty quarters of a shadow it replaces, and
-	 * stores that reach that shadow meanwhile wait for the shared page.
-	 * Kernel aliases stay data-only, as the shadows they replace were.
-	 */
-	if (darwin_init_mm_slot_congruent(snapshots, &fd, &offset, &prot))
-		return os_map_memory((void *)addr, fd, offset,
-				     DARWIN_HOST_PAGE_SIZE, 1,
-				     prot & UM_PROT_WRITE, 0);
+	/* The host already has a slot none of whose quarters changed. */
 	for (index = 0; index < ARRAY_SIZE(snapshots); ++index)
-		if (pte_present(snapshots[index]))
+		if (pte_needsync(snapshots[index]))
 			break;
 	if (index == ARRAY_SIZE(snapshots))
-		return ops->unmap(ops->mm_idp, addr, DARWIN_HOST_PAGE_SIZE);
-
-	/* Flush every dirty quarter in the existing 16 KiB shadow before a newly
-	 * present quarter is loaded from the same backing. This call never removes
-	 * a mapping; an error leaves the whole slot unapplied for retry.
-	 */
-	ret = os_drop_memory((void *)addr, DARWIN_HOST_PAGE_SIZE);
-	if (ret)
-		return ret;
-
-	/* Install every present quarter before removing any absent one. A kernel
-	 * thread can execute from this slot while the logical update is applied;
-	 * keeping at least one intended mapping live prevents a transient 16 KiB
-	 * host hole during moves between quarters.
-	 */
-	for (index = 0; index < ARRAY_SIZE(snapshots); ++index) {
-		if (!pte_present(snapshots[index]))
-			continue;
-		ret = darwin_map_init_mm_pte(ops, addr + index * PAGE_SIZE,
-					      snapshots[index]);
-		if (ret)
-			return ret;
-	}
-	for (index = 0; index < ARRAY_SIZE(snapshots); ++index) {
-		if (pte_present(snapshots[index]))
-			continue;
-		ret = ops->unmap(ops->mm_idp, addr + index * PAGE_SIZE,
-				 PAGE_SIZE);
-		if (ret)
-			return ret;
-	}
-	return 0;
+		return 0;
+	ret = darwin_apply_init_mm_slot(ops, addr, snapshots);
+	if (!ret)
+		for (index = 0; index < ARRAY_SIZE(snapshots); ++index)
+			darwin_init_mm_pte_applied(pte + index,
+						   snapshots[index]);
+	return ret;
 }
 
 /*
@@ -420,9 +496,11 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 		 * UML's original shadow-TLB walker was uniprocessor-only.  Clearing
 		 * _PAGE_NEEDSYNC after an unlocked host mapping operation can race a
 		 * concurrent zap: the stale write resurrects a PTE after its rmap was
-		 * removed.  Snapshot under the regular page-table lock and leave the
-		 * Linux PTE untouched.  Darwin consumes the separately locked per-mm
+		 * removed.  Snapshot under the regular page-table lock and leave a
+		 * user PTE untouched.  Darwin consumes the separately locked per-mm
 		 * pending range, so it does not need this bit as a completion marker.
+		 * A kernel PTE, which nothing zaps, loses the bit by compare and
+		 * exchange once applied (darwin_init_mm_pte_applied()).
 		 */
 		/*
 		 * The PMD can change while the walk holds only mmap_read_lock().
@@ -453,6 +531,9 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 #endif
 #ifndef UML_HOST_DARWIN
 		if (!pte_needsync(pteval))
+			continue;
+#else
+		if (ops->mm == &init_mm && !pte_needsync(pteval))
 			continue;
 #endif
 
@@ -498,6 +579,10 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 			ret = ops->unmap(ops->mm_idp, addr, PAGE_SIZE);
 
 #ifdef UML_HOST_DARWIN
+		/* init_mm's page tables are never freed, so its PTE pointer
+		 * outlives the lock. */
+		if (!ret && ops->mm == &init_mm)
+			darwin_init_mm_pte_applied(pte, pteval);
 		if (!ret && ops->budget != 0 && --ops->budget == 0) {
 			ops->resume = addr + PAGE_SIZE;
 			ret = UML_TLB_SYNC_BATCH_FULL;
@@ -524,7 +609,7 @@ static inline int update_pmd_range(pud_t *pud, unsigned long addr,
 		if (!pmd_present(*pmd)) {
 			if (pmd_needsync(*pmd)) {
 #ifdef UML_HOST_DARWIN
-				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				/* Darwin keeps this _PAGE_NEEDSYNC, so a
 				 * cleared kernel entry would re-unmap this
 				 * whole span on every covering walk.  Nothing
 				 * frees a vmalloc page table, so no init_mm
@@ -560,7 +645,7 @@ static inline int update_pud_range(p4d_t *p4d, unsigned long addr,
 		if (!pud_present(*pud)) {
 			if (pud_needsync(*pud)) {
 #ifdef UML_HOST_DARWIN
-				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				/* Darwin keeps this _PAGE_NEEDSYNC, so a
 				 * cleared kernel entry would re-unmap this
 				 * whole span on every covering walk.  Nothing
 				 * frees a vmalloc page table, so no init_mm
@@ -595,7 +680,7 @@ static inline int update_p4d_range(pgd_t *pgd, unsigned long addr,
 		if (!p4d_present(*p4d)) {
 			if (p4d_needsync(*p4d)) {
 #ifdef UML_HOST_DARWIN
-				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				/* Darwin keeps this _PAGE_NEEDSYNC, so a
 				 * cleared kernel entry would re-unmap this
 				 * whole span on every covering walk.  Nothing
 				 * frees a vmalloc page table, so no init_mm
@@ -629,7 +714,7 @@ static int update_mm_range(struct mm_struct *mm, struct vm_ops *ops,
 		if (!pgd_present(*pgd)) {
 			if (pgd_needsync(*pgd)) {
 #ifdef UML_HOST_DARWIN
-				/* Darwin never clears _PAGE_NEEDSYNC, so a
+				/* Darwin keeps this _PAGE_NEEDSYNC, so a
 				 * cleared kernel entry would re-unmap this
 				 * whole span on every covering walk.  Nothing
 				 * frees a vmalloc page table, so no init_mm

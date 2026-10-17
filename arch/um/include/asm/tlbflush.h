@@ -34,6 +34,7 @@ extern int um_tlb_sync(struct mm_struct *mm);
 
 #ifdef UML_HOST_DARWIN
 extern void um_tlb_sync_kernel_range(unsigned long start, unsigned long end);
+extern void um_tlb_force_kernel_page(unsigned long page);
 extern bool um_tlb_sync_pending(struct mm_struct *mm);
 extern int um_tlb_sync_locked(struct mm_struct *mm, unsigned long start,
 			      unsigned long end);
