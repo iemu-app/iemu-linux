@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <errno.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <string.h>
@@ -20,11 +21,15 @@ struct watched_fd {
 	int fd;
 	int events;
 	void *data;
+	/* Darwin's O_ASYNC: readiness also ends CPU0's idle wait. */
+	int notify;
 };
 
 static struct watched_fd watched[DARWIN_MAX_EVENTS];
 static struct watched_fd triggered[DARWIN_MAX_EVENTS];
 static int watched_count;
+/* Orders the registry against callers that hold no kernel IRQ lock. */
+static pthread_mutex_t watched_lock = PTHREAD_MUTEX_INITIALIZER;
 static int notification_kqueue = -1;
 static int dispatch_kqueue = -1;
 static pthread_mutex_t idle_waiter_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -110,22 +115,100 @@ static int update_filter(int queue, int fd, short filter, int add, void *data)
 	return kevent(queue, &change, 1, NULL, 0, NULL) < 0 ? -errno : 0;
 }
 
-static int update_registration(int fd, int events, void *data)
+/* The dispatch queue keeps every registered edge, so nothing that arrives
+ * while a descriptor's notification is off is lost: CPU0 dispatches it at
+ * its next poll.  Only the notification queue follows `notify'.
+ */
+static int update_registration(int fd, int events, void *data, int notify)
 {
 	int queues[] = { dispatch_kqueue, notification_kqueue };
 	unsigned int index;
 	int error;
 
 	for (index = 0; index < sizeof(queues) / sizeof(queues[0]); index++) {
+		int wanted = queues[index] == dispatch_kqueue || notify ?
+			events : 0;
+
 		error = update_filter(queues[index], fd, EVFILT_READ,
-				      events & DARWIN_EVENT_READ, data);
+				      wanted & DARWIN_EVENT_READ, data);
 		if (error == 0)
 			error = update_filter(queues[index], fd, EVFILT_WRITE,
-					      events & DARWIN_EVENT_WRITE, data);
+					      wanted & DARWIN_EVENT_WRITE, data);
 		if (error < 0)
 			return error;
 	}
 	return 0;
+}
+
+/*
+ * Linux UML asks for SIGIO with O_ASYNC, and a system suspend clears it on
+ * every descriptor that is not a wake source, so that only a wake source
+ * interrupts the suspended CPU's sleep.  Darwin's SIGIO is the notification
+ * thread, so a descriptor's O_ASYNC is its registration on that thread's
+ * queue.  Clearing it removes the registration; setting it adds it back
+ * with the descriptor's current events, and an edge that is already ready
+ * then notifies at once.  A descriptor that has no registration yet gets
+ * one with notification on, as the IRQ core sets O_ASYNC before registering.
+ */
+int darwin_irq_set_notification(int fd, int notify)
+{
+	int index;
+	int error = 0;
+
+	pthread_mutex_lock(&watched_lock);
+	for (index = 0; index < watched_count; index++) {
+		struct watched_fd *entry = &watched[index];
+
+		if (entry->fd != fd)
+			continue;
+		if (entry->notify != notify) {
+			error = update_filter(notification_kqueue, fd,
+					      EVFILT_READ,
+					      notify ? entry->events &
+						DARWIN_EVENT_READ : 0,
+					      entry->data);
+			if (error == 0)
+				error = update_filter(notification_kqueue, fd,
+						      EVFILT_WRITE,
+						      notify ? entry->events &
+							DARWIN_EVENT_WRITE : 0,
+						      entry->data);
+		}
+		if (error == 0)
+			entry->notify = notify;
+		break;
+	}
+	pthread_mutex_unlock(&watched_lock);
+	return error;
+}
+
+/*
+ * True when a descriptor that still notifies, which during a system suspend
+ * means a wake source, has input waiting.  This is a level check: an idle
+ * sleep that ended for anything else, such as a host signal or an edge the
+ * notification thread collected before the suspend cleared its descriptor,
+ * finds nothing here.
+ */
+int os_irq_wake_pending(void)
+{
+	int index;
+	int pending = 0;
+
+	pthread_mutex_lock(&watched_lock);
+	for (index = 0; index < watched_count && !pending; index++) {
+		struct pollfd descriptor = {
+			.fd = watched[index].fd,
+			.events = POLLIN,
+		};
+
+		if (!watched[index].notify ||
+		    !(watched[index].events & DARWIN_EVENT_READ))
+			continue;
+		pending = poll(&descriptor, 1, 0) > 0 &&
+			(descriptor.revents & (POLLIN | POLLHUP | POLLERR));
+	}
+	pthread_mutex_unlock(&watched_lock);
+	return pending;
 }
 
 void darwin_irq_idle_begin(sigset_t *previous_mask)
@@ -204,10 +287,13 @@ int os_setup_epoll(void)
 		return error;
 	}
 	/* Preserve registrations made before the common IRQ layer starts. */
+	pthread_mutex_lock(&watched_lock);
 	for (index = 0; index < watched_count; index++) {
 		error = update_registration(watched[index].fd,
-					    watched[index].events, watched[index].data);
+					    watched[index].events, watched[index].data,
+					    watched[index].notify);
 		if (error < 0) {
+			pthread_mutex_unlock(&watched_lock);
 			close(dispatch_kqueue);
 			dispatch_kqueue = -1;
 			close(notification_kqueue);
@@ -215,6 +301,7 @@ int os_setup_epoll(void)
 			return error;
 		}
 	}
+	pthread_mutex_unlock(&watched_lock);
 	pthread_mutex_lock(&idle_waiter_lock);
 	notification_stopping = 0;
 	pthread_mutex_unlock(&idle_waiter_lock);
@@ -255,61 +342,74 @@ int os_waiting_for_events_epoll(void)
 	return count;
 }
 
-int os_add_epoll_fd(int events, int fd, void *data)
-{
-	int result = os_mod_epoll_fd(events, fd, data);
-
-	if (result != -ENOENT)
-		return result;
-	if (watched_count >= DARWIN_MAX_EVENTS)
-		return -ENOSPC;
-	result = update_registration(fd, events, data);
-	if (result < 0) {
-		(void)update_registration(fd, 0, NULL);
-		return result;
-	}
-	watched[watched_count++] = (struct watched_fd) {
-		.fd = fd, .events = events, .data = data,
-	};
-	return 0;
-}
-
-int os_mod_epoll_fd(int events, int fd, void *data)
+static int modify_watched(int events, int fd, void *data)
 {
 	int index;
 
 	for (index = 0; index < watched_count; index++) {
-		if (watched[index].fd == fd) {
-			int result = update_registration(fd, events, data);
+		struct watched_fd *entry = &watched[index];
+
+		if (entry->fd == fd) {
+			int result = update_registration(fd, events, data,
+							 entry->notify);
 
 			if (result < 0) {
-				(void)update_registration(fd, watched[index].events,
-							  watched[index].data);
+				(void)update_registration(fd, entry->events,
+							  entry->data,
+							  entry->notify);
 				return result;
 			}
-			watched[index].events = events;
-			watched[index].data = data;
+			entry->events = events;
+			entry->data = data;
 			return 0;
 		}
 	}
 	return -ENOENT;
+}
+
+int os_add_epoll_fd(int events, int fd, void *data)
+{
+	int result;
+
+	pthread_mutex_lock(&watched_lock);
+	result = modify_watched(events, fd, data);
+	if (result != -ENOENT)
+		goto out;
+	result = -ENOSPC;
+	if (watched_count >= DARWIN_MAX_EVENTS)
+		goto out;
+	result = update_registration(fd, events, data, 1);
+	if (result < 0) {
+		(void)update_registration(fd, 0, NULL, 0);
+		goto out;
+	}
+	watched[watched_count++] = (struct watched_fd) {
+		.fd = fd, .events = events, .data = data, .notify = 1,
+	};
+out:
+	pthread_mutex_unlock(&watched_lock);
+	return result;
 }
 
 int os_del_epoll_fd(int fd)
 {
 	int index;
+	int result = -ENOENT;
 
+	pthread_mutex_lock(&watched_lock);
 	for (index = 0; index < watched_count; index++) {
 		if (watched[index].fd == fd) {
-			(void)update_registration(fd, 0, NULL);
+			(void)update_registration(fd, 0, NULL, 0);
 			memmove(&watched[index], &watched[index + 1],
 				(size_t)(watched_count - index - 1) *
 					sizeof(watched[0]));
 			watched_count--;
-			return 0;
+			result = 0;
+			break;
 		}
 	}
-	return -ENOENT;
+	pthread_mutex_unlock(&watched_lock);
+	return result;
 }
 
 void os_set_ioignore(void)
@@ -322,7 +422,9 @@ void os_close_epoll_fd(void)
 	struct kevent stop_event;
 	int error;
 
+	pthread_mutex_lock(&watched_lock);
 	watched_count = 0;
+	pthread_mutex_unlock(&watched_lock);
 	if (notification_worker_joinable) {
 		pthread_mutex_lock(&idle_waiter_lock);
 		notification_stopping = 1;

@@ -734,6 +734,22 @@ void uml_pm_wake(void)
 }
 
 #ifdef CONFIG_PM_SLEEP
+/*
+ * Whether the suspend has to end: a wakeup is pending, the host woke a
+ * suspend it asked for before that suspend began, or, on Darwin, a wake
+ * source has input.
+ */
+static bool um_suspend_woken(void)
+{
+	if (um_suspend_wake_requested() || pm_wakeup_pending())
+		return true;
+#ifdef UML_HOST_DARWIN
+	return os_irq_wake_pending();
+#else
+	return false;
+#endif
+}
+
 static int um_suspend_valid(suspend_state_t state)
 {
 	return state == PM_SUSPEND_MEM;
@@ -758,7 +774,19 @@ static int um_suspend_enter(suspend_state_t state)
 	 * up on something we actually want to wake up on. All
 	 * timing has also been suspended.
 	 */
-	um_idle_sleep();
+#ifdef UML_HOST_DARWIN
+	/*
+	 * A Darwin idle sleep also ends for host signals and for edges the
+	 * IRQ notification thread collected before the suspend.  As
+	 * suspend-to-idle does, sleep until a wake source has input, which
+	 * also covers one that arrived before this point.
+	 */
+	while (!um_suspend_woken())
+		um_idle_sleep();
+#else
+	if (!um_suspend_woken())
+		um_idle_sleep();
+#endif
 	return 0;
 }
 

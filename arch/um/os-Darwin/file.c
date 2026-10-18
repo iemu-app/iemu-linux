@@ -289,22 +289,27 @@ int os_set_fd_async(int fd)
 
 	if (flags < 0)
 		return -errno;
-	/* The Darwin IRQ backend polls its descriptor registry from the timer
-	 * boundary.  F_SETOWN/O_ASYNC is both unnecessary and rejected by some
-	 * terminal and pipe descriptors on macOS.
+	/* F_SETOWN/O_ASYNC is rejected by some terminal and pipe descriptors on
+	 * macOS.  The Darwin IRQ backend's notification thread stands in for
+	 * SIGIO instead; see darwin_irq_set_notification().
 	 */
-	return darwin_uml_fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0 ?
-		-errno : 0;
+	if (darwin_uml_fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+		return -errno;
+	return darwin_irq_set_notification(fd, 1);
 }
 
+/*
+ * A suspend only stops a descriptor's notifications: the descriptor stays
+ * nonblocking, as os_set_fd_async() left it.  Its readers drain it until it
+ * would block, and some still read it while interrupts are suspended: a
+ * vhost-user reply wait serves its backend's requests, and the irq_work that
+ * delivers what a reply wait recorded drains the request socket again.  A
+ * blocking descriptor would hold that CPU in the host's recvmsg() for as long
+ * as the backend kept sending.
+ */
 int os_clear_fd_async(int fd)
 {
-	int flags = darwin_uml_fcntl(fd, F_GETFL, 0);
-
-	if (flags < 0)
-		return -errno;
-	return darwin_uml_fcntl(fd, F_SETFL, flags & ~O_NONBLOCK) < 0 ?
-		-errno : 0;
+	return darwin_irq_set_notification(fd, 0);
 }
 
 int os_set_fd_block(int fd, int blocking)
