@@ -598,6 +598,7 @@ static ssize_t __send_to_port(struct port *port, struct scatterlist *sg,
 			      void *data, bool nonblock)
 {
 	struct virtqueue *out_vq;
+	struct port_buffer *used;
 	int err;
 	unsigned long flags;
 	unsigned int len;
@@ -633,9 +634,17 @@ static ssize_t __send_to_port(struct port *port, struct scatterlist *sg,
 	 * we need to kmalloc a GFP_ATOMIC buffer each time the
 	 * console driver writes something out.
 	 */
-	while (!virtqueue_get_buf(out_vq, &len)
+	while (!(used = virtqueue_get_buf(out_vq, &len))
 		&& !virtqueue_is_broken(out_vq))
 		cpu_relax();
+	/*
+	 * Only put_chars() waits here. Like every buffer on an output
+	 * queue, the one the wait takes back is a port buffer, and one the
+	 * host has not used when the queue broke stays queued for
+	 * remove_vqs() to free.
+	 */
+	if (used)
+		free_buf(used, false);
 done:
 	spin_unlock_irqrestore(&port->outvq_lock, flags);
 
@@ -1108,20 +1117,37 @@ static ssize_t put_chars(u32 vtermno, const u8 *buf, size_t count)
 {
 	struct port *port;
 	struct scatterlist sg[1];
-	void *data;
-	int ret;
+	struct port_buffer *pbuf;
+	ssize_t ret;
 
 	port = find_port_by_vtermno(vtermno);
 	if (!port)
 		return -EPIPE;
+	if (!count)
+		return 0;
 
-	data = kmemdup(buf, count, GFP_ATOMIC);
-	if (!data)
+	/*
+	 * The output is queued as a port buffer, as every buffer on an
+	 * output queue is, because whoever takes it back frees it as one:
+	 * __send_to_port() once the host has used it, or remove_vqs() if
+	 * the queue broke first.
+	 */
+	pbuf = kzalloc(sizeof(*pbuf), GFP_ATOMIC);
+	if (!pbuf)
 		return -ENOMEM;
+	pbuf->buf = kmemdup(buf, count, GFP_ATOMIC);
+	if (!pbuf->buf) {
+		kfree(pbuf);
+		return -ENOMEM;
+	}
+	pbuf->size = count;
+	pbuf->len = count;
 
-	sg_init_one(sg, data, count);
-	ret = __send_to_port(port, sg, 1, count, data, false);
-	kfree(data);
+	sg_init_one(sg, pbuf->buf, count);
+	ret = __send_to_port(port, sg, 1, count, pbuf, false);
+	/* Nothing was queued. */
+	if (!ret)
+		free_buf(pbuf, false);
 	return ret;
 }
 
