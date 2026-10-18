@@ -8,6 +8,7 @@
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/byteorder/generic.h>
 
@@ -78,6 +79,9 @@ static irqreturn_t vnc_input_interrupt(int irq, void *data)
 		for (index = 0; index < bytes / sizeof(events[0]); ++index)
 			deliver_event(&events[index]);
 	}
+	/* Input that arrives while a suspend is under way ends it. */
+	if (handled)
+		pm_system_wakeup();
 	return handled ? IRQ_HANDLED : IRQ_NONE;
 }
 
@@ -154,6 +158,14 @@ static int __init vnc_input_init(void)
 		error = input_irq;
 		goto unregister_pointer;
 	}
+	/*
+	 * The host's keyboard and screen are the guest's own, so their input
+	 * wakes a suspended guest as a laptop's keyboard does.
+	 */
+	error = irq_set_irq_wake(input_irq, 1);
+	if (error)
+		pr_warn("uml_vnc_input: input cannot wake the guest: %d\n",
+			error);
 	pr_info("uml_vnc_input: registered keyboard and tablet at fd=%d\n",
 		input_fd);
 	return 0;
