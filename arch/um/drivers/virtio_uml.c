@@ -70,6 +70,9 @@ struct virtio_uml_device {
 	u8 has_shmem_region:1;
 	u8 req_fd_gone:1;
 
+	/* Set once the backend has gone; it is never cleared. */
+	bool backend_gone;
+
 	/* Recorded under req_lock, taken and cleared by vu_req_interrupt() */
 	bool config_changed_irq;
 	uint64_t vq_irq_vq_map;
@@ -129,10 +132,11 @@ static int full_read(int fd, void *buf, int len, bool abortable)
 		}
 	} while (len && (rc > 0 || rc == -EINTR || (!abortable && rc == -EAGAIN)));
 
+	/* A peer that closed its end, or has gone, has disconnected. */
+	if (rc == 0 || (rc < 0 && os_error_is_disconnect(rc)))
+		return -ECONNRESET;
 	if (rc < 0)
 		return rc;
-	if (rc == 0)
-		return -ECONNRESET;
 	return 0;
 }
 
@@ -180,6 +184,8 @@ static void vhost_user_check_reset(struct virtio_uml_device *vu_dev,
 
 	if (rc != -ECONNRESET)
 		return;
+
+	WRITE_ONCE(vu_dev->backend_gone, true);
 
 	if (!vu_dev->registered)
 		return;
@@ -376,8 +382,14 @@ static int vhost_user_send(struct virtio_uml_device *vu_dev,
 
 	raw_spin_lock_irqsave(&vu_dev->sock_lock, flags);
 	rc = full_sendmsg_fds(vu_dev->sock, msg, size, fds, num_fds);
-	if (rc < 0)
+	if (rc < 0) {
+		/* Sending to a backend that has gone is how its loss shows. */
+		if (os_error_is_disconnect(rc)) {
+			rc = -ECONNRESET;
+			vhost_user_check_reset(vu_dev, rc);
+		}
 		goto out;
+	}
 
 	if (request_ack) {
 		uint64_t status;
@@ -1250,13 +1262,26 @@ static void vu_del_vqs(struct virtio_device *vdev)
 	struct virtio_uml_device *vu_dev = to_virtio_uml_device(vdev);
 	struct virtqueue *vq, *n;
 	u64 features;
+	int rc;
 
+	/*
+	 * Disabling the rings, and the round trip after it, stop a live backend
+	 * from using them before they are freed. A backend that has gone uses
+	 * nothing and can be told nothing, so losing it is no error here.
+	 */
 	/* Note: reverse order as a workaround to a decoding bug in snabb */
-	list_for_each_entry_reverse(vq, &vdev->vqs, list)
-		WARN_ON(vhost_user_set_vring_enable(vu_dev, vq->index, false));
+	list_for_each_entry_reverse(vq, &vdev->vqs, list) {
+		if (READ_ONCE(vu_dev->backend_gone))
+			break;
+		rc = vhost_user_set_vring_enable(vu_dev, vq->index, false);
+		WARN_ON(rc && !READ_ONCE(vu_dev->backend_gone));
+	}
 
 	/* Ensure previous messages have been processed */
-	WARN_ON(vhost_user_get_features(vu_dev, &features));
+	if (!READ_ONCE(vu_dev->backend_gone)) {
+		rc = vhost_user_get_features(vu_dev, &features);
+		WARN_ON(rc && !READ_ONCE(vu_dev->backend_gone));
+	}
 
 	list_for_each_entry_safe(vq, n, &vdev->vqs, list)
 		vu_del_vq(vq);

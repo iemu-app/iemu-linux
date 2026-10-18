@@ -209,6 +209,12 @@ int os_error_is_would_block(int error)
 	return error == -EAGAIN || error == -EWOULDBLOCK;
 }
 
+/* Whether a socket's error means its peer has gone, in host errno values. */
+int os_error_is_disconnect(int error)
+{
+	return error == -EPIPE || error == -ECONNRESET || error == -ENOTCONN;
+}
+
 int os_pread_file(int fd, void *buffer, int length,
 		  unsigned long long offset)
 {
