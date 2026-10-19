@@ -51,6 +51,17 @@ config MMU
 	bool
 	default y
 
+config DMI
+	bool "SMBIOS tables that describe the virtual machine"
+	default y
+	select DMI_SCAN_MACHINE_NON_EFI_FALLBACK
+	help
+	  Write the SMBIOS (DMI) tables firmware writes on other machines,
+	  describing this virtual machine, so that /sys/class/dmi/id,
+	  /sys/firmware/dmi and dmidecode report its identity. Without them,
+	  programs that want it scan /dev/mem's legacy BIOS window, which in
+	  User-Mode Linux holds the kernel image.
+
 config UML_DMA_EMULATION
 	bool
 
