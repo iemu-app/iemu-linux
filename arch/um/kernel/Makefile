@@ -24,6 +24,7 @@ obj-$(CONFIG_UML_ARM64) += hwcaps_arm64.o
 obj-$(CONFIG_UML_X86) += capflags.o
 
 obj-$(CONFIG_BLK_DEV_INITRD) += initrd.o
+obj-$(CONFIG_DMI) += dmi.o
 obj-$(CONFIG_GPROF)	+= gprof_syms.o
 obj-$(CONFIG_OF) += dtb.o
 obj-$(CONFIG_EARLY_PRINTK) += early_printk.o
