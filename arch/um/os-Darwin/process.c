@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <errno.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -104,4 +105,9 @@ void init_new_thread_signals(void)
 
 void os_set_pdeathsig(void)
 {
+}
+
+void os_set_thread_name(const char *name)
+{
+	(void)pthread_setname_np(name);
 }

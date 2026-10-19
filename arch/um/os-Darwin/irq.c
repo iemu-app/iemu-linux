@@ -51,6 +51,7 @@ static void *notification_thread(void *unused)
 	sigset_t blocked;
 
 	(void)unused;
+	os_set_thread_name("uml-irq-notify");
 	/* This helper is created before Darwin switches UML to cooperative
 	 * timers.  Never let the process-wide ITIMER_REAL select it as the
 	 * recipient: the guest clock must run on the UML kernel/idle thread.
