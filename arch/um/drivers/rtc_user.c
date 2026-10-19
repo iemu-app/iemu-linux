@@ -36,6 +36,7 @@ static void *uml_rtc_alarm_thread(void *unused)
 	sigset_t blocked;
 
 	(void)unused;
+	os_set_thread_name("uml-rtc-alarm");
 	/* The process-wide UML tick must never be delivered to this helper. */
 	sigemptyset(&blocked);
 	sigaddset(&blocked, SIGALRM);

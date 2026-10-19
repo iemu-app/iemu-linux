@@ -229,6 +229,8 @@ extern int os_drop_memory(void *addr, int length);
 extern int can_drop_memory(void);
 
 void os_set_pdeathsig(void);
+/* Names the calling host thread, for host tools and crash reports. */
+void os_set_thread_name(const char *name);
 
 int os_futex_wait(void *uaddr, unsigned int val);
 int os_futex_wake(void *uaddr);
