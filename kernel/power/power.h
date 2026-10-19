@@ -277,9 +277,10 @@ static inline int suspend_freeze_processes(void)
 {
 	int error;
 
-	error = freeze_processes();
+	/* enter_state() discarded earlier wakeups when the suspend began. */
+	error = __freeze_processes(false);
 	/*
-	 * freeze_processes() automatically thaws every task if freezing
+	 * __freeze_processes() automatically thaws every task if freezing
 	 * fails. So we need not do anything extra upon error.
 	 */
 	if (error)
