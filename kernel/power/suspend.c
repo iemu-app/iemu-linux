@@ -584,6 +584,14 @@ static int enter_state(suspend_state_t state)
 	if (!mutex_trylock(&system_transition_mutex))
 		return -EBUSY;
 
+	/*
+	 * Wakeups signaled before the suspend began do not concern it.  One
+	 * signaled from here on aborts it, including one signaled while file
+	 * systems are synced or notifiers prepare for it: freezing tasks for
+	 * the suspend keeps it.
+	 */
+	pm_wakeup_clear(0);
+
 	if (state == PM_SUSPEND_TO_IDLE)
 		s2idle_begin();
 
@@ -591,6 +599,12 @@ static int enter_state(suspend_state_t state)
 		trace_suspend_resume(TPS("sync_filesystems"), 0, true);
 		ksys_sync_helper();
 		trace_suspend_resume(TPS("sync_filesystems"), 0, false);
+	}
+
+	/* A wakeup signaled while file systems were synced ends the suspend. */
+	if (pm_wakeup_pending()) {
+		error = -EBUSY;
+		goto Unlock;
 	}
 
 	pm_pr_dbg("Preparing system for sleep (%s)\n", mem_sleep_labels[state]);

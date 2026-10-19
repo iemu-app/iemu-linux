@@ -112,13 +112,17 @@ static int try_to_freeze_tasks(bool user_only)
 }
 
 /**
- * freeze_processes - Signal user space processes to enter the refrigerator.
+ * __freeze_processes - Signal user space processes to enter the refrigerator.
+ * @discard_wakeups: Whether wakeups signaled so far are discarded.
+ *
  * The current thread will not be frozen.  The same process that calls
- * freeze_processes must later call thaw_processes.
+ * __freeze_processes must later call thaw_processes.  A system suspend
+ * discards earlier wakeups when it begins instead, so that one signaled
+ * since then still aborts it.
  *
  * On success, returns 0.  On failure, -errno and system is fully thawed.
  */
-int freeze_processes(void)
+int __freeze_processes(bool discard_wakeups)
 {
 	int error;
 
@@ -132,7 +136,8 @@ int freeze_processes(void)
 	if (!pm_freezing)
 		static_branch_inc(&freezer_active);
 
-	pm_wakeup_clear(0);
+	if (discard_wakeups)
+		pm_wakeup_clear(0);
 	pm_freezing = true;
 	error = try_to_freeze_tasks(true);
 	if (!error)
@@ -152,6 +157,16 @@ int freeze_processes(void)
 	if (error)
 		thaw_processes();
 	return error;
+}
+
+/**
+ * freeze_processes - Signal user space processes to enter the refrigerator.
+ *
+ * Wakeups signaled before this point are discarded.  See __freeze_processes().
+ */
+int freeze_processes(void)
+{
+	return __freeze_processes(true);
 }
 
 /**
