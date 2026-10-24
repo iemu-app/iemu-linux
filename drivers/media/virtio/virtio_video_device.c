@@ -449,7 +449,8 @@ void virtio_video_buf_queue(struct vb2_buffer *vb)
 		/* Nothing else would ever return it, so its queue never stops. */
 		if (ret != -ENODEV)
 			v4l2_err(&vvd->v4l2_dev, "failed to queue buffer\n");
-		virtio_video_buf_done(virtio_vb, VIRTIO_VIDEO_DEQUEUE_FLAG_ERR, 0);
+		virtio_video_buf_done(virtio_vb, VIRTIO_VIDEO_DEQUEUE_FLAG_ERR, 0,
+				      NULL);
 		return;
 	}
 
@@ -949,6 +950,10 @@ int virtio_video_queue_release_buffers(struct virtio_video_stream *stream,
 	struct virtio_video_device *vvd = to_virtio_vd(stream->video_dev);
 	struct vb2_v4l2_buffer *v4l2_vb;
 
+	/* Raw frames an encoder holds back never reached the device. */
+	if (vvd->encoder && queue_type == VIRTIO_VIDEO_QUEUE_TYPE_INPUT)
+		virtio_video_enc_return_held(stream);
+
 	ret = virtio_video_cmd_queue_clear(vvd, stream, queue_type);
 	if (ret) {
 		/* A removed device has already returned every buffer. */
@@ -971,7 +976,8 @@ int virtio_video_queue_release_buffers(struct virtio_video_stream *stream,
 }
 
 void virtio_video_buf_done(struct virtio_video_buffer *virtio_vb,
-			   uint32_t flags, uint64_t timestamp)
+			   uint32_t flags, uint64_t timestamp,
+			   const uint32_t *data_sizes)
 {
 	int i;
 	enum vb2_buffer_state done_state = VB2_BUF_STATE_DONE;
@@ -1018,10 +1024,30 @@ void virtio_video_buf_done(struct virtio_video_buffer *virtio_vb,
 	}
 
 	if (!V4L2_TYPE_IS_OUTPUT(vb2_queue->type)) {
-		p_info = &stream->out_info;
-		for (i = 0; i < p_info->num_planes; i++)
-			vb->planes[i].bytesused =
-				p_info->plane_format[i].plane_size;
+		struct virtio_video_device *vvd =
+			to_virtio_vd(stream->video_dev);
+
+		if (vvd->encoder) {
+			/*
+			 * A coded buffer holds as many bytes as the device
+			 * wrote; one that claims more than it can hold failed.
+			 */
+			if (!data_sizes ||
+			    data_sizes[0] > vb2_plane_size(vb, 0)) {
+				v4l2_vb->flags &= ~(V4L2_BUF_FLAG_KEYFRAME |
+						    V4L2_BUF_FLAG_PFRAME |
+						    V4L2_BUF_FLAG_BFRAME);
+				vb->planes[0].bytesused = 0;
+				v4l2_m2m_buf_done(v4l2_vb, VB2_BUF_STATE_ERROR);
+				return;
+			}
+			vb->planes[0].bytesused = data_sizes[0];
+		} else {
+			p_info = &stream->out_info;
+			for (i = 0; i < p_info->num_planes; i++)
+				vb->planes[i].bytesused =
+					p_info->plane_format[i].plane_size;
+		}
 	}
 
 	v4l2_m2m_buf_done(v4l2_vb, done_state);
@@ -1068,9 +1094,15 @@ static int virtio_video_device_open(struct file *file)
 	if (ret)
 		goto err_stream_destroy;
 
-	if (format >= VIRTIO_VIDEO_FORMAT_CODED_MIN &&
+	if (!vvd->encoder && format >= VIRTIO_VIDEO_FORMAT_CODED_MIN &&
 	    format <= VIRTIO_VIDEO_FORMAT_CODED_MAX) {
 		ret = virtio_video_stream_get_controls(vvd, stream);
+		if (ret)
+			goto err_stream_destroy;
+	}
+
+	if (vvd->ops->init_stream) {
+		ret = vvd->ops->init_stream(stream);
 		if (ret)
 			goto err_stream_destroy;
 	}
@@ -1114,6 +1146,7 @@ err_stream_destroy:
 	virtio_video_cmd_stream_destroy(vvd, stream_id);
 err_stream_create:
 	virtio_video_stream_id_put(vvd, stream_id);
+	kfree(stream->ctrl_refs);
 	kfree(stream);
 	return ret;
 }
@@ -1135,6 +1168,7 @@ static int virtio_video_device_release(struct file *file)
 	virtio_video_cmd_stream_destroy(vvd, stream->stream_id);
 	virtio_video_stream_id_put(vvd, stream->stream_id);
 
+	kfree(stream->ctrl_refs);
 	kfree(stream);
 
 	mutex_unlock(video_dev->lock);
@@ -1258,19 +1292,27 @@ int virtio_video_device_init(struct virtio_video_device *vvd)
 	vd->release = video_device_release_empty;
 
 	/* Use the selection API instead */
-	v4l2_disable_ioctl(vd, VIDIOC_CROPCAP);
-	v4l2_disable_ioctl(vd, VIDIOC_G_CROP);
+	if (!vvd->encoder) {
+		v4l2_disable_ioctl(vd, VIDIOC_CROPCAP);
+		v4l2_disable_ioctl(vd, VIDIOC_G_CROP);
+	}
 
 	video_set_drvdata(vd, vvd);
 
 	INIT_LIST_HEAD(&vvd->input_fmt_list);
 	INIT_LIST_HEAD(&vvd->output_fmt_list);
 	INIT_LIST_HEAD(&vvd->controls_fmt_list);
+	INIT_LIST_HEAD(&vvd->v4l2_ctrl_list);
 
 	vvd->num_output_fmts = 0;
 	vvd->num_input_fmts = 0;
 
-	virtio_video_dec_init(vvd);
+	if (vvd->encoder)
+		ret = virtio_video_enc_init(vvd);
+	else
+		ret = virtio_video_dec_init(vvd);
+	if (ret)
+		goto parse_cap_err;
 
 	ret = virtio_video_parse_virtio_capabilities(vvd, input_resp_buf,
 						     output_resp_buf);
@@ -1279,7 +1321,10 @@ int virtio_video_device_init(struct virtio_video_device *vvd)
 		goto parse_cap_err;
 	}
 
-	ret = virtio_video_parse_virtio_control(vvd);
+	if (vvd->encoder)
+		ret = virtio_video_query_v4l2_controls(vvd);
+	else
+		ret = virtio_video_parse_virtio_control(vvd);
 	if (ret) {
 		v4l2_err(&vvd->v4l2_dev, "failed to query controls\n");
 		goto parse_ctrl_err;
@@ -1296,6 +1341,7 @@ int virtio_video_device_init(struct virtio_video_device *vvd)
 
 register_err:
 	virtio_video_clean_control(vvd);
+	virtio_video_clean_v4l2_controls(vvd);
 parse_ctrl_err:
 	virtio_video_clean_capability(vvd);
 parse_cap_err:
@@ -1325,5 +1371,6 @@ void virtio_video_device_free(struct virtio_video_device *vvd)
 {
 	v4l2_m2m_release(vvd->m2m_dev);
 	virtio_video_clean_control(vvd);
+	virtio_video_clean_v4l2_controls(vvd);
 	virtio_video_clean_capability(vvd);
 }

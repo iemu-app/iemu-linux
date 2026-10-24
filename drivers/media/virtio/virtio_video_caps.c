@@ -136,11 +136,23 @@ static size_t virtio_video_parse_virtio_fmt(struct virtio_video_device *vvd,
 	virtio_fmt_desc = buf;
 	fmt_desc = &fmt->desc;
 
-	fmt_desc->format =
-		virtio_video_format_to_v4l2
-		(le32_to_cpu(virtio_fmt_desc->format));
 	fmt_desc->mask = le64_to_cpu(virtio_fmt_desc->mask);
 	fmt_desc->planes_layout = le32_to_cpu(virtio_fmt_desc->planes_layout);
+	if (vvd->encoder) {
+		u32 wire = le32_to_cpu(virtio_fmt_desc->format);
+
+		if (wire >= VIRTIO_VIDEO_FORMAT_CODED_MIN) {
+			fmt_desc->format = virtio_video_enc_coded_to_v4l2(wire);
+		} else {
+			virtio_video_enc_raw_names(wire, fmt_desc->planes_layout,
+						   &fmt_desc->format,
+						   &fmt->alt_format);
+		}
+	} else {
+		fmt_desc->format =
+			virtio_video_format_to_v4l2
+			(le32_to_cpu(virtio_fmt_desc->format));
+	}
 
 	fmt_desc->num_frames = le32_to_cpu(virtio_fmt_desc->num_frames);
 	offset = sizeof(struct virtio_video_format_desc);
