@@ -107,6 +107,32 @@ struct uml_pt_regs {
 			 (UPT_PSTATE(regs) & UML_ARM64_PSTATE_T)) ? 2 : 4; \
 } while (0)
 
+/*
+ * A system call stop holds 0 (entry) or 1 (exit) in x7, in r12 of an AArch32
+ * task, for as long as the tracer looks, as native arm64 does, so that a
+ * tracer can tell the stops apart.  The task's own value comes back when the
+ * stop ends, whatever the tracer wrote.
+ */
+static inline unsigned long upt_syscall_stop_begin(struct uml_pt_regs *regs,
+						   unsigned long marker)
+{
+	unsigned long saved = UPT_X(regs, UPT_AARCH32(regs) ? 12 : 7);
+
+	UPT_X(regs, UPT_AARCH32(regs) ? 12 : 7) = marker;
+	return saved;
+}
+
+static inline void upt_syscall_stop_end(struct uml_pt_regs *regs,
+					unsigned long saved)
+{
+	UPT_X(regs, UPT_AARCH32(regs) ? 12 : 7) = saved;
+}
+
+#define UPT_SYSCALL_STOP_BEGIN(regs, exit) \
+	upt_syscall_stop_begin((regs), (exit))
+#define UPT_SYSCALL_STOP_END(regs, saved) \
+	upt_syscall_stop_end((regs), (saved))
+
 /* Whether the undefined instruction at an AArch32 task's pc is one of the
  * encodings which stand for a breakpoint to a debugger (aarch32.c). */
 extern int uml_arm64_aarch32_break(struct uml_pt_regs *regs);

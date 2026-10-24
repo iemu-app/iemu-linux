@@ -22,6 +22,18 @@
 #define PT_REGS_RESTART_SYSCALL_NR(regs) __NR_restart_syscall
 #endif
 
+/*
+ * What the syscall-number register holds when an interrupted call starts
+ * again: the number the call ran as.  A port whose tracers change a call's
+ * number without writing the register (arm64's NT_ARM_SYSTEM_CALL) defines the
+ * macro to leave the register as the task wrote it, which is what the task
+ * restarts with natively.
+ */
+#ifndef PT_REGS_RESTORE_SYSCALL_NR
+#define PT_REGS_RESTORE_SYSCALL_NR(regs) \
+	(PT_REGS_ORIG_SYSCALL(regs) = PT_REGS_SYSCALL_NR(regs))
+#endif
+
 EXPORT_SYMBOL(block_signals);
 EXPORT_SYMBOL(unblock_signals);
 
@@ -81,7 +93,7 @@ static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
 			fallthrough;
 		case -ERESTARTNOINTR:
 			PT_REGS_RESTART_SYSCALL(regs);
-			PT_REGS_ORIG_SYSCALL(regs) = PT_REGS_SYSCALL_NR(regs);
+			PT_REGS_RESTORE_SYSCALL_NR(regs);
 			break;
 		}
 	}
@@ -118,7 +130,7 @@ void do_signal(struct pt_regs *regs)
 		case -ERESTARTNOHAND:
 		case -ERESTARTSYS:
 		case -ERESTARTNOINTR:
-			PT_REGS_ORIG_SYSCALL(regs) = PT_REGS_SYSCALL_NR(regs);
+			PT_REGS_RESTORE_SYSCALL_NR(regs);
 			PT_REGS_RESTART_SYSCALL(regs);
 			break;
 		case -ERESTART_RESTARTBLOCK:

@@ -6,8 +6,8 @@
  * The regset views are native's: a compat tracer, and a core dump of a
  * compat task, use user_aarch32_view (NT_PRSTATUS of 18 words and NT_ARM_VFP);
  * an AArch64 tracer of a compat task uses user_aarch32_ptrace_view, which
- * adds NT_ARM_TLS.  UML has no hardware debug registers and neither view
- * has NT_ARM_SYSTEM_CALL, as the AArch64 view has neither.
+ * adds NT_ARM_TLS and NT_ARM_SYSTEM_CALL.  UML has no hardware debug
+ * registers, so neither this view nor the AArch64 one has their regsets.
  */
 
 #include <linux/compat.h>
@@ -25,6 +25,7 @@ enum compat_regset {
 	REGSET_COMPAT_GPR,
 	REGSET_COMPAT_VFP,
 	REGSET_COMPAT_TLS,
+	REGSET_COMPAT_SYSTEM_CALL,
 };
 
 /* struct user_vfp of arch/arm: D0-D31 then FPSCR. */
@@ -207,6 +208,14 @@ static const struct user_regset aarch32_regsets[] = {
 		.align = sizeof(void *),
 		.regset_get = compat_tls_get,
 		.set = compat_tls_set,
+	},
+	[REGSET_COMPAT_SYSTEM_CALL] = {
+		USER_REGSET_NOTE_TYPE(ARM_SYSTEM_CALL),
+		.n = 1,
+		.size = sizeof(int),
+		.align = sizeof(int),
+		.regset_get = uml_arm64_system_call_get,
+		.set = uml_arm64_system_call_set,
 	},
 };
 

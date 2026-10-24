@@ -34,6 +34,12 @@ enum {
 #define PT_REGS_PSTATE(state) UPT_PSTATE(&(state)->regs)
 #define PT_REGS_ORIG_SYSCALL(state) \
 	PT_REGS_X(state, UPT_AARCH32(&(state)->regs) ? 7 : 8)
+/*
+ * A restarted call runs again as the register says, as on native arm64, so
+ * a tracer that changed the number with NT_ARM_SYSTEM_CALL sees the original
+ * call at the next entry stop.
+ */
+#define PT_REGS_RESTORE_SYSCALL_NR(state) ((void)0)
 #define PT_REGS_SYSCALL_RET(state) PT_REGS_X(state, 0)
 
 #define PT_REGS_SET_SYSCALL_RETURN(state, result) \
@@ -63,5 +69,17 @@ extern void arch_switch_to(struct task_struct *to);
 
 extern bool uml_arm64_valid_user_pstate(struct task_struct *task,
 					unsigned long *pstate);
+
+struct user_regset;
+struct membuf;
+/* NT_ARM_SYSTEM_CALL of the AArch64 and AArch32 views (ptrace.c). */
+extern int uml_arm64_system_call_get(struct task_struct *target,
+				     const struct user_regset *regset,
+				     struct membuf to);
+extern int uml_arm64_system_call_set(struct task_struct *target,
+				     const struct user_regset *regset,
+				     unsigned int pos, unsigned int count,
+				     const void *kbuf,
+				     const void __user *ubuf);
 
 #endif

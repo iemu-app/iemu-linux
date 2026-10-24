@@ -14,9 +14,11 @@
 #endif
 #include "sme.h"
 
-/* Native arm64's third regset, after the two asm/ptrace.h names. */
+/* Native arm64's third and, here, fourth regsets, after the two
+ * asm/ptrace.h names. */
 enum {
 	REGSET_TLS = REGSET_FP + 1,
+	REGSET_SYSTEM_CALL,
 };
 
 static int register_index(int regno)
@@ -185,6 +187,32 @@ static int tls_set(struct task_struct *target,
 	return 0;
 }
 
+/* NT_ARM_SYSTEM_CALL, as native: the number of the system call the task is
+ * in, which a tracer changes at an entry stop to run another call, or to -1
+ * to skip it and leave x0 as it stands. */
+int uml_arm64_system_call_get(struct task_struct *target,
+			      const struct user_regset *regset,
+			      struct membuf to)
+{
+	return membuf_store(&to, (int)PT_REGS_SYSCALL_NR(task_pt_regs(target)));
+}
+
+int uml_arm64_system_call_set(struct task_struct *target,
+			      const struct user_regset *regset,
+			      unsigned int pos, unsigned int count,
+			      const void *kbuf, const void __user *ubuf)
+{
+	int syscallno = PT_REGS_SYSCALL_NR(task_pt_regs(target));
+	int error;
+
+	error = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &syscallno, 0,
+				   -1);
+	if (error)
+		return error;
+	PT_REGS_SYSCALL_NR(task_pt_regs(target)) = syscallno;
+	return 0;
+}
+
 static const struct user_regset uml_arm64_regsets[] = {
 	[REGSET_GENERAL] = {
 		USER_REGSET_NOTE_TYPE(PRSTATUS),
@@ -209,6 +237,14 @@ static const struct user_regset uml_arm64_regsets[] = {
 		.align = sizeof(void *),
 		.regset_get = tls_get,
 		.set = tls_set,
+	},
+	[REGSET_SYSTEM_CALL] = {
+		USER_REGSET_NOTE_TYPE(ARM_SYSTEM_CALL),
+		.n = 1,
+		.size = sizeof(int),
+		.align = sizeof(int),
+		.regset_get = uml_arm64_system_call_get,
+		.set = uml_arm64_system_call_set,
 	},
 #ifdef CONFIG_UML_ARM64_SME
 	/* Only the SME view below has these, as native arm64 with SME. */
@@ -247,7 +283,7 @@ static const struct user_regset_view uml_arm64_view = {
 	.name = "aarch64",
 	.e_machine = EM_AARCH64,
 	.regsets = uml_arm64_regsets,
-	.n = REGSET_TLS + 1,
+	.n = REGSET_SYSTEM_CALL + 1,
 };
 
 #ifdef CONFIG_UML_ARM64_SME

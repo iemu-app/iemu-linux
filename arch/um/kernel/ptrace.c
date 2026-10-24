@@ -119,11 +119,31 @@ static void send_sigtrap(struct uml_pt_regs *regs, int error_code)
 }
 
 /*
+ * A port whose tracers tell a system call's entry stop from its exit stop by a
+ * register the stop clobbers (arm64 holds 0 or 1 in x7, and in r12 of an
+ * AArch32 task) defines these in sysdep/ptrace.h:
+ *
+ *   UPT_SYSCALL_STOP_BEGIN(r, exit)	puts the marker of an entry or exit
+ *					stop in the register and returns the
+ *					value it held
+ *   UPT_SYSCALL_STOP_END(r, saved)	puts that value back
+ *
+ * The tracer cannot keep a write to the register.
+ */
+#ifndef UPT_SYSCALL_STOP_BEGIN
+#define UPT_SYSCALL_STOP_BEGIN(r, exit) 0UL
+#define UPT_SYSCALL_STOP_END(r, saved) ((void)(saved))
+#endif
+
+/*
  * XXX Check TIF_SINGLESTEP for singlestepping check and
  * PT_PTRACED vs TIF_SYSCALL_TRACE for syscall tracing check
  */
 int syscall_trace_enter(struct pt_regs *regs)
 {
+	unsigned long saved;
+	int ret;
+
 	audit_syscall_entry(UPT_SYSCALL_NR(&regs->regs),
 			    UPT_SYSCALL_ENTRY_ARG1(&regs->regs),
 			    UPT_SYSCALL_ARG2(&regs->regs),
@@ -136,12 +156,16 @@ int syscall_trace_enter(struct pt_regs *regs)
 	if (!test_thread_flag(TIF_SYSCALL_TRACE))
 		return 0;
 
-	return ptrace_report_syscall_entry(regs);
+	saved = UPT_SYSCALL_STOP_BEGIN(&regs->regs, 0);
+	ret = ptrace_report_syscall_entry(regs);
+	UPT_SYSCALL_STOP_END(&regs->regs, saved);
+	return ret;
 }
 
 void syscall_trace_leave(struct pt_regs *regs)
 {
 	int ptraced = current->ptrace;
+	unsigned long saved;
 
 	audit_syscall_exit(regs);
 
@@ -155,7 +179,9 @@ void syscall_trace_leave(struct pt_regs *regs)
 	if (!test_thread_flag(TIF_SYSCALL_TRACE))
 		return;
 
+	saved = UPT_SYSCALL_STOP_BEGIN(&regs->regs, 1);
 	ptrace_report_syscall_exit(regs, 0);
+	UPT_SYSCALL_STOP_END(&regs->regs, saved);
 	/* force do_signal() --> is_syscall() */
 	if (ptraced & PT_PTRACED)
 		set_thread_flag(TIF_SIGPENDING);
