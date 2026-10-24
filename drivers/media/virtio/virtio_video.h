@@ -48,6 +48,14 @@ struct video_format_frame {
 
 struct video_format {
 	struct list_head formats_list_entry;
+	/*
+	 * desc.format is the V4L2 pixel format the wire format is listed as.
+	 * An encoder's raw format that the device accepts both as one buffer
+	 * per plane and as one buffer for all planes is also listed under
+	 * alt_format, the other V4L2 name for the same samples; it is zero
+	 * otherwise.
+	 */
+	u32 alt_format;
 	struct virtio_video_format_desc desc;
 	struct video_format_frame *frames;
 };
@@ -88,6 +96,34 @@ struct video_control_info {
 	uint32_t profile;
 	uint32_t level;
 	uint32_t bitrate;
+};
+
+/*
+ * A control the encoder device published, in host byte order, as
+ * VIRTIO_VIDEO_CMD_QUERY_V4L2_CONTROLS describes it.
+ */
+struct video_v4l2_control {
+	struct list_head list_entry;
+	uint32_t id;
+	uint32_t type;
+	int64_t minimum;
+	int64_t maximum;
+	uint64_t step;
+	int64_t default_value;
+	uint64_t menu_skip_mask;
+	uint32_t flags;
+	uint32_t elem_size;
+	uint64_t coded_formats;
+};
+
+/* What VIRTIO_VIDEO_CMD_SET_STREAM_INFO carries, in V4L2 enum values. */
+struct video_stream_info {
+	uint32_t interval_numerator;
+	uint32_t interval_denominator;
+	uint32_t colorspace;
+	uint32_t xfer_func;
+	uint32_t ycbcr_enc;
+	uint32_t quantization;
 };
 
 struct virtio_video_device;
@@ -184,6 +220,13 @@ enum video_stream_state {
 	STREAM_STATE_ERROR,
 };
 
+struct virtio_video_buffer;
+
+struct virtio_video_ctrl_ref {
+	struct v4l2_ctrl *ctrl;
+	const struct video_v4l2_control *desc;
+};
+
 struct virtio_video_stream {
 	uint32_t stream_id;
 	atomic_t state;
@@ -195,6 +238,28 @@ struct virtio_video_stream {
 	struct video_format_info out_info;
 	struct video_control_info control;
 	struct video_format_frame *current_frame;
+
+	/*
+	 * Encoder only. Raw frames reach the device only while the coded
+	 * queue streams and no drain holds the stream, because the encoder
+	 * starts when both queues stream and a stopped one takes no frame;
+	 * until then they wait on held, in the order they were queued. The
+	 * mutex orders the held frames against the commands that follow them.
+	 */
+	struct mutex hold_lock;
+	struct list_head held;
+	bool capture_started;
+	bool paused;
+	/* The controls registered for the stream, with the device's words. */
+	struct virtio_video_ctrl_ref *ctrl_refs;
+	unsigned int num_ctrl_refs;
+	/* The coded queue's frame interval and colorimetry. */
+	struct video_stream_info coded_info;
+	/* The raw queue's, as the host last accepted them. */
+	struct video_stream_info raw_info;
+	/* The coded buffer size the host reports, and the one a client asked for. */
+	u32 coded_size_dev;
+	u32 coded_size_min;
 };
 
 struct virtio_video_device {
@@ -213,6 +278,9 @@ struct virtio_video_device {
 
 	uint32_t max_caps_len;
 	uint32_t max_resp_len;
+
+	/* Device ID 30, the encoder; the decoder otherwise. */
+	bool encoder;
 
 	bool has_iommu;
 	bool supp_non_contig;
@@ -242,6 +310,11 @@ struct virtio_video_device {
 	struct list_head output_fmt_list;
 
 	struct list_head controls_fmt_list;
+
+	/* The encoder's controls, as its device published them. */
+	struct list_head v4l2_ctrl_list;
+	uint32_t num_v4l2_ctrls;
+
 	struct virtio_video_device_ops *ops;
 };
 
@@ -249,13 +322,18 @@ struct virtio_video_device_ops {
 	int (*init_ctrls)(struct virtio_video_stream *stream);
 	int (*init_queues)(void *priv, struct vb2_queue *src_vq,
 			   struct vb2_queue *dst_vq);
+	/* The coded formats, whose first one a new stream is created with. */
 	void* (*get_fmt_list)(struct virtio_video_device *vvd);
+	/* Runs once a stream exists, before its queues do. Optional. */
+	int (*init_stream)(struct virtio_video_stream *stream);
 };
 
 struct virtio_video_buffer {
 	struct v4l2_m2m_buffer v4l2_m2m_vb;
 	uint32_t resource_id;
 	bool queued;
+	/* On the stream's held list while an encoder keeps the frame back. */
+	struct list_head held_entry;
 };
 
 static inline gfp_t
@@ -347,6 +425,7 @@ void virtio_video_device_deinit(struct virtio_video_device *vvd);
 void virtio_video_device_free(struct virtio_video_device *vvd);
 
 int virtio_video_dec_init(struct virtio_video_device *vvd);
+int virtio_video_enc_init(struct virtio_video_device *vvd);
 
 void virtio_video_stream_id_get(struct virtio_video_device *vvd,
 				struct virtio_video_stream *stream,
@@ -405,6 +484,27 @@ int virtio_video_cmd_get_control(struct virtio_video_device *vvd,
 				 struct virtio_video_stream *stream,
 				 enum virtio_video_control_type control);
 
+/* The encoder's V4L2 controls and stream information (virtio_video_vq.c). */
+int virtio_video_cmd_query_v4l2_controls(struct virtio_video_device *vvd,
+					 uint32_t start_index, void *resp_buf,
+					 size_t resp_size, size_t *resp_len);
+int virtio_video_cmd_set_v4l2_control(struct virtio_video_device *vvd,
+				      struct virtio_video_stream *stream,
+				      uint32_t id, int64_t value,
+				      const void *payload, uint32_t size);
+int virtio_video_cmd_get_v4l2_control(struct virtio_video_device *vvd,
+				      struct virtio_video_stream *stream,
+				      uint32_t id, int64_t *value,
+				      void *payload, uint32_t size);
+int virtio_video_cmd_set_stream_info(struct virtio_video_device *vvd,
+				     struct virtio_video_stream *stream,
+				     enum virtio_video_queue_type queue_type,
+				     const struct video_stream_info *info);
+int virtio_video_cmd_get_stream_info(struct virtio_video_device *vvd,
+				     struct virtio_video_stream *stream,
+				     enum virtio_video_queue_type queue_type,
+				     struct video_stream_info *info);
+
 void virtio_video_queue_res_chg_event(struct virtio_video_stream *stream);
 void virtio_video_queue_eos_event(struct virtio_video_stream *stream);
 void virtio_video_handle_error(struct virtio_video_stream *stream);
@@ -416,7 +516,8 @@ void virtio_video_event_cb(struct virtqueue *vq);
 void virtio_video_process_events(struct work_struct *work);
 
 void virtio_video_buf_done(struct virtio_video_buffer *virtio_vb,
-			   uint32_t flags, uint64_t timestamp);
+			   uint32_t flags, uint64_t timestamp,
+			   const uint32_t *data_sizes);
 int virtio_video_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers,
 			     unsigned int *num_planes, unsigned int sizes[],
 			     struct device *alloc_devs[]);
@@ -470,5 +571,20 @@ int virtio_video_stream_get_params(struct virtio_video_device *vvd,
 				   struct virtio_video_stream *stream);
 int virtio_video_stream_get_controls(struct virtio_video_device *vvd,
 				     struct virtio_video_stream *stream);
+
+/* virtio_video_ctrls.c: the encoder's controls. */
+int virtio_video_query_v4l2_controls(struct virtio_video_device *vvd);
+void virtio_video_clean_v4l2_controls(struct virtio_video_device *vvd);
+int virtio_video_ctrls_init(struct virtio_video_stream *stream);
+void virtio_video_ctrls_grab(struct virtio_video_stream *stream, bool grab);
+void virtio_video_ctrls_set_coded_format(struct virtio_video_stream *stream,
+					 uint32_t wire_format);
+
+/* virtio_video_enc.c: the encoder's formats. */
+u32 virtio_video_enc_coded_to_v4l2(u32 wire_format);
+void virtio_video_enc_raw_names(u32 wire_format, u32 planes_layout,
+				u32 *primary, u32 *alternative);
+u32 virtio_video_enc_raw_to_v4l2(u32 wire_format, u32 num_planes);
+void virtio_video_enc_return_held(struct virtio_video_stream *stream);
 
 #endif /* _VIRTIO_VIDEO_H */

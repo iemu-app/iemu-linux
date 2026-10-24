@@ -133,6 +133,18 @@ static struct virtio_video_convert_table format_table[] = {
 	{ VIRTIO_VIDEO_FORMAT_HEVC, V4L2_PIX_FMT_HEVC },
 	{ VIRTIO_VIDEO_FORMAT_VP8, V4L2_PIX_FMT_VP8 },
 	{ VIRTIO_VIDEO_FORMAT_VP9, V4L2_PIX_FMT_VP9 },
+	/*
+	 * Further names of the same wire formats, which the encoder lists
+	 * alongside the ones above. The lookup in the wire direction takes the
+	 * first row, so they change no decoder answer.
+	 */
+	{ VIRTIO_VIDEO_FORMAT_NV12, V4L2_PIX_FMT_NV12 },
+	{ VIRTIO_VIDEO_FORMAT_YUV420, V4L2_PIX_FMT_YUV420 },
+	{ VIRTIO_VIDEO_FORMAT_NV16, V4L2_PIX_FMT_NV16M },
+	{ VIRTIO_VIDEO_FORMAT_NV16, V4L2_PIX_FMT_NV16 },
+	{ VIRTIO_VIDEO_FORMAT_NV24, V4L2_PIX_FMT_NV24 },
+	{ VIRTIO_VIDEO_FORMAT_RGBA8888, V4L2_PIX_FMT_RGBA32 },
+	{ VIRTIO_VIDEO_FORMAT_MJPEG, V4L2_PIX_FMT_JPEG },
 	{ 0 },
 };
 
@@ -166,7 +178,8 @@ struct video_format *virtio_video_find_video_format(struct list_head *fmts_list,
 	struct video_format *fmt = NULL;
 
 	list_for_each_entry(fmt, fmts_list, formats_list_entry) {
-		if (fmt->desc.format == format)
+		if (fmt->desc.format == format ||
+		    (fmt->alt_format && fmt->alt_format == format))
 			return fmt;
 	}
 

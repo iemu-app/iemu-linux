@@ -30,7 +30,11 @@ MODULE_PARM_DESC(use_dma_mem, "Try to allocate buffers from the DMA zone");
 
 static int vid_nr_dec = -1;
 module_param(vid_nr_dec, int, 0644);
-MODULE_PARM_DESC(vid_nr_dec, "videoN start number, -1 is autodetect");
+MODULE_PARM_DESC(vid_nr_dec, "videoN start number of a decoder, -1 is autodetect");
+
+static int vid_nr_enc = -1;
+module_param(vid_nr_enc, int, 0644);
+MODULE_PARM_DESC(vid_nr_enc, "videoN start number of an encoder, -1 is autodetect");
 
 /*
  * Stop the queues, answer every pending command as failed, and flush the
@@ -77,6 +81,16 @@ static int virtio_video_probe(struct virtio_device *vdev)
 	}
 
 	/*
+	 * An encoder is described by its V4L2 controls and stream information,
+	 * which only a device that offers them can answer.
+	 */
+	if (vdev->id.device == VIRTIO_ID_VIDEO_ENCODER &&
+	    !virtio_has_feature(vdev, VIRTIO_VIDEO_F_V4L2_CONTROLS)) {
+		dev_err(dev, "an encoder must support V4L2 controls\n");
+		return -ENODEV;
+	}
+
+	/*
 	 * Open files outlive a removal, so the video device's last reference
 	 * frees this, not the driver core's devres.
 	 */
@@ -84,7 +98,8 @@ static int virtio_video_probe(struct virtio_device *vdev)
 	if (!vvd)
 		return -ENOMEM;
 
-	vvd->vid_dev_nr = vid_nr_dec;
+	vvd->encoder = vdev->id.device == VIRTIO_ID_VIDEO_ENCODER;
+	vvd->vid_dev_nr = vvd->encoder ? vid_nr_enc : vid_nr_dec;
 	vvd->vdev = vdev;
 	vvd->debug = debug;
 	vvd->use_dma_mem = use_dma_mem;
@@ -229,6 +244,7 @@ static void virtio_video_remove(struct virtio_device *vdev)
 }
 
 static struct virtio_device_id id_table[] = {
+	{ VIRTIO_ID_VIDEO_ENCODER, VIRTIO_DEV_ANY_ID },
 	{ VIRTIO_ID_VIDEO_DECODER, VIRTIO_DEV_ANY_ID },
 	{ 0 },
 };
@@ -237,6 +253,7 @@ static unsigned int features[] = {
 	VIRTIO_VIDEO_F_RESOURCE_GUEST_PAGES,
 	VIRTIO_VIDEO_F_RESOURCE_NON_CONTIG,
 	VIRTIO_VIDEO_F_RESOURCE_SHM_REGION,
+	VIRTIO_VIDEO_F_V4L2_CONTROLS,
 };
 
 static struct virtio_driver virtio_video_driver = {
