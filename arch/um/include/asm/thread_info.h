@@ -47,6 +47,9 @@ struct thread_info {
 #ifdef CONFIG_COMPAT
 #define TIF_32BIT		12	/* 32-bit userspace task */
 #endif
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+#define TIF_TAGGED_ADDR		14	/* tagged-address ABI enabled */
+#endif
 
 
 #define _TIF_SYSCALL_TRACE	(1 << TIF_SYSCALL_TRACE)

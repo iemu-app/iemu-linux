@@ -366,6 +366,9 @@ static long buffer_op(unsigned long addr, int len, int is_write,
 {
 	long size, remain, n;
 
+	/* The native access ignores the top byte, as TBI0 does; access_ok()
+	 * already decided whether this task may pass a tag. */
+	addr = untagged_addr(addr);
 	size = min(PAGE_ALIGN(addr) - addr, (unsigned long) len);
 	remain = len;
 
@@ -529,7 +532,7 @@ int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval, u32 __user *uaddr)
 	u32 oldval, newval, observed;
 	int ret;
 	struct page *page;
-	unsigned long addr = (unsigned long) uaddr;
+	unsigned long addr = untagged_addr((unsigned long) uaddr);
 	unsigned long user_addr = addr;
 
 	ret = -EFAULT;
@@ -616,12 +619,13 @@ int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
 			      u32 oldval, u32 newval)
 {
 	struct page *page;
-	unsigned long user_addr = (unsigned long)uaddr;
+	unsigned long user_addr = untagged_addr((unsigned long)uaddr);
 	int ret = -EFAULT;
 
 	if (!access_ok(uaddr, sizeof(*uaddr)))
 		return -EFAULT;
 
+	uaddr = (u32 __user *)user_addr;
 	page = maybe_map((unsigned long) uaddr, 1);
 	if (page == NULL)
 		return -EFAULT;

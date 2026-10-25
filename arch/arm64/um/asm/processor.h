@@ -48,6 +48,15 @@ extern int uml_arm64_sme_get_current_vl(void);
 #define SME_GET_VL() uml_arm64_sme_get_current_vl()
 #endif
 
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+struct task_struct;
+extern long set_tagged_addr_ctrl(struct task_struct *task, unsigned long arg);
+extern long get_tagged_addr_ctrl(struct task_struct *task);
+extern void uml_arm64_tagged_addr_flush_thread(void);
+#define SET_TAGGED_ADDR_CTRL(arg)	set_tagged_addr_ctrl(current, arg)
+#define GET_TAGGED_ADDR_CTRL()		get_tagged_addr_ctrl(current)
+#endif
+
 #define current_sp() ({ void *sp; asm("mov %0, sp" : "=r"(sp)); sp; })
 #define current_bp() ({ unsigned long fp; asm("mov %0, x29" : "=r"(fp)); fp; })
 

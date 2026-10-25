@@ -10,6 +10,10 @@
 #include <asm/elf.h>
 #include <linux/unaligned.h>
 #include <sysdep/faultinfo.h>
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+/* untagged_addr(), ahead of linux/uaccess.h's identity default. */
+#include <asm/memory.h>
+#endif
 #ifdef UML_HOST_DARWIN
 #include <darwin-address-space.h>
 #endif
@@ -37,6 +41,21 @@ extern unsigned long raw_copy_from_user(void *to, const void __user *from, unsig
 extern unsigned long raw_copy_to_user(void __user *to, const void *from, unsigned long n);
 extern unsigned long __clear_user(void __user *mem, unsigned long len);
 static inline int __access_ok(const void __user *ptr, unsigned long size);
+
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+/*
+ * As arm64 Linux: a task that enabled the tagged-address ABI passes tagged
+ * pointers, and so does a kernel thread working for one (asynchronous I/O
+ * does not have the owner's thread flag).
+ */
+static inline int access_ok(const void __user *addr, unsigned long size)
+{
+	if ((current->flags & PF_KTHREAD) || test_thread_flag(TIF_TAGGED_ADDR))
+		addr = untagged_addr(addr);
+	return likely(__access_ok(addr, size));
+}
+#define access_ok access_ok
+#endif
 
 /* Teach asm-generic/uaccess.h that we have C functions for these. */
 #define __access_ok __access_ok

@@ -19,6 +19,10 @@
 enum {
 	REGSET_TLS = REGSET_FP + 1,
 	REGSET_SYSTEM_CALL,
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+	REGSET_TAGGED_ADDR_CTRL,
+#endif
+	REGSET_BASE_COUNT,
 };
 
 static int register_index(int regno)
@@ -213,6 +217,36 @@ int uml_arm64_system_call_set(struct task_struct *target,
 	return 0;
 }
 
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+/* NT_ARM_TAGGED_ADDR_CTRL, as native arm64 on a CPU without MTE. */
+static int tagged_addr_ctrl_get(struct task_struct *target,
+				const struct user_regset *regset,
+				struct membuf to)
+{
+	long ctrl = get_tagged_addr_ctrl(target);
+
+	if (WARN_ON_ONCE(IS_ERR_VALUE(ctrl)))
+		return ctrl;
+	return membuf_write(&to, &ctrl, sizeof(ctrl));
+}
+
+static int tagged_addr_ctrl_set(struct task_struct *target,
+				const struct user_regset *regset,
+				unsigned int pos, unsigned int count,
+				const void *kbuf, const void __user *ubuf)
+{
+	long ctrl = get_tagged_addr_ctrl(target);
+	int ret;
+
+	if (WARN_ON_ONCE(IS_ERR_VALUE(ctrl)))
+		return ctrl;
+	ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &ctrl, 0, -1);
+	if (ret)
+		return ret;
+	return set_tagged_addr_ctrl(target, ctrl);
+}
+#endif
+
 static const struct user_regset uml_arm64_regsets[] = {
 	[REGSET_GENERAL] = {
 		USER_REGSET_NOTE_TYPE(PRSTATUS),
@@ -246,6 +280,16 @@ static const struct user_regset uml_arm64_regsets[] = {
 		.regset_get = uml_arm64_system_call_get,
 		.set = uml_arm64_system_call_set,
 	},
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+	[REGSET_TAGGED_ADDR_CTRL] = {
+		USER_REGSET_NOTE_TYPE(ARM_TAGGED_ADDR_CTRL),
+		.n = 1,
+		.size = sizeof(long),
+		.align = sizeof(long),
+		.regset_get = tagged_addr_ctrl_get,
+		.set = tagged_addr_ctrl_set,
+	},
+#endif
 #ifdef CONFIG_UML_ARM64_SME
 	/* Only the SME view below has these, as native arm64 with SME. */
 	{
@@ -283,7 +327,7 @@ static const struct user_regset_view uml_arm64_view = {
 	.name = "aarch64",
 	.e_machine = EM_AARCH64,
 	.regsets = uml_arm64_regsets,
-	.n = REGSET_SYSTEM_CALL + 1,
+	.n = REGSET_BASE_COUNT,
 };
 
 #ifdef CONFIG_UML_ARM64_SME

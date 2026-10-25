@@ -42,6 +42,13 @@ config UML_ARM64_AARCH32
 config COMPAT
 	def_bool UML_ARM64_AARCH32
 
+# The AArch64 tagged-address ABI of arm64 Linux's ARM64_TAGGED_ADDR_ABI:
+# PR_SET_TAGGED_ADDR_CTRL, NT_ARM_TAGGED_ADDR_CTRL and the
+# abi.tagged_addr_disabled sysctl.  The host's engines ignore the top byte
+# of a data address (TBI0) for the task.
+config UML_ARM64_TAGGED_ADDR_ABI
+	def_bool y
+
 config KUSER_HELPERS
 	bool "Enable kuser helpers page for 32-bit applications"
 	depends on UML_ARM64_AARCH32

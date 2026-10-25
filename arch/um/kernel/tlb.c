@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/sched/signal.h>
 #include <linux/string.h>
+#include <linux/uaccess.h>
 
 #include <asm/tlbflush.h>
 #include <asm/cacheflush.h>
@@ -1272,6 +1273,9 @@ void darwin_flush_icache_remote_user_range(struct mm_struct *mm,
 {
 	if (mm == &init_mm || len == 0)
 		return;
+	/* process_vm_writev() passes the remote address as the caller gave it,
+	 * and pinning its pages ignored the tag. */
+	start = untagged_addr(start);
 	if (darwin_uml_vm_invalidate_code(mm->context.id.darwin_generation,
 					  start, len) < 0)
 		panic("Darwin: unable to invalidate guest mm %lu code %#lx+%#lx",
