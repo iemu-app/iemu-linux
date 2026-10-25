@@ -161,7 +161,15 @@ struct dma_buf *virtgpu_gem_prime_export(struct drm_gem_object *obj,
 
 	exp_info.ops = &virtgpu_dmabuf_ops.ops;
 	exp_info.size = obj->size;
-	exp_info.flags = flags;
+	/*
+	 * A GEM object keeps the first dma-buf exported from it, so the mode
+	 * of that first export is the mode every later one gets. Guest Mesa
+	 * exports without DRM_RDWR, which would leave every consumer that maps
+	 * the buffer for writing - an encoder input, a CPU upload - with a
+	 * read-only file. Anyone who can export the handle can already write
+	 * the buffer, so export it writable.
+	 */
+	exp_info.flags = (flags & ~O_ACCMODE) | O_RDWR;
 	exp_info.priv = obj;
 	exp_info.resv = obj->resv;
 
