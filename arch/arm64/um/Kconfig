@@ -44,8 +44,9 @@ config COMPAT
 
 # The AArch64 tagged-address ABI of arm64 Linux's ARM64_TAGGED_ADDR_ABI:
 # PR_SET_TAGGED_ADDR_CTRL, NT_ARM_TAGGED_ADDR_CTRL and the
-# abi.tagged_addr_disabled sysctl.  The host's engines ignore the top byte
-# of a data address (TBI0) for the task.
+# abi.tagged_addr_disabled sysctl.  A task may pass a tagged pointer only
+# while the host's engines ignore the top byte of a data address (TBI0), which
+# the kernel asks the host at boot.
 config UML_ARM64_TAGGED_ADDR_ABI
 	def_bool y
 
