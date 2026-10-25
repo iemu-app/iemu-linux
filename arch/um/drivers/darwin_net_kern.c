@@ -3,13 +3,32 @@
 #include <linux/etherdevice.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
+#include <linux/moduleparam.h>
 #include <linux/netdevice.h>
+#include <linux/pm_wakeup.h>
 #include <linux/skbuff.h>
 #include <darwin_net.h>
 #include <irq_kern.h>
+#include <kern_util.h>
 
 /* The bridge's DARWIN_UML_NET_FRAME_SIZE, which kernel code cannot include. */
 #define DARWIN_NET_FRAME_SIZE 2048
+
+/*
+ * Received frames wake a suspend the guest started itself, as a phone's
+ * wireless interface does, and keep the guest awake for this long after each
+ * burst, so that the stack and the task the frames are for can answer before
+ * an automatic suspend begins again.  A suspend the host asked for is not
+ * woken by the network.  darwin_net_kern.guest_wake=0 turns the wake and the
+ * hold off.
+ */
+#define DARWIN_NET_RX_WAKE_MS 500
+
+static bool darwin_net_guest_wake = true;
+module_param_named(guest_wake, darwin_net_guest_wake, bool, 0444);
+MODULE_PARM_DESC(guest_wake, "Let received frames wake a suspend the guest started");
+
+static struct wakeup_source *darwin_net_wakeup;
 
 struct darwin_net_private {
 	struct net_device *device;
@@ -77,6 +96,14 @@ static irqreturn_t darwin_net_interrupt(int irq, void *data)
 	(void)irq;
 	if (!private->backend_ready || !netif_running(device))
 		return IRQ_NONE;
+	/*
+	 * A frame that arrives while the guest starts a suspend aborts it, and
+	 * one that ended a suspend holds the guest awake.  The host's own
+	 * suspend ignores both: only the host's wake ends it.
+	 */
+	if (darwin_net_wakeup && !um_suspend_host_requested())
+		pm_wakeup_ws_event(darwin_net_wakeup, DARWIN_NET_RX_WAKE_MS,
+				   true);
 	napi_schedule(&private->napi);
 	return IRQ_HANDLED;
 }
@@ -126,6 +153,8 @@ static int darwin_net_open_device(struct net_device *device)
 	}
 	private->receive_irq = irq;
 	device->irq = irq;
+	if (darwin_net_wakeup)
+		um_irq_set_guest_wake(irq, darwin_net_guest_wake);
 	netif_carrier_on(device);
 	netif_start_queue(device);
 	return 0;
@@ -181,8 +210,13 @@ static int __init darwin_net_init(void)
 		eth_hw_addr_random(device);
 	if (!private->backend_ready)
 		netif_carrier_off(device);
+	if (darwin_net_guest_wake)
+		darwin_net_wakeup = wakeup_source_register(NULL,
+							   "darwin-net-rx");
 	result = register_netdev(device);
 	if (result != 0) {
+		wakeup_source_unregister(darwin_net_wakeup);
+		darwin_net_wakeup = NULL;
 		free_netdev(device);
 		return result;
 	}

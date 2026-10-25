@@ -247,6 +247,15 @@ int um_suspend_wake_requested(void)
 }
 
 /*
+ * Whether the suspend under way, or about to begin, is the host's: from its
+ * request until the guest has entered the suspend and replied.
+ */
+int um_suspend_host_requested(void)
+{
+	return READ_ONCE(suspend_request) != NULL;
+}
+
+/*
  * The PM core gives a suspend up with -EBUSY when something gets in its way,
  * typically a wake source of the guest's own, such as an RTC alarm, that
  * fired while the suspend was being entered.  The host still wants the guest
@@ -307,6 +316,11 @@ void um_suspend_notify_entered(void)
 }
 
 int um_suspend_wake_requested(void)
+{
+	return 0;
+}
+
+int um_suspend_host_requested(void)
 {
 	return 0;
 }

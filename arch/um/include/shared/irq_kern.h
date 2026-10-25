@@ -76,5 +76,12 @@ static inline bool um_irq_timetravel_handler_used(void)
 }
 
 void um_free_irq(int irq, void *dev_id);
+/*
+ * Make the descriptors of an interrupt a wake source for a system suspend
+ * the guest starts itself, as Android does once its display is off, and
+ * never for one the host asks for through the management console.  Unlike
+ * irq_set_irq_wake(), which makes them a wake source for both.
+ */
+void um_irq_set_guest_wake(int irq, bool on);
 void free_irqs(void);
 #endif
