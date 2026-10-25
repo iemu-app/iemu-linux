@@ -358,6 +358,15 @@ unsigned long segv(struct faultinfo fi, unsigned long ip, int is_user,
 	int si_code;
 	int err;
 	int is_write = FAULT_WRITE(fi);
+	/*
+	 * The address is the one the host reports, and it is never untagged
+	 * here, as arm64 Linux's do_page_fault() untags FAR_EL1.  A host that
+	 * ignores the top byte (TBI0) translates the untagged address, so that
+	 * is the one it reports; a host that does not faults at the tagged
+	 * address, and mapping the untagged page would only make the same
+	 * access fault again.  The kernel cannot tell the two apart, so it
+	 * leaves the address alone.  si_addr carries no tag either way.
+	 */
 	unsigned long address = FAULT_ADDRESS(fi);
 
 	if (!is_user && regs)

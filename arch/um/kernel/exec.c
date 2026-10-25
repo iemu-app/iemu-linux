@@ -27,6 +27,9 @@ void flush_thread(void)
 	uml_arm64_sme_flush_thread();
 #endif
 	arch_flush_thread(&current->thread.arch);
+#ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
+	uml_arm64_tagged_addr_flush_thread();
+#endif
 
 	get_safe_registers(current_pt_regs()->regs.gp,
 			   current_pt_regs()->regs.fp);
