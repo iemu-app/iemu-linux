@@ -510,7 +510,12 @@ static unsigned long __init get_top_address(char **envp)
 #endif
 }
 
-int __init linux_main(int argc, char **argv, char **envp)
+/*
+ * A halt returns through linux_main() and start_uml() to the host's main(),
+ * after start_kernel() has drawn the canary these two frames saved before it,
+ * so neither may check it.
+ */
+int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
 {
 	unsigned long avail, diff;
 	unsigned long virtmem_size, max_physmem;

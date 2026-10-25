@@ -78,6 +78,11 @@ USER_CFLAGS = $(patsubst $(KERNEL_DEFINES),,$(patsubst -I%,,$(KBUILD_CFLAGS))) \
 		-include $(srctree)/include/linux/compiler-version.h \
 		-include $(srctree)/include/linux/kconfig.h
 
+# Host objects stay without the stack protector: they are the host's own code
+# on its stacks and signal stacks.  This flag follows the copy of KBUILD_CFLAGS
+# above, so it overrides -fstack-protector-strong.
+USER_CFLAGS += -fno-stack-protector
+
 # Host objects are compiled against the host C library, whose types reuse the
 # kernel's names with host definitions (size_t, pid_t, sigset_t, struct
 # sigaction, ...). pahole would encode that DWARF into the kernel's BTF, so
