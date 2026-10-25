@@ -652,6 +652,12 @@ void um_irqs_resume(void)
 	send_sigio_to_self();
 }
 
+/*
+ * An interrupt may be shared by several descriptors, as each queue and the
+ * backend channel of a vhost-user device share the device's, and input on
+ * any of them is input for the interrupt.  Every one of them wakes the
+ * suspended system, so every one carries the setting.
+ */
 static int normal_irq_set_wake(struct irq_data *d, unsigned int on)
 {
 	struct irq_entry *entry;
@@ -668,10 +674,8 @@ static int normal_irq_set_wake(struct irq_data *d, unsigned int on)
 			if (entry->reg[t].irq != d->irq)
 				continue;
 			entry->reg[t].wakeup = on;
-			goto unlock;
 		}
 	}
-unlock:
 	raw_spin_unlock_irqrestore(&irq_lock, flags);
 	return 0;
 }
