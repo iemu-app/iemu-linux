@@ -178,6 +178,20 @@ static int virtio_gpu_resource_create_ioctl(struct drm_device *dev, void *data,
 		return ret;
 	obj = &qobj->base.base;
 
+	/*
+	 * A single-sampled 2D or rectangle texture is the shape every
+	 * dma-buf consumer maps. Record its level 0 so CPU access through a
+	 * dma-buf can move it between the host's storage and the guest pages.
+	 * Gallium's PIPE_TEXTURE_2D is 2 and PIPE_TEXTURE_RECT is 5.
+	 */
+	if (params.virgl && (rc->target == 2 || rc->target == 5) &&
+	    rc->depth <= 1 && rc->array_size <= 1 && rc->nr_samples <= 1) {
+		qobj->cpu_transfer = true;
+		qobj->cpu_transfer_box = (struct drm_virtgpu_3d_box) {
+			.w = rc->width, .h = rc->height, .d = 1,
+		};
+	}
+
 	ret = drm_gem_handle_create(file, obj, &handle);
 	if (ret) {
 		drm_gem_object_put(obj);

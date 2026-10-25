@@ -104,12 +104,100 @@ static void virtgpu_gem_unmap_dma_buf(struct dma_buf_attachment *attach,
 	drm_gem_unmap_dma_buf(attach, sgt, dir);
 }
 
+/*
+ * The guest pages behind a classic 3D resource are a copy of its host
+ * storage that changes only on an explicit transfer, which guest Mesa issues
+ * for its own maps and never for a dma-buf. Bring the pages up to date when
+ * a CPU user starts accessing the buffer through its dma-buf, and hand its
+ * writes back to the host when it finishes, so a GPU-rendered frame reaches
+ * an encoder that maps it and a CPU-written frame reaches the GPU. The
+ * transfer runs on no context, which the host serves from the resource alone.
+ */
+static int virtgpu_dma_buf_transfer(struct dma_buf *buf, bool to_host)
+{
+	struct drm_gem_object *obj = buf->priv;
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(obj);
+	struct virtio_gpu_device *vgdev = obj->dev->dev_private;
+	struct drm_virtgpu_3d_box box = bo->cpu_transfer_box;
+	struct virtio_gpu_object_array *objs;
+	struct virtio_gpu_fence *fence;
+	int ret;
+
+	if (!bo->cpu_transfer || !vgdev->has_virgl_3d)
+		return 0;
+
+	objs = virtio_gpu_array_alloc(1);
+	if (!objs)
+		return -ENOMEM;
+	virtio_gpu_array_add_obj(objs, obj);
+
+	ret = virtio_gpu_array_lock_resv(objs);
+	if (ret) {
+		virtio_gpu_array_put_free(objs);
+		return ret;
+	}
+
+	fence = virtio_gpu_fence_alloc(vgdev, vgdev->fence_drv.context, 0);
+	if (!fence) {
+		virtio_gpu_array_unlock_resv(objs);
+		virtio_gpu_array_put_free(objs);
+		return -ENOMEM;
+	}
+
+	if (to_host)
+		virtio_gpu_cmd_transfer_to_host_3d(vgdev, 0, 0, 0, 0, 0, &box,
+						   objs, fence);
+	else
+		virtio_gpu_cmd_transfer_from_host_3d(vgdev, 0, 0, 0, 0, 0, &box,
+						     objs, fence);
+	virtio_gpu_notify(vgdev);
+
+	ret = dma_fence_wait(&fence->f, true);
+	dma_fence_put(&fence->f);
+	return ret;
+}
+
+static int virtgpu_dma_buf_begin_cpu_access(struct dma_buf *buf,
+					    enum dma_data_direction dir)
+{
+	struct virtio_gpu_object *bo = gem_to_virtio_gpu_obj(buf->priv);
+	long ret;
+
+	if (!bo->cpu_transfer)
+		return 0;
+
+	/*
+	 * The dma-buf core waits for the buffer's fences only after this hook,
+	 * and the control queue orders the transfer after a writer only when
+	 * that writer is a virgl context. Wait for every writer, such as a
+	 * Venus ring or another device, before the host reads its storage.
+	 */
+	ret = dma_resv_wait_timeout(buf->resv, DMA_RESV_USAGE_WRITE, true,
+				    MAX_SCHEDULE_TIMEOUT);
+	if (ret < 0)
+		return ret;
+
+	/* A write may cover part of the buffer, so every access starts from
+	 * the host's content. */
+	return virtgpu_dma_buf_transfer(buf, false);
+}
+
+static int virtgpu_dma_buf_end_cpu_access(struct dma_buf *buf,
+					  enum dma_data_direction dir)
+{
+	if (dir == DMA_FROM_DEVICE)
+		return 0;
+	return virtgpu_dma_buf_transfer(buf, true);
+}
+
 static const struct virtio_dma_buf_ops virtgpu_dmabuf_ops =  {
 	.ops = {
 		.attach = virtio_dma_buf_attach,
 		.detach = drm_gem_map_detach,
 		.map_dma_buf = virtgpu_gem_map_dma_buf,
 		.unmap_dma_buf = virtgpu_gem_unmap_dma_buf,
+		.begin_cpu_access = virtgpu_dma_buf_begin_cpu_access,
+		.end_cpu_access = virtgpu_dma_buf_end_cpu_access,
 		.release = drm_gem_dmabuf_release,
 		.mmap = drm_gem_dmabuf_mmap,
 		.vmap = drm_gem_dmabuf_vmap,
