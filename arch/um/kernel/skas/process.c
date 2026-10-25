@@ -31,7 +31,7 @@ static int __init start_kernel_proc(void *unused)
 
 char cpu_irqstacks[NR_CPUS][THREAD_SIZE] __aligned(THREAD_SIZE);
 
-int __init start_uml(void)
+int __init __no_stack_protector start_uml(void)
 {
 	stack_protections((unsigned long) &cpu_irqstacks[0]);
 #ifndef UML_HOST_DARWIN
