@@ -40,6 +40,8 @@ struct irq_reg {
 	bool active;
 	bool pending;
 	bool wakeup;
+	/* A wake source only for a suspend the guest started itself. */
+	bool guest_wakeup;
 #ifdef CONFIG_UML_TIME_TRAVEL_SUPPORT
 	bool pending_event;
 	void (*timetravel_handler)(int, int, void *,
@@ -587,6 +589,11 @@ void um_irqs_suspend(void)
 {
 	struct irq_entry *entry;
 	unsigned long flags;
+	/*
+	 * The host's own suspend ends only with the host's wake: the
+	 * descriptors that wake the guest's suspends stay quiet for it.
+	 */
+	bool guest_suspend = !um_suspend_host_requested();
 
 	irqs_suspended = true;
 
@@ -606,6 +613,7 @@ void um_irqs_suspend(void)
 			 * any FDs that should be suspended.
 			 */
 			if (entry->reg[t].wakeup ||
+			    (guest_suspend && entry->reg[t].guest_wakeup) ||
 			    entry->reg[t].irq == SIGIO_WRITE_IRQ
 #ifdef CONFIG_UML_TIME_TRAVEL_SUPPORT
 			    || entry->reg[t].timetravel_handler
@@ -658,7 +666,7 @@ void um_irqs_resume(void)
  * any of them is input for the interrupt.  Every one of them wakes the
  * suspended system, so every one carries the setting.
  */
-static int normal_irq_set_wake(struct irq_data *d, unsigned int on)
+static void set_irq_wake_flag(int irq, bool on, bool guest_only)
 {
 	struct irq_entry *entry;
 	unsigned long flags;
@@ -671,16 +679,35 @@ static int normal_irq_set_wake(struct irq_data *d, unsigned int on)
 			if (!entry->reg[t].events)
 				continue;
 
-			if (entry->reg[t].irq != d->irq)
+			if (entry->reg[t].irq != irq)
 				continue;
-			entry->reg[t].wakeup = on;
+			if (guest_only)
+				entry->reg[t].guest_wakeup = on;
+			else
+				entry->reg[t].wakeup = on;
 		}
 	}
 	raw_spin_unlock_irqrestore(&irq_lock, flags);
+}
+
+static int normal_irq_set_wake(struct irq_data *d, unsigned int on)
+{
+	set_irq_wake_flag(d->irq, on, false);
 	return 0;
 }
+
+void um_irq_set_guest_wake(int irq, bool on)
+{
+	set_irq_wake_flag(irq, on, true);
+}
+EXPORT_SYMBOL(um_irq_set_guest_wake);
 #else
 #define normal_irq_set_wake NULL
+
+void um_irq_set_guest_wake(int irq, bool on)
+{
+}
+EXPORT_SYMBOL(um_irq_set_guest_wake);
 #endif
 
 /*

@@ -86,6 +86,7 @@ extern void fatal_sigsegv(void) __attribute__ ((noreturn));
 void um_idle_sleep(void);
 void um_suspend_notify_entered(void);
 int um_suspend_wake_requested(void);
+int um_suspend_host_requested(void);
 
 void kasan_map_memory(void *start, size_t len);
 
