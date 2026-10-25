@@ -118,6 +118,13 @@ struct virtio_gpu_object {
 	bool host3d_blob, guest_blob;
 	uint32_t blob_mem, blob_flags;
 
+	/*
+	 * Level 0 of a classic 3D resource that a dma-buf can map: a single
+	 * 2D image whose guest pages hold a copy of the host's storage.
+	 */
+	bool cpu_transfer;
+	struct drm_virtgpu_3d_box cpu_transfer_box;
+
 	int uuid_state;
 	uuid_t uuid;
 };
