@@ -299,6 +299,12 @@ enum v4l2_xfer_func {
 	V4L2_XFER_FUNC_NONE        = 5,
 	V4L2_XFER_FUNC_DCI_P3      = 6,
 	V4L2_XFER_FUNC_SMPTE2084   = 7,
+	/*
+	 * ITU-R BT.2100 hybrid log-gamma. Upstream V4L2 has no value for it;
+	 * this one is a local extension. If upstream adds HLG, adopt its
+	 * value here and in the Virtio video wire table.
+	 */
+	V4L2_XFER_FUNC_HLG         = 8,
 #ifdef __KERNEL__
 	/*
 	 * Largest supported transfer function value, assigned by the compiler,
