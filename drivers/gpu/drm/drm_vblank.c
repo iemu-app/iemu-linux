@@ -247,12 +247,19 @@ static u32 __get_vblank_counter(struct drm_device *dev, unsigned int pipe)
  */
 static void drm_reset_vblank_timestamp(struct drm_device *dev, unsigned int pipe)
 {
+	struct drm_vblank_crtc *vblank = drm_vblank_crtc(dev, pipe);
 	u32 cur_vblank;
 	bool rc;
 	ktime_t t_vblank;
 	int count = DRM_TIMESTAMP_MAXRETRIES;
 
 	spin_lock(&dev->vblank_time_lock);
+
+	/*
+	 * The stored timestamp restarts here, at the present, so a vblank
+	 * timer that ran before no longer has a grid the count continues on.
+	 */
+	vblank->vblank_timer.grid_interval = 0;
 
 	/*
 	 * sample the current counter to avoid random jumps
@@ -558,6 +565,11 @@ int drm_vblank_init(struct drm_device *dev, unsigned int num_crtcs)
 		init_waitqueue_head(&vblank->queue);
 		timer_setup(&vblank->disable_timer, vblank_disable_fn, 0);
 		seqlock_init(&vblank->seqlock);
+		/*
+		 * A modeset's first timestamp query takes the lock before any
+		 * timer was started.
+		 */
+		spin_lock_init(&vblank->vblank_timer.interval_lock);
 
 		ret = drmm_add_action_or_reset(dev, drm_vblank_init_release,
 					       vblank);
@@ -2215,8 +2227,18 @@ static enum hrtimer_restart drm_vblank_timer_function(struct hrtimer *timer)
  * @crtc: the CRTC
  *
  * Drivers should call this function from their CRTC's enable_vblank
- * function to start a vblank timer. The timer will fire after the duration
- * of a full frame. drm_crtc_vblank_cancel_timer() disables a running timer.
+ * function to start a vblank timer. drm_crtc_vblank_cancel_timer() disables a
+ * running timer.
+ *
+ * The first timer of a CRTC, and the first one after the CRTC's vblank was
+ * turned off and on again with drm_crtc_vblank_off() and drm_crtc_vblank_on()
+ * or after the frame duration changed, fires after the duration of a full
+ * frame. One that is started again after a cancellation with the same frame
+ * duration keeps the grid it ran on: it fires at the first of the instants it
+ * would have fired at had it never stopped that lies in the future, so the
+ * vblanks that follow are on the same grid as the ones before the stop, and
+ * the vblank counter, which the core derives from the timestamps for a driver
+ * without a hardware counter, advances by the whole frames that elapsed.
  *
  * Returns:
  * 0 on success, or a negative errno code otherwise.
@@ -2225,22 +2247,49 @@ int drm_crtc_vblank_start_timer(struct drm_crtc *crtc)
 {
 	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
 	struct drm_vblank_crtc_timer *vtimer = &vblank->vblank_timer;
+	ktime_t interval;
+
+	assert_spin_locked(&crtc->dev->vblank_time_lock);
 
 	if (!vtimer->crtc) {
 		/*
 		 * Set up the data structures on the first invocation.
 		 */
 		vtimer->crtc = crtc;
-		spin_lock_init(&vtimer->interval_lock);
 		hrtimer_setup(&vtimer->timer, drm_vblank_timer_function,
 			      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	}
 
 	drm_calc_timestamping_constants(crtc, &crtc->mode);
+	interval = ns_to_ktime(vblank->framedur_ns);
 
 	scoped_guard(spinlock_irqsave, &vtimer->interval_lock) {
-		vtimer->interval = ns_to_ktime(vblank->framedur_ns);
-		hrtimer_start(&vtimer->timer, vtimer->interval, HRTIMER_MODE_REL);
+		vtimer->interval = interval;
+
+		if (vtimer->grid_interval && vtimer->grid_interval == interval) {
+			/*
+			 * The expiry the timer last had lies on its grid,
+			 * whether it fired, was cancelled while pending, or is
+			 * queued and overdue. Arm the first instant of that grid
+			 * after now. It is computed here rather than forwarded
+			 * on the timer, which may be queued, or running a
+			 * callback that a cancel did not wait for.
+			 */
+			ktime_t expires = hrtimer_get_expires(&vtimer->timer);
+			ktime_t now = ktime_get();
+
+			if (!ktime_after(expires, now)) {
+				s64 behind = ktime_to_ns(ktime_sub(now, expires));
+
+				expires = ktime_add_ns(expires,
+						       (ktime_divns(behind, interval) + 1) *
+							       ktime_to_ns(interval));
+			}
+			hrtimer_start(&vtimer->timer, expires, HRTIMER_MODE_ABS);
+		} else {
+			hrtimer_start(&vtimer->timer, interval, HRTIMER_MODE_REL);
+		}
+		vtimer->grid_interval = interval;
 	}
 
 	return 0;
@@ -2282,7 +2331,8 @@ EXPORT_SYMBOL(drm_crtc_vblank_cancel_timer);
  *
  * The helper drm_crtc_vblank_get_vblank_timeout() returns the next vblank
  * timestamp of the CRTC's vblank timer according to the timer's expiry
- * time.
+ * time. A timer that is not running has no vblank to report and stands for
+ * the present.
  */
 void drm_crtc_vblank_get_vblank_timeout(struct drm_crtc *crtc, ktime_t *vblank_time)
 {
@@ -2290,8 +2340,21 @@ void drm_crtc_vblank_get_vblank_timeout(struct drm_crtc *crtc, ktime_t *vblank_t
 	struct drm_vblank_crtc_timer *vtimer = &vblank->vblank_timer;
 	u64 cur_count;
 	ktime_t cur_time;
+	ktime_t interval;
+	unsigned long flags;
 
-	if (!READ_ONCE(vblank->enabled)) {
+	/*
+	 * The timer is armed before the core marks the vblank enabled and
+	 * counts the vblanks that passed while it was off. The vblank to count
+	 * then is the one before the timer's first expiry, which is on the
+	 * timer's grid, not the present: a count and a timestamp that stand
+	 * for an instant in between would not continue the grid.
+	 */
+	spin_lock_irqsave(&vtimer->interval_lock, flags);
+	interval = vtimer->interval;
+	spin_unlock_irqrestore(&vtimer->interval_lock, flags);
+
+	if (!interval) {
 		*vblank_time = ktime_get();
 		return;
 	}
@@ -2317,6 +2380,6 @@ void drm_crtc_vblank_get_vblank_timeout(struct drm_crtc *crtc, ktime_t *vblank_t
 	 * and what the vblank core expects. Therefore we need to always
 	 * correct the timestamp by one frame.
 	 */
-	*vblank_time = ktime_sub(*vblank_time, vtimer->interval);
+	*vblank_time = ktime_sub(*vblank_time, interval);
 }
 EXPORT_SYMBOL(drm_crtc_vblank_get_vblank_timeout);

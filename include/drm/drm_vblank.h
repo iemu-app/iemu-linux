@@ -121,6 +121,13 @@ struct drm_vblank_crtc_timer {
 	 */
 	ktime_t interval;
 	/**
+	 * @grid_interval: Duration between two vblanks of the grid that the
+	 * timer's last expiry lies on, or zero when there is no such grid. A
+	 * timer that starts again with the same duration keeps the grid.
+	 * Protected by &drm_device.vblank_time_lock.
+	 */
+	ktime_t grid_interval;
+	/**
 	 * @crtc: The timer's CRTC
 	 */
 	struct drm_crtc *crtc;
