@@ -52,6 +52,14 @@ _Static_assert(UML_ARM64_FAULT_EXECUTE == DARWIN_UML_FAULT_EXECUTE,
 	       "fault execute bit drift");
 _Static_assert(UML_ARM64_FAULT_PAGE == DARWIN_UML_FAULT_PAGE,
 	       "fault page trap drift");
+/* The kernel tells the host how the guest ends with its own spelling of the
+ * bridge's shutdown kinds. */
+_Static_assert(UML_SHUTDOWN_POWER_OFF == DARWIN_UML_SHUTDOWN_POWER_OFF,
+	       "power-off shutdown kind drift");
+_Static_assert(UML_SHUTDOWN_HALT == DARWIN_UML_SHUTDOWN_HALT,
+	       "halt shutdown kind drift");
+_Static_assert(UML_SHUTDOWN_RESTART == DARWIN_UML_SHUTDOWN_RESTART,
+	       "restart shutdown kind drift");
 /* The kernel side reads an arm64 task's SME registers through its mirror. */
 _Static_assert(UML_ARM64_FP_REGISTERS_SIZE ==
 	       DARWIN_UML_ABI_GUEST_SME_REGISTERS_OFFSET,
