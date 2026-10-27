@@ -3542,6 +3542,18 @@ struct ext4_group_info {
 	ext4_grpblk_t	bb_largest_free_order;/* order of largest frag in BG */
 	ext4_group_t	bb_group;	/* Group number */
 	struct          list_head bb_prealloc_list;
+	/*
+	 * While bb_prealloc_list holds inode preallocations, the group keeps
+	 * its allocator state in memory: references to its in-core bitmap and
+	 * buddy folios in s_buddy_cache and to its on-disk block bitmap
+	 * buffer, so that releasing an inode preallocation never allocates
+	 * (see ext4_mb_pa_refs_get() in mballoc.c).  All of this is protected
+	 * by the group lock.
+	 */
+	unsigned int	bb_inode_pa_count;	/* inode PAs on bb_prealloc_list */
+	struct folio	*bb_pa_bitmap_folio;
+	struct folio	*bb_pa_buddy_folio;
+	struct buffer_head *bb_pa_bitmap_bh;
 #ifdef DOUBLE_CHECK
 	void            *bb_bitmap;
 #endif
