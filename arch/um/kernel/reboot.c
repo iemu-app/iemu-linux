@@ -9,6 +9,7 @@
 #include <linux/spinlock.h>
 #include <linux/slab.h>
 #include <linux/oom.h>
+#include <linux/notifier.h>
 #include <linux/reboot.h>
 #include <kern_util.h>
 #include <os.h>
@@ -43,22 +44,72 @@ void uml_cleanup(void)
 	kill_off_processes();
 }
 
-void machine_restart(char * __unused)
+static void uml_report_shutdown(int kind, const char *command)
 {
+#ifdef UML_HOST_DARWIN
+	darwin_uml_guest_shutdown(kind, command);
+#endif
+}
+
+/*
+ * The host is told how the guest ends before the exitcalls run, so that the
+ * intent stays on record if one of them never returns.
+ */
+void machine_restart(char *command)
+{
+	uml_report_shutdown(UML_SHUTDOWN_RESTART, command);
 	uml_cleanup();
 	reboot_skas();
 }
 
 void machine_power_off(void)
 {
+	uml_report_shutdown(UML_SHUTDOWN_POWER_OFF, NULL);
 	uml_cleanup();
 	halt_skas();
 }
 
 void machine_halt(void)
 {
-	machine_power_off();
+	uml_report_shutdown(UML_SHUTDOWN_HALT, NULL);
+	uml_cleanup();
+	halt_skas();
 }
+
+/*
+ * kernel_restart_prepare() and kernel_shutdown_prepare() run device_shutdown()
+ * before machine_restart(), machine_halt() and machine_power_off(), and a
+ * driver whose .shutdown never returns would keep the intent from the host.
+ * The reboot notifiers run first, so the intent is reported from one as well;
+ * the report machine_*() makes later replaces it.
+ */
+static int uml_shutdown_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	switch (action) {
+	case SYS_RESTART:
+		uml_report_shutdown(UML_SHUTDOWN_RESTART, data);
+		break;
+	case SYS_HALT:
+		uml_report_shutdown(UML_SHUTDOWN_HALT, NULL);
+		break;
+	case SYS_POWER_OFF:
+		uml_report_shutdown(UML_SHUTDOWN_POWER_OFF, NULL);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block uml_shutdown_nb = {
+	.notifier_call = uml_shutdown_notify,
+	.priority = INT_MAX,
+};
+
+static int register_shutdown_report(void)
+{
+	return register_reboot_notifier(&uml_shutdown_nb);
+}
+core_initcall(register_shutdown_report);
 
 static int sys_power_off_handler(struct sys_off_data *data)
 {

@@ -354,6 +354,16 @@ extern void initial_thread_cb_skas(void (*proc)(void *),
 				 void *arg);
 extern void halt_skas(void);
 extern void reboot_skas(void);
+/*
+ * How the guest ends, as the bridge's DARWIN_UML_SHUTDOWN_* kinds, which
+ * kernel code cannot include; os-Darwin/skas/process.c checks the values.
+ */
+#define UML_SHUTDOWN_POWER_OFF	1
+#define UML_SHUTDOWN_HALT	2
+#define UML_SHUTDOWN_RESTART	3
+#ifdef UML_HOST_DARWIN
+extern void darwin_uml_guest_shutdown(int kind, const char *command);
+#endif
 
 /* irq.c */
 extern int os_waiting_for_events_epoll(void);
