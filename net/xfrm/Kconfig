@@ -79,6 +79,29 @@ config XFRM_STATISTICS
 
 	  If unsure, say N.
 
+config XFRM_SPI_PER_DESTINATION
+	bool "Allow one SPI on several destination addresses"
+	depends on XFRM
+	help
+	  Make an SPI unique per destination address, protocol and mark, as
+	  it was before Linux 6.17, so that one SPI value may be reserved for
+	  two destination addresses. Linux 6.17 made it unique per protocol
+	  for the whole network namespace, whatever the destination
+	  (commit 94f39804d891, which closed CVE-2025-39797), and refuses the
+	  second reservation.
+
+	  Android's IKE daemon and the platform's IPsec tunnel tests reserve
+	  one SPI for the local and the remote outer address of a tunnel, so
+	  the Android common kernel reverts that change and the commit that
+	  followed it (cd8ae32e4e46, which stops xfrm_alloc_spi() from
+	  returning 0). With this option the allocator is the Android common
+	  kernel's, as it was before 6.17: it looks an SPI up and then
+	  inserts it under separate locks, which 94f39804d891 had joined, so
+	  two concurrent allocations of one SPI for one destination can both
+	  succeed.
+
+	  If unsure, say N.
+
 # This option selects XFRM_ALGO along with the AH authentication algorithms that
 # RFC 8221 lists as MUST be implemented.
 config XFRM_AH
