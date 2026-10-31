@@ -144,7 +144,7 @@ struct virtio_gpu_host_blob *virtio_gpu_host_blob_create(size_t size)
 	params.ctx_id = ctx_id;
 	params.size = ALIGN(size, VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT);
 
-	ret = virtio_gpu_vram_create(vgdev, &params, &bo);
+	ret = virtio_gpu_vram_create(vgdev, &params, &bo, false);
 	/*
 	 * Queueing a command does not send it: the context, the blob and its
 	 * mapping wait in the control queue until a caller notifies. A DRM

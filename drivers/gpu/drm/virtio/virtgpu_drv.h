@@ -56,6 +56,32 @@
 #define STATE_OK 1
 #define STATE_ERR 2
 
+/*
+ * wait_event_timeout() for a task that waits for the host's answer to a
+ * command it queued, in a sleep the freezer can freeze. A host that holds its
+ * answers while the system suspends would otherwise keep the task, whose sleep
+ * is uninterruptible, from freezing, and the suspend would fail. The wait stays
+ * uninterruptible so that a signal cannot abandon a command the host still
+ * answers. A frozen task keeps what it holds, so the caller must hold no lock
+ * (lockdep warns of it). A wakeup that arrives while the task is frozen is kept
+ * until the thaw, so the timeout behaves as wait_event_timeout()'s does.
+ */
+#define __virtio_gpu_wait_host_timeout(wq_head, condition, timeout)	\
+	___wait_event(wq_head, ___wait_cond_timeout(condition),		\
+		      TASK_UNINTERRUPTIBLE | TASK_FREEZABLE, 0, timeout,	\
+		      __ret = schedule_timeout(__ret))
+
+#define virtio_gpu_wait_host_timeout(wq_head, condition, timeout)	\
+({									\
+	long __ret = timeout;						\
+	might_sleep();							\
+	if (!___wait_cond_timeout(condition))				\
+		__ret = __virtio_gpu_wait_host_timeout(wq_head,		\
+						       condition,	\
+						       timeout);	\
+	__ret;								\
+})
+
 #define MAX_CAPSET_ID 63
 #define MAX_RINGS 64
 
@@ -117,6 +143,15 @@ struct virtio_gpu_object {
 	bool from_host_pending;
 	bool host3d_blob, guest_blob;
 	uint32_t blob_mem, blob_flags;
+
+	/*
+	 * The host's answer to the command that created the resource, for a
+	 * creation that waits for it (a fenced 2D or 3D resource, or a blob a
+	 * resource-creation ioctl made): create_answered is set, with release
+	 * ordering, once create_resp holds the response type.
+	 */
+	u32 create_resp;
+	bool create_answered;
 
 	/*
 	 * Level 0 of a classic 3D resource that a dma-buf can map: a single
@@ -469,7 +504,8 @@ virtio_gpu_cmd_resource_create_blob(struct virtio_gpu_device *vgdev,
 				    struct virtio_gpu_object *bo,
 				    struct virtio_gpu_object_params *params,
 				    struct virtio_gpu_mem_entry *ents,
-				    uint32_t nents);
+				    uint32_t nents,
+				    struct virtio_gpu_object_array *objs);
 void
 virtio_gpu_cmd_set_scanout_blob(struct virtio_gpu_device *vgdev,
 				uint32_t scanout_id,
@@ -506,6 +542,8 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_object_params *params,
 			     struct virtio_gpu_object **bo_ptr,
 			     struct virtio_gpu_fence *fence);
+int virtio_gpu_object_wait_created(struct virtio_gpu_device *vgdev,
+				   struct virtio_gpu_object *bo);
 
 bool virtio_gpu_is_shmem(struct virtio_gpu_object *bo);
 
@@ -537,7 +575,8 @@ void virtio_gpu_host_blob_unregister(struct virtio_gpu_device *vgdev);
 bool virtio_gpu_is_vram(struct virtio_gpu_object *bo);
 int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 			   struct virtio_gpu_object_params *params,
-			   struct virtio_gpu_object **bo_ptr);
+			   struct virtio_gpu_object **bo_ptr,
+			   bool wait_created);
 struct sg_table *virtio_gpu_vram_map_dma_buf(struct virtio_gpu_object *bo,
 					     struct device *dev,
 					     enum dma_data_direction dir);

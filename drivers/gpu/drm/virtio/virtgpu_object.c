@@ -200,6 +200,34 @@ static int virtio_gpu_object_shmem_init(struct virtio_gpu_device *vgdev,
 	return 0;
 }
 
+/*
+ * Wait for the host's answer to a creation that kept its object alive through
+ * the command's object array, and report a refusal: the host creates resources
+ * in order, so an object it refused never exists there. Returns 0 when the
+ * host made the resource or did not answer in time. The caller holds no lock,
+ * so the freezer may freeze the wait: a fenced creation queued its command and
+ * released the object's reservation, and a blob's command never locked it.
+ */
+int virtio_gpu_object_wait_created(struct virtio_gpu_device *vgdev,
+				   struct virtio_gpu_object *bo)
+{
+	u32 resp;
+
+	/* Nothing has kicked the queue yet. */
+	virtio_gpu_notify(vgdev);
+	if (!virtio_gpu_wait_host_timeout(vgdev->ctrlq.ack_queue,
+					  smp_load_acquire(&bo->create_answered),
+					  15 * HZ)) {
+		DRM_ERROR_RATELIMITED("resource %u: no answer to its creation\n",
+				      bo->hw_res_handle);
+		return 0;
+	}
+	resp = READ_ONCE(bo->create_resp);
+	if (resp < VIRTIO_GPU_RESP_ERR_UNSPEC)
+		return 0;
+	return resp == VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY ? -ENOMEM : -EINVAL;
+}
+
 int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 			     struct virtio_gpu_object_params *params,
 			     struct virtio_gpu_object **bo_ptr,
@@ -246,20 +274,59 @@ int virtio_gpu_object_create(struct virtio_gpu_device *vgdev,
 		if (params->blob_mem == VIRTGPU_BLOB_MEM_GUEST)
 			bo->guest_blob = true;
 
+		/*
+		 * A blob takes no fence: its command holds the object through an
+		 * array of its own until the answer is processed, so a refusal
+		 * can release the object while the command is still in flight.
+		 */
+		ret = -ENOMEM;
+		objs = virtio_gpu_array_alloc(1);
+		if (!objs)
+			goto err_free_entry;
+		virtio_gpu_array_add_obj(objs, &bo->base.base);
+
 		virtio_gpu_cmd_resource_create_blob(vgdev, bo, params,
-						    ents, nents);
-	} else if (params->virgl) {
-		virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
-						  objs, fence);
-		virtio_gpu_object_attach(vgdev, bo, ents, nents);
+						    ents, nents, objs);
+		ret = virtio_gpu_object_wait_created(vgdev, bo);
+		if (ret)
+			goto err_refused_blob;
 	} else {
-		virtio_gpu_cmd_create_resource(vgdev, bo, params,
-					       objs, fence);
+		if (params->virgl)
+			virtio_gpu_cmd_resource_create_3d(vgdev, bo, params,
+							  objs, fence);
+		else
+			virtio_gpu_cmd_create_resource(vgdev, bo, params,
+						       objs, fence);
+		/*
+		 * Wait before the attach-backing, so a refused resource gets no
+		 * command the host would answer with an error.
+		 */
+		if (fence) {
+			ret = virtio_gpu_object_wait_created(vgdev, bo);
+			if (ret)
+				goto err_refused;
+		}
 		virtio_gpu_object_attach(vgdev, bo, ents, nents);
 	}
 
 	*bo_ptr = bo;
 	return 0;
+
+err_refused_blob:
+	/* The command owns the entries and frees them with its buffer. */
+	bo->attached = false;
+	ents = NULL;
+err_refused:
+	/*
+	 * The host never made the resource, so release the object without a
+	 * RESOURCE_UNREF and without an attach-backing it would answer with an
+	 * error. The command's array still holds a reference until its
+	 * response is processed.
+	 */
+	bo->created = false;
+	kvfree(ents);
+	drm_gem_object_put(&bo->base.base);
+	return ret;
 
 err_put_objs:
 	virtio_gpu_array_put_free(objs);

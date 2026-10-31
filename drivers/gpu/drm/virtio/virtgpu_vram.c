@@ -25,6 +25,8 @@ static void virtio_gpu_vram_free(struct drm_gem_object *obj)
 		virtio_gpu_notify(vgdev);
 		return;
 	}
+	/* The host refused the creation: there is nothing to unreference. */
+	virtio_gpu_cleanup_object(bo);
 }
 
 static const struct vm_operations_struct virtio_gpu_vram_vm_ops = {
@@ -190,10 +192,18 @@ err_remove_node:
 	return ret;
 }
 
+/*
+ * With wait_created the creation waits for the host's answer and fails with
+ * -ENOMEM or -EINVAL when the host refused it, before anything else is sent
+ * for the object. The wait sleeps freezably, so a caller that holds a lock
+ * must not ask for it.
+ */
 int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 			   struct virtio_gpu_object_params *params,
-			   struct virtio_gpu_object **bo_ptr)
+			   struct virtio_gpu_object **bo_ptr,
+			   bool wait_created)
 {
+	struct virtio_gpu_object_array *objs = NULL;
 	struct drm_gem_object *obj;
 	struct virtio_gpu_object_vram *vram;
 	int ret;
@@ -213,6 +223,13 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 			     VIRTIO_GPU_HOST_VISIBLE_ALIGNMENT);
 	drm_gem_private_object_init(vgdev->ddev, obj, params->size);
 
+	if (wait_created) {
+		ret = -ENOMEM;
+		objs = virtio_gpu_array_alloc(1);
+		if (!objs)
+			goto err_release_obj;
+	}
+
 	/* Create fake offset */
 	ret = drm_gem_create_mmap_offset(obj);
 	if (ret)
@@ -222,12 +239,29 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 	if (ret)
 		goto err_release_obj;
 
+	/* The command holds the object until its answer is processed. */
+	if (objs)
+		virtio_gpu_array_add_obj(objs, obj);
 	virtio_gpu_cmd_resource_create_blob(vgdev, &vram->base, params, NULL,
-					    0);
+					    0, objs);
+	if (wait_created) {
+		ret = virtio_gpu_object_wait_created(vgdev, &vram->base);
+		if (ret) {
+			/*
+			 * The host never made the resource: free the object
+			 * without a RESOURCE_UNREF, once the command lets go
+			 * of it.
+			 */
+			vram->base.created = false;
+			drm_gem_object_put(obj);
+			return ret;
+		}
+	}
 	if (params->blob_flags & VIRTGPU_BLOB_FLAG_USE_MAPPABLE) {
 		ret = virtio_gpu_vram_map(&vram->base);
 		if (ret) {
-			virtio_gpu_vram_free(obj);
+			/* The object may still be in the command's array. */
+			drm_gem_object_put(obj);
 			return ret;
 		}
 	}
@@ -236,6 +270,7 @@ int virtio_gpu_vram_create(struct virtio_gpu_device *vgdev,
 	return 0;
 
 err_release_obj:
+	kfree(objs);
 	drm_gem_object_release(obj);
 	kfree(vram);
 	return ret;
