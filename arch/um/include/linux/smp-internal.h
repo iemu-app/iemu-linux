@@ -12,6 +12,8 @@ static inline void prefill_possible_map(void) { }
 
 #endif /* CONFIG_SMP */
 
+#ifndef UML_HOST_DARWIN
 extern char cpu_irqstacks[NR_CPUS][THREAD_SIZE] __aligned(THREAD_SIZE);
+#endif
 
 #endif /* __UM_SMP_INTERNAL_H */
