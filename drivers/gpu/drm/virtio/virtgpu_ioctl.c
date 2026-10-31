@@ -587,7 +587,7 @@ static int virtio_gpu_resource_create_blob_ioctl(struct drm_device *dev,
 	if (guest_blob)
 		ret = virtio_gpu_object_create(vgdev, &params, &bo, NULL);
 	else if (!guest_blob && host3d_blob)
-		ret = virtio_gpu_vram_create(vgdev, &params, &bo);
+		ret = virtio_gpu_vram_create(vgdev, &params, &bo, true);
 	else
 		return -EINVAL;
 

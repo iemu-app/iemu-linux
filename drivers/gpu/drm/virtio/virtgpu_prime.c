@@ -385,8 +385,10 @@ static int virtgpu_dma_buf_init_obj(struct drm_device *dev,
 	params.blob_flags = VIRTGPU_BLOB_FLAG_USE_SHAREABLE;
 	params.size = attach->dmabuf->size;
 
-	virtio_gpu_cmd_resource_create_blob(vgdev, bo, &params,
-					    ents, nents);
+	ret = virtio_gpu_cmd_resource_create_blob(vgdev, bo, &params,
+						  ents, nents, NULL);
+	if (ret)
+		goto err_create;
 	bo->guest_blob = true;
 
 	dma_buf_unpin(attach);
@@ -394,6 +396,10 @@ static int virtgpu_dma_buf_init_obj(struct drm_device *dev,
 
 	return 0;
 
+err_create:
+	/* The refused command freed the entries with its buffer. */
+	dma_buf_unmap_attachment(attach, bo->sgt, DMA_BIDIRECTIONAL);
+	bo->sgt = NULL;
 err_import:
 	dma_buf_unpin(attach);
 err_pin:

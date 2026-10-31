@@ -108,6 +108,28 @@ void virtio_gpu_fence_emit(struct virtio_gpu_device *vgdev,
 	}
 }
 
+/*
+ * Takes back the fence emitted for a command that the ring did not take: no
+ * response will signal it.
+ */
+void virtio_gpu_fence_abort(struct virtio_gpu_device *vgdev,
+			    struct virtio_gpu_fence *fence, int error)
+{
+	struct virtio_gpu_fence_driver *drv = &vgdev->fence_drv;
+	unsigned long irq_flags;
+
+	spin_lock_irqsave(&drv->lock, irq_flags);
+	list_del(&fence->node);
+	dma_fence_set_error(&fence->f, error);
+	dma_fence_signal_locked(&fence->f);
+	if (fence->e) {
+		drm_event_cancel_free(vgdev->ddev, &fence->e->base);
+		fence->e = NULL;
+	}
+	spin_unlock_irqrestore(&drv->lock, irq_flags);
+	dma_fence_put(&fence->f);
+}
+
 void virtio_gpu_fence_event_process(struct virtio_gpu_device *vgdev,
 				    u64 fence_id)
 {
