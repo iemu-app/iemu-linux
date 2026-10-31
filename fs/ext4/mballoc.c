@@ -858,6 +858,22 @@ static int mb_avg_fragment_size_order(struct super_block *sb, ext4_grpblk_t len)
 	return order;
 }
 
+/*
+ * Index @grp in @xa under its own group number. The group lock is held, so
+ * the xarray node can only come from the atomic reserves, and the insert fails
+ * when memory is that short. That is not fatal: a group that is not indexed is
+ * found by the linear traversal the later criteria fall back on, and the next
+ * update of the group's order finds it missing and indexes it again, so the
+ * failure costs a worse choice of group, not an allocation. The caller has
+ * handled it, which is why it must not warn: warn_alloc() prints a stack
+ * trace for every failed atomic allocation, and under memory pressure that
+ * adds to the very pressure that caused it.
+ */
+static int mb_index_group(struct xarray *xa, struct ext4_group_info *grp)
+{
+	return xa_insert(xa, grp->bb_group, grp, GFP_ATOMIC | __GFP_NOWARN);
+}
+
 /* Move group to appropriate avg_fragment_size list */
 static void
 mb_update_avg_fragment_size(struct super_block *sb, struct ext4_group_info *grp)
@@ -871,21 +887,21 @@ mb_update_avg_fragment_size(struct super_block *sb, struct ext4_group_info *grp)
 	old = grp->bb_avg_fragment_size_order;
 	new = grp->bb_fragments == 0 ? -1 :
 	      mb_avg_fragment_size_order(sb, grp->bb_free / grp->bb_fragments);
-	if (new == old)
-		return;
-
-	if (old >= 0)
+	if (new == old) {
+		/* Only a group whose last insert failed is missing. */
+		if (new < 0 || xa_load(&sbi->s_mb_avg_fragment_size[new],
+				       grp->bb_group))
+			return;
+	} else if (old >= 0) {
 		xa_erase(&sbi->s_mb_avg_fragment_size[old], grp->bb_group);
+	}
 
 	grp->bb_avg_fragment_size_order = new;
 	if (new >= 0) {
-		/*
-		 * Cannot use __GFP_NOFAIL because we hold the group lock.
-		 * Although allocation for insertion may fails, it's not fatal
-		 * as we have linear traversal to fall back on.
-		 */
-		int err = xa_insert(&sbi->s_mb_avg_fragment_size[new],
-				    grp->bb_group, grp, GFP_ATOMIC);
+		/* Cannot use __GFP_NOFAIL because we hold the group lock. */
+		int err = mb_index_group(&sbi->s_mb_avg_fragment_size[new],
+					 grp);
+
 		if (err)
 			mb_debug(sb, "insert group: %u to s_mb_avg_fragment_size[%d] failed, err %d",
 				 grp->bb_group, new, err);
@@ -1252,10 +1268,13 @@ mb_set_largest_free_order(struct super_block *sb, struct ext4_group_info *grp)
 			break;
 
 	/* No need to move between order lists? */
-	if (new == old)
-		return;
-
-	if (old >= 0) {
+	if (new == old) {
+		/* Only a group whose last insert failed is missing. */
+		if (new < 0 || !test_opt2(sb, MB_OPTIMIZE_SCAN) ||
+		    !grp->bb_free ||
+		    xa_load(&sbi->s_mb_largest_free_orders[new], grp->bb_group))
+			return;
+	} else if (old >= 0) {
 		struct xarray *xa = &sbi->s_mb_largest_free_orders[old];
 
 		if (!xa_empty(xa) && xa_load(xa, grp->bb_group))
@@ -1264,13 +1283,10 @@ mb_set_largest_free_order(struct super_block *sb, struct ext4_group_info *grp)
 
 	grp->bb_largest_free_order = new;
 	if (test_opt2(sb, MB_OPTIMIZE_SCAN) && new >= 0 && grp->bb_free) {
-		/*
-		 * Cannot use __GFP_NOFAIL because we hold the group lock.
-		 * Although allocation for insertion may fails, it's not fatal
-		 * as we have linear traversal to fall back on.
-		 */
-		int err = xa_insert(&sbi->s_mb_largest_free_orders[new],
-				    grp->bb_group, grp, GFP_ATOMIC);
+		/* Cannot use __GFP_NOFAIL because we hold the group lock. */
+		int err = mb_index_group(&sbi->s_mb_largest_free_orders[new],
+					 grp);
+
 		if (err)
 			mb_debug(sb, "insert group: %u to s_mb_largest_free_orders[%d] failed, err %d",
 				 grp->bb_group, new, err);
