@@ -510,8 +510,15 @@ static inline bool ext4_es_must_keep(struct extent_status *es)
 
 static inline struct extent_status *__es_alloc_extent(bool nofail)
 {
+	/*
+	 * Every caller handles the failure: a cache fill is dropped and the
+	 * extent tree is read again later, and the first attempt of an insert
+	 * or removal retries with an extent preallocated under __GFP_NOFAIL.
+	 * It needs no warning.
+	 */
 	if (!nofail)
-		return kmem_cache_alloc(ext4_es_cachep, GFP_ATOMIC);
+		return kmem_cache_alloc(ext4_es_cachep,
+					GFP_ATOMIC | __GFP_NOWARN);
 
 	return kmem_cache_zalloc(ext4_es_cachep, GFP_KERNEL | __GFP_NOFAIL);
 }
