@@ -386,7 +386,7 @@ static int virtgpu_dma_buf_init_obj(struct drm_device *dev,
 	params.size = attach->dmabuf->size;
 
 	virtio_gpu_cmd_resource_create_blob(vgdev, bo, &params,
-					    ents, nents);
+					    ents, nents, NULL);
 	bo->guest_blob = true;
 
 	dma_buf_unpin(attach);
