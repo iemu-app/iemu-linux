@@ -275,8 +275,14 @@ void uml_start_secondary(void *opaque)
 	struct mm_struct *mm = &init_mm;
 	struct task_struct *idle;
 
+#ifdef UML_HOST_DARWIN
+	/* The carrier takes its signal stack from the host, not from the
+	 * kernel image. */
+	set_sigstack(NULL, 0);
+#else
 	stack_protections((unsigned long) &cpu_irqstacks[cpu]);
 	set_sigstack(&cpu_irqstacks[cpu], THREAD_SIZE);
+#endif
 
 	set_cpu_present(cpu, true);
 	os_futex_wait(&cpu_states[cpu], UML_CPU_PAUSED);
