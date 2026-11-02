@@ -87,17 +87,6 @@ static int buffer_data(struct line *line, const u8 *buf, size_t len)
 {
 	int end, room;
 
-	if (line->buffer == NULL) {
-		line->buffer = kmalloc(LINE_BUFSIZE, GFP_ATOMIC);
-		if (line->buffer == NULL) {
-			printk(KERN_ERR "buffer_data - atomic allocation "
-			       "failed\n");
-			return 0;
-		}
-		line->head = line->buffer;
-		line->tail = line->buffer;
-	}
-
 	room = write_room(line);
 	len = (len > room) ? room : len;
 
@@ -288,10 +277,40 @@ int line_setup_irq(int fd, int input, int output, struct line *line, void *data)
 	return 0;
 }
 
+/*
+ * A line's ring is allocated when the line first opens and kept, so a write,
+ * which runs with the line's lock held, never allocates. write_room() then
+ * reports only room the ring has, which the line discipline relies on: it
+ * writes a character it has room for without checking what write() returns.
+ */
+static int line_alloc_buffer(struct line *line)
+{
+	unsigned long flags;
+	u8 *buffer;
+
+	if (line->buffer)
+		return 0;
+
+	buffer = kmalloc(LINE_BUFSIZE, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+
+	spin_lock_irqsave(&line->lock, flags);
+	line->buffer = buffer;
+	line->head = buffer;
+	line->tail = buffer;
+	spin_unlock_irqrestore(&line->lock, flags);
+	return 0;
+}
+
 static int line_activate(struct tty_port *port, struct tty_struct *tty)
 {
 	int ret;
 	struct line *line = tty->driver_data;
+
+	ret = line_alloc_buffer(line);
+	if (ret)
+		return ret;
 
 	ret = enable_chan(line);
 	if (ret)
