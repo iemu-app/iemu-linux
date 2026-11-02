@@ -303,6 +303,7 @@ static int virtsnd_pcm_prepare(struct snd_pcm_substream *substream)
 	 * into the middle of the restarted buffer.
 	 */
 	vss->hw_ptr = 0;
+	vss->elapsed_bytes = 0;
 	vss->xfer_xrun = false;
 	vss->suspended = false;
 	vss->msg_count = 0;

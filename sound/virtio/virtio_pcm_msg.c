@@ -317,23 +317,19 @@ static void virtsnd_pcm_msg_complete(struct virtio_pcm_msg *msg,
 	struct virtio_pcm_substream *vss = msg->substream;
 
 	/*
-	 * hw_ptr always indicates the buffer position of the first I/O message
-	 * in the virtqueue. Therefore, on each completion of an I/O message,
-	 * the hw_ptr value is unconditionally advanced.
+	 * Each completion of an I/O message is progress of the substream. The
+	 * elapsed-period work moves hw_ptr by it and tells the ALSA core.
 	 */
 	guard(spinlock)(&vss->lock);
 	/*
 	 * If the capture substream returned an incorrect status, then just
-	 * increase the hw_ptr by the message size.
+	 * count the message size.
 	 */
 	if (vss->direction == SNDRV_PCM_STREAM_PLAYBACK ||
 	    written_bytes <= sizeof(msg->status))
-		vss->hw_ptr += msg->length;
+		vss->elapsed_bytes += msg->length;
 	else
-		vss->hw_ptr += written_bytes - sizeof(msg->status);
-
-	if (vss->hw_ptr >= vss->buffer_bytes)
-		vss->hw_ptr -= vss->buffer_bytes;
+		vss->elapsed_bytes += written_bytes - sizeof(msg->status);
 
 	msg->length = 0;
 
