@@ -282,7 +282,6 @@ static int virtsnd_pcm_prepare(struct snd_pcm_substream *substream)
 		}
 
 		vss->buffer_bytes = snd_pcm_lib_buffer_bytes(substream);
-		vss->hw_ptr = 0;
 	} else {
 		struct snd_pcm_runtime *runtime = substream->runtime;
 		unsigned int buffer_bytes = snd_pcm_lib_buffer_bytes(substream);
@@ -296,6 +295,14 @@ static int virtsnd_pcm_prepare(struct snd_pcm_substream *substream)
 			return rc;
 	}
 
+	/*
+	 * The ALSA core restarts the substream at the beginning of the buffer
+	 * after a prepare, and so does the indirect PCM state below. The
+	 * position of the first I/O message must restart there too, also on
+	 * resume: the position the substream had when it was suspended points
+	 * into the middle of the restarted buffer.
+	 */
+	vss->hw_ptr = 0;
 	vss->xfer_xrun = false;
 	vss->suspended = false;
 	vss->msg_count = 0;
@@ -428,6 +435,51 @@ static int virtsnd_pcm_sync_stop(struct snd_pcm_substream *substream)
 	vss->stopped = false;
 
 	return 0;
+}
+
+/**
+ * virtsnd_pcm_suspend() - Release the stream of a substream on the device side
+ *                         before a system suspend.
+ * @vss: VirtIO PCM substream.
+ *
+ * The ALSA core stops a running substream through its trigger and then
+ * synchronizes it, which releases it on the device and marks it suspended. A
+ * substream that was prepared, paused or in an xrun is only marked suspended
+ * in the core: its stream stays on the device, stopped or prepared and with
+ * the periods already written to it, while the driver neither marks it
+ * suspended nor forgets those messages. The suspend of the virtio device
+ * that follows does not reset it: the back-end resets a device whose rings
+ * are disabled when it holds requests, and keeps its streams otherwise. The
+ * restarted substream then met either a device that did not know its stream
+ * and refused to release it, or a stopped stream that refused its parameters
+ * and its prepare, and could not be recovered, nor, for a paused one, opened
+ * again.
+ *
+ * Release the stream while the control queue still works. The device then
+ * holds no request when its rings are disabled, whatever the back-end does
+ * with the device, and the next prepare, or the next open, configures the
+ * stream again.
+ *
+ * Context: Process context. Takes and releases the VirtIO substream spinlock.
+ */
+void virtsnd_pcm_suspend(struct virtio_pcm_substream *vss)
+{
+	struct snd_pcm_runtime *runtime = vss->substream->runtime;
+
+	if (!runtime || runtime->state != SNDRV_PCM_STATE_SUSPENDED ||
+	    vss->suspended)
+		return;
+
+	vss->stopped = true;
+	if (virtsnd_pcm_sync_stop(vss->substream))
+		dev_warn(&vss->snd->vdev->dev,
+			 "SID %u: failed to release the stream for the suspend\n",
+			 vss->sid);
+
+	scoped_guard(spinlock_irqsave, &vss->lock)
+		vss->msg_count = 0;
+	vss->stopped = false;
+	vss->suspended = true;
 }
 
 /**
