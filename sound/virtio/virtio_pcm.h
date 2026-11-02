@@ -28,7 +28,10 @@ struct virtio_pcm_msg;
  * @lock: Spinlock that protects fields shared by interrupt handlers and
  *        substream operators.
  * @buffer_bytes: Current buffer size in bytes.
- * @hw_ptr: Substream hardware pointer value in bytes [0 ... buffer_bytes).
+ * @hw_ptr: Substream hardware pointer value in bytes [0 ... buffer_bytes),
+ *          as the ALSA core has been told of it.
+ * @elapsed_bytes: Bytes the device has completed since, which the
+ *                 elapsed-period work has yet to add to @hw_ptr.
  * @xfer_enabled: Data transfer state (0 - off, 1 - on).
  * @xfer_xrun: Data underflow/overflow state (0 - no xrun, 1 - xrun).
  * @stopped: True if the substream is stopped and must be released on the device
@@ -55,6 +58,7 @@ struct virtio_pcm_substream {
 	spinlock_t lock;
 	size_t buffer_bytes;
 	size_t hw_ptr;
+	size_t elapsed_bytes;
 	bool xfer_enabled;
 	bool xfer_xrun;
 	bool stopped;
