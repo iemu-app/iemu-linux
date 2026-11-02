@@ -33,8 +33,9 @@ struct virtio_pcm_msg;
  * @xfer_xrun: Data underflow/overflow state (0 - no xrun, 1 - xrun).
  * @stopped: True if the substream is stopped and must be released on the device
  *           side.
- * @suspended: True if the substream is suspended and must be reconfigured on
- *             the device side at resume.
+ * @suspended: True if the substream was released on the device side by a
+ *             system suspend since it was last prepared, so that it must be
+ *             reconfigured on the device side at its next prepare.
  * @msgs: Allocated I/O messages.
  * @nmsgs: Number of allocated I/O messages.
  * @msg_last_enqueued: Index of the last I/O message added to the virtqueue.
@@ -125,5 +126,7 @@ int virtsnd_pcm_msg_send(struct virtio_pcm_substream *vss, unsigned long offset,
 			 unsigned long bytes);
 
 unsigned int virtsnd_pcm_msg_pending_num(struct virtio_pcm_substream *vss);
+
+void virtsnd_pcm_suspend(struct virtio_pcm_substream *vss);
 
 #endif /* VIRTIO_SND_PCM_H */

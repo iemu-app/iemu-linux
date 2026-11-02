@@ -368,6 +368,28 @@ static void virtsnd_remove(struct virtio_device *vdev)
 	kfree(snd->event_msgs);
 }
 
+/**
+ * virtsnd_suspend() - Release the streams that a system suspend leaves on the
+ *                     device.
+ * @dev: Device of the VirtIO sound device.
+ *
+ * Context: Process context.
+ * Return: 0.
+ */
+static int virtsnd_suspend(struct device *dev)
+{
+	struct virtio_device *vdev = dev_to_virtio(dev);
+	struct virtio_snd *snd = vdev->priv;
+	unsigned int i;
+
+	for (i = 0; i < snd->nsubstreams; ++i)
+		virtsnd_pcm_suspend(&snd->substreams[i]);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(virtsnd_pm_ops, virtsnd_suspend, NULL);
+
 #ifdef CONFIG_PM_SLEEP
 /**
  * virtsnd_freeze() - Suspend device.
@@ -431,6 +453,7 @@ static unsigned int features[] = {
 
 static struct virtio_driver virtsnd_driver = {
 	.driver.name = KBUILD_MODNAME,
+	.driver.pm = pm_sleep_ptr(&virtsnd_pm_ops),
 	.id_table = id_table,
 	.feature_table = features,
 	.feature_table_size = ARRAY_SIZE(features),
