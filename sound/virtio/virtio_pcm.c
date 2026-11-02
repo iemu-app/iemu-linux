@@ -310,8 +310,37 @@ static void virtsnd_pcm_period_elapsed(struct work_struct *work)
 {
 	struct virtio_pcm_substream *vss =
 		container_of(work, struct virtio_pcm_substream, elapsed_period);
+	struct snd_pcm_substream *substream = vss->substream;
+	size_t period_bytes = snd_pcm_lib_period_bytes(substream);
 
-	snd_pcm_period_elapsed(vss->substream);
+	/*
+	 * The ALSA core learns how far the substream moved from the change of
+	 * hw_ptr, a position inside the buffer, so a move of a whole buffer
+	 * looks to it like none. Completions pile up that far while this work
+	 * cannot run, when the guest stalls or the device delivers late
+	 * completions at once, and the core then saw every period played and
+	 * queued none again: the stream stalled for good, or ran into an xrun
+	 * only when the core's own jiffies check happened to catch the lost
+	 * buffer. Move hw_ptr by one period at a time and update the core
+	 * after each, so that it accounts for every period and stops an
+	 * underrun substream as it would any other.
+	 */
+	guard(pcm_stream_lock_irq)(substream);
+	while (snd_pcm_running(substream)) {
+		size_t bytes;
+
+		scoped_guard(spinlock_irqsave, &vss->lock) {
+			bytes = min(vss->elapsed_bytes, period_bytes);
+			vss->elapsed_bytes -= bytes;
+			vss->hw_ptr += bytes;
+			if (vss->hw_ptr >= vss->buffer_bytes)
+				vss->hw_ptr -= vss->buffer_bytes;
+		}
+		if (!bytes)
+			break;
+
+		snd_pcm_period_elapsed_under_stream_lock(substream);
+	}
 }
 
 /**
