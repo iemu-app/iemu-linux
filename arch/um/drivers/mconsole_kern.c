@@ -126,6 +126,25 @@ void mconsole_log(struct mc_request *req)
 	mconsole_reply(req, "", 0, 0);
 }
 
+/*
+ * The figures /proc/meminfo calls MemTotal, MemAvailable and MemFree, in
+ * bytes.  They come straight from the page counters, so the reply needs
+ * neither a file nor a process context, and a guest whose policy keeps
+ * the console out of /proc/meminfo answers all the same.
+ */
+void mconsole_mem(struct mc_request *req)
+{
+	struct sysinfo info;
+	char reply[96];
+
+	si_meminfo(&info);
+	snprintf(reply, sizeof(reply), "total=%llu available=%llu free=%llu",
+		 (u64) info.totalram * info.mem_unit,
+		 (u64) si_mem_available() << PAGE_SHIFT,
+		 (u64) info.freeram * info.mem_unit);
+	mconsole_reply(req, reply, 0, 0);
+}
+
 void mconsole_proc(struct mc_request *req)
 {
 	struct vfsmount *mnt = proc_mnt;
@@ -196,6 +215,7 @@ void mconsole_proc(struct mc_request *req)
     log <string> - make UML enter <string> into the kernel log\n\
     proc <file> - returns the contents of the UML's /proc/<file>\n\
     stack <pid> - returns the stack of the specified pid\n\
+    mem - returns the memory total=, available= and free=, in bytes\n\
     trim on|off|once - trim page cache the host already caches:\n\
 	periodically, no longer, or all of the cold cache now\n\
 "

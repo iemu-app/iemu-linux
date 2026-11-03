@@ -34,6 +34,7 @@ static struct mconsole_command commands[] = {
 	{ "log", mconsole_log, MCONSOLE_INTR },
 	{ "proc", mconsole_proc, MCONSOLE_PROC },
 	{ "stack", mconsole_stack, MCONSOLE_INTR },
+	{ "mem", mconsole_mem, MCONSOLE_INTR },
 	{ "trim", mconsole_trim, MCONSOLE_PROC },
 };
 
