@@ -29,6 +29,7 @@
 #include <linux/string.h>
 #include <linux/virtio.h>
 #include <linux/virtio_config.h>
+#include <linux/virtio_ids.h>
 #include <linux/virtio_ring.h>
 #include <linux/time-internal.h>
 #include <linux/virtio-uml.h>
@@ -347,11 +348,12 @@ error_close_fds:
  *
  * Only their order pairs a reply with its request, so nothing else may be
  * sent on the socket between the two: sock_lock covers the whole round trip.
- * In-band notifications make every kick such a round trip, sent from any CPU
- * and from atomic context, while another CPU may be reading the device's
- * configuration. A reply read after sock_lock was dropped could be taken by
- * that kick, which would then report a healthy backend as gone, and the
- * reader would take the kick's acknowledgement in its place.
+ * A console kick is such a round trip, and in-band notifications are sent from
+ * any CPU and from atomic context, while another CPU may be reading the
+ * device's configuration. A reply read after sock_lock was dropped could be
+ * taken by that kick, which would then report a healthy backend as gone, and
+ * the reader would take the kick's acknowledgement in its place. A kick that
+ * asks for no reply is kept whole and out of another request's round trip too.
  */
 static int vhost_user_round_trip(struct virtio_uml_device *vu_dev,
 				 struct vhost_user_msg *msg,
@@ -1050,6 +1052,36 @@ static int vhost_user_set_vring_state(struct virtio_uml_device *vu_dev,
 	return vhost_user_send(vu_dev, &msg, NULL, 0);
 }
 
+/*
+ * Notify the backend in-band that @index has new buffers.
+ *
+ * A kick asks for no acknowledgement. The kicking CPU holds sock_lock with
+ * its interrupts off, so a kick that waited would hold it for as long as the
+ * backend's thread takes to be scheduled and to run the queue, and a CPU 0
+ * held there takes no device interrupt meanwhile. A disconnect still shows
+ * here, as a failed send.
+ *
+ * A console kick alone waits for its acknowledgement, and serves the
+ * backend's requests while it waits (vhost_user_wait_resp()). The console
+ * driver spins on its output queue with interrupts off after a kick, and a
+ * backend may wait for the answer to a request of its own, such as a
+ * configuration change, before it reads the kick: a CPU 0 spinning there would
+ * never take the interrupt that answers. Every other driver sleeps, or takes
+ * its buffers back from the queue's interrupt, while its device works.
+ */
+static int vhost_user_kick_inband(struct virtio_uml_device *vu_dev, u32 index)
+{
+	struct vhost_user_msg msg = {
+		.header.request = VHOST_USER_VRING_KICK,
+		.header.size = sizeof(msg.payload.vring_state),
+		.payload.vring_state.index = index,
+	};
+
+	if (vu_dev->vdev.id.device == VIRTIO_ID_CONSOLE)
+		return vhost_user_send(vu_dev, &msg, NULL, 0);
+	return vhost_user_round_trip(vu_dev, &msg, NULL, 0, NULL, 0);
+}
+
 static int vhost_user_set_vring_num(struct virtio_uml_device *vu_dev,
 				    u32 index, u32 num)
 {
@@ -1143,13 +1175,13 @@ static bool vu_notify(struct virtqueue *vq)
 
 	if (info->kick_fd < 0) {
 		/*
-		 * An in-band notification is a synchronous round trip on the
-		 * main socket. Its transient failures are already retried or
-		 * waited out inside that round trip, so anything it reports
-		 * here is a genuine transport failure.
+		 * An in-band notification is a message on the main socket,
+		 * and a console's alone a synchronous round trip. Its
+		 * transient failures are already retried or waited out inside
+		 * it, so anything it reports here is a genuine transport
+		 * failure.
 		 */
-		rc = vhost_user_set_vring_state(vu_dev, VHOST_USER_VRING_KICK,
-						vq->index, 0);
+		rc = vhost_user_kick_inband(vu_dev, vq->index);
 		if (!rc)
 			return true;
 	} else {
