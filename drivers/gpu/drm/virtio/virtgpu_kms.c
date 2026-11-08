@@ -42,6 +42,12 @@ static void virtio_gpu_config_changed_work_func(struct work_struct *work)
 	/* read the config space */
 	virtio_cread_le(vgdev->vdev, struct virtio_gpu_config,
 			events_read, &events_read);
+	/* First: it only queues a work item, and the display waits for the host. */
+	if (vgdev->has_uml_memory_report &&
+	    (events_read & VIRTIO_GPU_EVENT_UML_MEMORY)) {
+		virtio_gpu_memory_report_event(vgdev);
+		events_clear |= VIRTIO_GPU_EVENT_UML_MEMORY;
+	}
 	if (events_read & VIRTIO_GPU_EVENT_DISPLAY) {
 		if (vgdev->num_scanouts) {
 			if (vgdev->has_edid)
@@ -155,6 +161,7 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	INIT_LIST_HEAD(&vgdev->cap_cache);
 	INIT_WORK(&vgdev->config_changed_work,
 		  virtio_gpu_config_changed_work_func);
+	virtio_gpu_memory_report_init(vgdev);
 
 	INIT_WORK(&vgdev->obj_free_work,
 		  virtio_gpu_array_put_free_work);
@@ -200,14 +207,18 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_CONTEXT_INIT))
 		vgdev->has_context_init = true;
 
+	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_MEMORY_REPORT))
+		vgdev->has_uml_memory_report = true;
+
 	DRM_INFO("features: %cvirgl %cedid %cresource_blob %chost_visible",
 		 vgdev->has_virgl_3d    ? '+' : '-',
 		 vgdev->has_edid        ? '+' : '-',
 		 vgdev->has_resource_blob ? '+' : '-',
 		 vgdev->has_host_visible ? '+' : '-');
 
-	DRM_INFO("features: %ccontext_init\n",
-		 vgdev->has_context_init ? '+' : '-');
+	DRM_INFO("features: %ccontext_init %cmemory_report\n",
+		 vgdev->has_context_init ? '+' : '-',
+		 vgdev->has_uml_memory_report ? '+' : '-');
 
 	ret = virtio_find_vqs(vgdev->vdev, 2, vqs, vqs_info, NULL);
 	if (ret) {
@@ -292,6 +303,7 @@ void virtio_gpu_deinit(struct drm_device *dev)
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
 	virtio_gpu_host_blob_unregister(vgdev);
+	virtio_gpu_memory_report_flush(vgdev);
 	flush_work(&vgdev->obj_free_work);
 	flush_work(&vgdev->ctrlq.dequeue_work);
 	flush_work(&vgdev->cursorq.dequeue_work);
