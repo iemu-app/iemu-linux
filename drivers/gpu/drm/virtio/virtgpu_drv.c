@@ -107,6 +107,9 @@ static int virtio_gpu_probe(struct virtio_device *vdev)
 	if (ret)
 		goto err_deinit;
 
+	/* The report is an aid: a driver that cannot create its file still works. */
+	virtio_gpu_memory_report_register(dev->dev_private);
+
 	drm_client_setup(vdev->priv, NULL);
 
 	return 0;
@@ -135,6 +138,7 @@ static void virtio_gpu_remove(struct virtio_device *vdev)
 {
 	struct drm_device *dev = vdev->priv;
 
+	virtio_gpu_memory_report_stop(dev->dev_private);
 	virtio_gpu_release_vqs(dev);
 	drm_dev_unplug(dev);
 
@@ -148,6 +152,9 @@ static void virtio_gpu_remove(struct virtio_device *vdev)
 static void virtio_gpu_shutdown(struct virtio_device *vdev)
 {
 	struct drm_device *dev = vdev->priv;
+
+	/* The unplug below deletes the minor's directory with the report file. */
+	virtio_gpu_memory_report_stop(dev->dev_private);
 
 	if (drm_core_check_feature(dev, DRIVER_ATOMIC))
 		drm_atomic_helper_shutdown(dev);
@@ -183,6 +190,7 @@ static unsigned int features[] = {
 	VIRTIO_GPU_F_RESOURCE_UUID,
 	VIRTIO_GPU_F_RESOURCE_BLOB,
 	VIRTIO_GPU_F_CONTEXT_INIT,
+	VIRTIO_GPU_F_UML_MEMORY_REPORT,
 };
 static struct virtio_driver virtio_gpu_driver = {
 	.feature_table = features,
