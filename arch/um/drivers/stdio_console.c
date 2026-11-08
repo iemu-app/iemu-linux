@@ -112,12 +112,7 @@ static const struct tty_operations console_ops = {
 static void uml_console_write(struct console *console, const char *string,
 			      unsigned len)
 {
-	struct line *line = &vts[console->index];
-	unsigned long flags;
-
-	spin_lock_irqsave(&line->lock, flags);
-	console_write_chan(line->chan_out, string, len);
-	spin_unlock_irqrestore(&line->lock, flags);
+	line_console_write(&vts[console->index], string, len);
 }
 
 static struct tty_driver *uml_console_device(struct console *c, int *index)
