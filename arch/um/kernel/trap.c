@@ -189,8 +189,15 @@ retry:
 			goto out;
 		flags |= FAULT_FLAG_INSTRUCTION;
 	} else {
-		/* Don't require VM_READ|VM_EXEC for write faults! */
-		if (!(vma->vm_flags & (VM_READ | VM_EXEC)))
+		/*
+		 * A load needs a mapping that permits any access, as on native
+		 * arm64 and x86: neither can map a page writable but not
+		 * readable, so write implies read.  An execute-only mapping
+		 * reads too, as on arm64 without EPAN and on x86.  Only
+		 * PROT_NONE refuses.  Every UML PTE of such a mapping already
+		 * carries the user bit, which is what the host mapping reads.
+		 */
+		if (!vma_is_accessible(vma))
 			goto out;
 	}
 
