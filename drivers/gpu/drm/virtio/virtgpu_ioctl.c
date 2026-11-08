@@ -38,23 +38,50 @@
 				    VIRTGPU_BLOB_FLAG_USE_SHAREABLE | \
 				    VIRTGPU_BLOB_FLAG_USE_CROSS_DEVICE)
 
+/*
+ * Names the creating process in a context's debug name, so a host that
+ * accounts for graphics memory by context can tell which guest process holds
+ * it: "<name>|pid=<tgid>|comm=<comm>", the thread group ID in the initial PID
+ * namespace and the command name of the thread group leader. The name is cut
+ * to fit and the suffix is not, and a '|' in a command name, which a task may
+ * choose, is replaced so that the last "|comm=" begins the suffix.
+ */
+static void virtio_gpu_name_context_owner(char *buf, size_t size,
+					  const char *name)
+{
+	char comm[TASK_COMM_LEN];
+	char suffix[32 + TASK_COMM_LEN];
+	size_t room;
+	size_t i;
+	int len;
+
+	get_task_comm(comm, current->group_leader);
+	for (i = 0; comm[i]; i++)
+		if (comm[i] == '|')
+			comm[i] = '?';
+	len = scnprintf(suffix, sizeof(suffix), "|pid=%d|comm=%s",
+			task_tgid_nr(current), comm);
+	room = size - 1 - min_t(size_t, len, size - 1);
+	scnprintf(buf, size, "%.*s%s", (int)room, name, suffix);
+}
+
 /* Must be called with &virtio_gpu_fpriv.struct_mutex held. */
 static void virtio_gpu_create_context_locked(struct virtio_gpu_device *vgdev,
 					     struct virtio_gpu_fpriv *vfpriv)
 {
+	char name[sizeof_field(struct virtio_gpu_ctx_create, debug_name)];
+	char thread[TASK_COMM_LEN];
+
 	if (vfpriv->explicit_debug_name) {
-		virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
-					      vfpriv->context_init,
-					      strlen(vfpriv->debug_name),
+		virtio_gpu_name_context_owner(name, sizeof(name),
 					      vfpriv->debug_name);
 	} else {
-		char dbgname[TASK_COMM_LEN];
-
-		get_task_comm(dbgname, current);
-		virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
-					      vfpriv->context_init, strlen(dbgname),
-					      dbgname);
+		get_task_comm(thread, current);
+		virtio_gpu_name_context_owner(name, sizeof(name), thread);
 	}
+	virtio_gpu_cmd_context_create(vgdev, vfpriv->ctx_id,
+				      vfpriv->context_init, strlen(name),
+				      name);
 
 	vfpriv->context_created = true;
 }
