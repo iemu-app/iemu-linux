@@ -447,7 +447,7 @@ static int virtsnd_pcm_sync_stop(struct snd_pcm_substream *substream)
 {
 	struct virtio_pcm_substream *vss = snd_pcm_substream_chip(substream);
 
-	cancel_work_sync(&vss->elapsed_period);
+	kthread_cancel_work_sync(&vss->elapsed_period);
 
 	if (!vss->stopped)
 		return 0;

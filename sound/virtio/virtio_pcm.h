@@ -7,6 +7,7 @@
 #define VIRTIO_SND_PCM_H
 
 #include <linux/atomic.h>
+#include <linux/kthread.h>
 #include <linux/virtio_config.h>
 #include <sound/pcm.h>
 #include <sound/pcm-indirect.h>
@@ -24,7 +25,8 @@ struct virtio_pcm_msg;
  * @substream: Kernel ALSA substream.
  * @pcm_indirect: Kernel indirect pcm structure.
  * @hw: Kernel ALSA substream hardware descriptor.
- * @elapsed_period: Kernel work to handle the elapsed period state.
+ * @elapsed_period: Work on the device's elapsed_worker to handle the elapsed
+ *                  period state.
  * @lock: Spinlock that protects fields shared by interrupt handlers and
  *        substream operators.
  * @buffer_bytes: Current buffer size in bytes.
@@ -54,7 +56,7 @@ struct virtio_pcm_substream {
 	struct snd_pcm_substream *substream;
 	struct snd_pcm_indirect pcm_indirect;
 	struct snd_pcm_hardware hw;
-	struct work_struct elapsed_period;
+	struct kthread_work elapsed_period;
 	spinlock_t lock;
 	size_t buffer_bytes;
 	size_t hw_ptr;

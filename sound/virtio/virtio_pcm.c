@@ -306,7 +306,7 @@ int virtsnd_pcm_validate(struct virtio_device *vdev)
  *
  * Context: Process context.
  */
-static void virtsnd_pcm_period_elapsed(struct work_struct *work)
+static void virtsnd_pcm_period_elapsed(struct kthread_work *work)
 {
 	struct virtio_pcm_substream *vss =
 		container_of(work, struct virtio_pcm_substream, elapsed_period);
@@ -379,7 +379,8 @@ int virtsnd_pcm_parse_cfg(struct virtio_snd *snd)
 
 		vss->snd = snd;
 		vss->sid = i;
-		INIT_WORK(&vss->elapsed_period, virtsnd_pcm_period_elapsed);
+		kthread_init_work(&vss->elapsed_period,
+				  virtsnd_pcm_period_elapsed);
 		init_waitqueue_head(&vss->msg_empty);
 		spin_lock_init(&vss->lock);
 	}

@@ -6,6 +6,7 @@
 #ifndef VIRTIO_SND_CARD_H
 #define VIRTIO_SND_CARD_H
 
+#include <linux/kthread.h>
 #include <linux/slab.h>
 #include <linux/virtio.h>
 #include <sound/core.h>
@@ -58,6 +59,8 @@ struct virtio_kctl {
  * @kctl_infos: VirtIO control element information.
  * @kctls: VirtIO control elements.
  * @nkctls: Number of control elements.
+ * @elapsed_worker: Real-time worker that runs the substreams' elapsed-period
+ *                  work.
  */
 struct virtio_snd {
 	struct virtio_device *vdev;
@@ -75,6 +78,7 @@ struct virtio_snd {
 	struct virtio_snd_ctl_info *kctl_infos;
 	struct virtio_kctl *kctls;
 	u32 nkctls;
+	struct kthread_worker *elapsed_worker;
 };
 
 /* Message completion timeout in milliseconds (module parameter). */
