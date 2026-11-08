@@ -45,6 +45,8 @@
 
 #include <xen/xen.h>
 
+#include "virtgpu_uml.h"
+
 #define DRIVER_NAME "virtio_gpu"
 #define DRIVER_DESC "virtio GPU"
 
@@ -292,6 +294,50 @@ struct virtio_gpu_drv_cap_cache {
 	atomic_t is_valid;
 };
 
+/*
+ * The host's last report of its graphics memory (VIRTIO_GPU_F_UML_MEMORY_REPORT),
+ * which gpu_memory_report on the primary DRM minor serves and lmkd reads.
+ */
+struct virtio_gpu_memory_holder {
+	u64 bytes;
+	u32 pid;
+	u32 contexts;
+	u32 idle_ms;
+	char comm[VIRTIO_GPU_UML_COMM_LEN];
+};
+
+struct virtio_gpu_memory_report {
+	struct work_struct work;
+	/*
+	 * Serializes sysfs_notify() with virtio_gpu_memory_report_stop(); never
+	 * held with lock.
+	 */
+	struct mutex notify_lock;
+	/* The primary minor's device from the file's creation to the stop. */
+	struct device *kdev;
+	/* Protects everything below, and is never held across a wait. */
+	spinlock_t lock;
+	/* What the last reply said: seq counts the replies stored. */
+	u64 seq;
+	u64 stored_ns;
+	u64 budget_bytes;
+	u64 used_bytes;
+	u64 context_bytes;
+	u64 refusals;
+	u32 state;
+	u32 generation;
+	u32 holder_count;
+	struct virtio_gpu_memory_holder holders[VIRTIO_GPU_UML_MAX_HOLDERS];
+	/* What the guest asked for. */
+	bool armed;
+	u32 min_idle_ms;
+	u64 min_bytes;
+	/* A query is wanted, one is on the control queue, the report is stopped. */
+	bool wanted;
+	bool in_flight;
+	bool stopping;
+};
+
 struct virtio_gpu_device {
 	struct drm_device *ddev;
 
@@ -324,10 +370,12 @@ struct virtio_gpu_device {
 	bool has_resource_blob;
 	bool has_host_visible;
 	bool has_context_init;
+	bool has_uml_memory_report;
 	struct virtio_shm_region host_visible_region;
 	struct drm_mm host_visible_mm;
 
 	struct work_struct config_changed_work;
+	struct virtio_gpu_memory_report memory_report;
 
 	struct work_struct obj_free_work;
 	spinlock_t obj_free_lock;
@@ -440,6 +488,8 @@ void virtio_gpu_cursor_ping(struct virtio_gpu_device *vgdev,
 			    struct virtio_gpu_output *output);
 int virtio_gpu_cmd_get_display_info(struct virtio_gpu_device *vgdev);
 int virtio_gpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, int idx);
+int virtio_gpu_cmd_uml_get_memory(struct virtio_gpu_device *vgdev, u32 flags,
+				  u32 min_idle_ms, u64 min_bytes);
 int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
 			      int idx, int version,
 			      struct virtio_gpu_drv_cap_cache **cache_p);
@@ -587,5 +637,14 @@ void virtio_gpu_vram_unmap_dma_buf(struct device *dev,
 /* virtgpu_submit.c */
 int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 				struct drm_file *file);
+
+/* virtgpu_memory_report.c */
+void virtio_gpu_memory_report_init(struct virtio_gpu_device *vgdev);
+int virtio_gpu_memory_report_register(struct virtio_gpu_device *vgdev);
+void virtio_gpu_memory_report_stop(struct virtio_gpu_device *vgdev);
+void virtio_gpu_memory_report_flush(struct virtio_gpu_device *vgdev);
+void virtio_gpu_memory_report_event(struct virtio_gpu_device *vgdev);
+void virtio_gpu_memory_report_reply(struct virtio_gpu_device *vgdev,
+				    struct virtio_gpu_vbuffer *vbuf);
 
 #endif

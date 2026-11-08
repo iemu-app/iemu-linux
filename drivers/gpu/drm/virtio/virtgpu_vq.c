@@ -1019,6 +1019,34 @@ int virtio_gpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, int idx)
 	return 0;
 }
 
+int virtio_gpu_cmd_uml_get_memory(struct virtio_gpu_device *vgdev, u32 flags,
+				  u32 min_idle_ms, u64 min_bytes)
+{
+	struct virtio_gpu_uml_get_memory *cmd_p;
+	struct virtio_gpu_vbuffer *vbuf;
+	size_t resp_size = sizeof(struct virtio_gpu_uml_memory) +
+		VIRTIO_GPU_UML_MAX_HOLDERS *
+		sizeof(struct virtio_gpu_uml_memory_holder);
+	void *resp_buf;
+
+	resp_buf = kzalloc(resp_size, GFP_KERNEL);
+	if (!resp_buf)
+		return -ENOMEM;
+
+	cmd_p = virtio_gpu_alloc_cmd_resp
+		(vgdev, &virtio_gpu_memory_report_reply, &vbuf,
+		 sizeof(*cmd_p), resp_size, resp_buf);
+	memset(cmd_p, 0, sizeof(*cmd_p));
+
+	cmd_p->hdr.type = cpu_to_le32(VIRTIO_GPU_CMD_UML_GET_MEMORY);
+	cmd_p->flags = cpu_to_le32(flags);
+	cmd_p->max_holders = cpu_to_le32(VIRTIO_GPU_UML_MAX_HOLDERS);
+	cmd_p->min_idle_ms = cpu_to_le32(min_idle_ms);
+	cmd_p->min_bytes = cpu_to_le64(min_bytes);
+	/* A refused queue frees the buffer and never calls the callback. */
+	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+}
+
 int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
 			      int idx, int version,
 			      struct virtio_gpu_drv_cap_cache **cache_p)
