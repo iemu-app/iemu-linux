@@ -316,6 +316,22 @@ static int virtsnd_probe(struct virtio_device *vdev)
 
 	vdev->priv = snd;
 
+	/*
+	 * The elapsed-period work moves the substream on and wakes the writer
+	 * of the next period. Queued on the system workqueue it ran on the CPU
+	 * that took the interrupt, behind every task of that CPU, and a busy
+	 * CPU let the device run dry. A real-time worker runs it at once, on
+	 * whichever CPU can.
+	 */
+	snd->elapsed_worker = kthread_run_worker(0, "virtsnd-%s",
+						 dev_name(&vdev->dev));
+	if (IS_ERR(snd->elapsed_worker)) {
+		rc = PTR_ERR(snd->elapsed_worker);
+		snd->elapsed_worker = NULL;
+		return rc;
+	}
+	sched_set_fifo_low(snd->elapsed_worker->task);
+
 	for (i = 0; i < VIRTIO_SND_VQ_MAX; ++i)
 		spin_lock_init(&snd->queues[i].lock);
 
@@ -361,10 +377,11 @@ static void virtsnd_remove(struct virtio_device *vdev)
 	for (i = 0; snd->substreams && i < snd->nsubstreams; ++i) {
 		struct virtio_pcm_substream *vss = &snd->substreams[i];
 
-		cancel_work_sync(&vss->elapsed_period);
+		kthread_cancel_work_sync(&vss->elapsed_period);
 		virtsnd_pcm_msg_free(vss);
 	}
 
+	kthread_destroy_worker(snd->elapsed_worker);
 	kfree(snd->event_msgs);
 }
 
@@ -410,7 +427,7 @@ static int virtsnd_freeze(struct virtio_device *vdev)
 	vdev->config->del_vqs(vdev);
 
 	for (i = 0; i < snd->nsubstreams; ++i)
-		cancel_work_sync(&snd->substreams[i].elapsed_period);
+		kthread_cancel_work_sync(&snd->substreams[i].elapsed_period);
 
 	kfree(snd->event_msgs);
 	snd->event_msgs = NULL;
