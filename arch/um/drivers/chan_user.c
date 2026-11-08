@@ -6,6 +6,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <errno.h>
+#include <poll.h>
 #include <sched.h>
 #include <signal.h>
 #include <termios.h>
@@ -73,6 +74,25 @@ int generic_write(int fd, const __u8 *buf, size_t n, void *unused)
 		return 0;
 	else if (err == 0)
 		return -EIO;
+	return -errno;
+}
+
+/*
+ * Waits for up to timeout_ms until fd can take more output. Returns 1 when it
+ * can, or when it reports a condition the next write returns as an error, and
+ * 0 when the time runs out or a host signal ends the wait first, so that the
+ * caller checks its own deadline again.
+ */
+int generic_wait_writable(int fd, int timeout_ms)
+{
+	struct pollfd pollfd = { .fd = fd, .events = POLLOUT };
+	int n;
+
+	n = poll(&pollfd, 1, timeout_ms);
+	if (n > 0)
+		return 1;
+	if (n == 0 || errno == EINTR)
+		return 0;
 	return -errno;
 }
 
