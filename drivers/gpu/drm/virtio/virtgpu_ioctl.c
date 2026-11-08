@@ -477,8 +477,9 @@ static int virtio_gpu_get_caps_ioctl(struct drm_device *dev,
 	virtio_gpu_notify(vgdev);
 
 copy_exit:
-	ret = wait_event_timeout(vgdev->resp_wq,
-				 atomic_read(&cache_ent->is_valid), 5 * HZ);
+	ret = virtio_gpu_wait_host_timeout(vgdev->resp_wq,
+					   atomic_read(&cache_ent->is_valid),
+					   5 * HZ);
 	if (!ret)
 		return -EBUSY;
 
