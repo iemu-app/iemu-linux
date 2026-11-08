@@ -295,6 +295,14 @@ int write_chan(struct chan *chan, const u8 *buf, size_t len, int write_irq)
 	return ret;
 }
 
+int wait_chan_writable(struct chan *chan, int timeout_ms)
+{
+	if (!chan || !chan->opened || !chan->ops->write)
+		return -ENODEV;
+
+	return generic_wait_writable(chan->fd_out, timeout_ms);
+}
+
 int console_write_chan(struct chan *chan, const char *buf, int len)
 {
 	int n, ret = 0;

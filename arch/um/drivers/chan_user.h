@@ -41,6 +41,7 @@ extern void generic_close(int fd, void *unused);
 extern int generic_read(int fd, __u8 *c_out, void *unused);
 extern int generic_write(int fd, const __u8 *buf, size_t n, void *unused);
 extern int generic_console_write(int fd, const char *buf, int n);
+extern int generic_wait_writable(int fd, int timeout_ms);
 extern int generic_window_size(int fd, void *unused, unsigned short *rows_out,
 			       unsigned short *cols_out);
 extern void generic_free(void *data);
