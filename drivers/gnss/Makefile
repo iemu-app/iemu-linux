@@ -20,3 +20,6 @@ gnss-ubx-y := ubx.o
 
 obj-$(CONFIG_GNSS_USB)			+= gnss-usb.o
 gnss-usb-y := usb.o
+
+obj-$(CONFIG_GNSS_KERNARIUM_VIRTIO)	+= gnss-kernarium.o
+gnss-kernarium-y := kernarium.o
