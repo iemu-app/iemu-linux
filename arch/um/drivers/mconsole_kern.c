@@ -694,10 +694,24 @@ static void console_write(struct console *console, const char *string,
 			  unsigned int len)
 {
 	struct list_head *ele;
+	unsigned long flags;
 	int n;
 
 	if (list_empty(&clients))
 		return;
+
+	/*
+	 * An entry lives on the stack of a with_console() that may run on
+	 * another CPU, so only client_lock keeps it there while the walk
+	 * replies to it. A CPU that an oops or a panic stopped may hold the
+	 * lock; the console then writes nothing rather than wait for it.
+	 */
+	if (oops_in_progress) {
+		if (!spin_trylock_irqsave(&client_lock, flags))
+			return;
+	} else {
+		spin_lock_irqsave(&client_lock, flags);
+	}
 
 	while (len > 0) {
 		n = min((size_t) len, ARRAY_SIZE(console_buf));
@@ -712,6 +726,8 @@ static void console_write(struct console *console, const char *string,
 			mconsole_reply_len(entry->req, console_buf, n, 0, 1);
 		}
 	}
+
+	spin_unlock_irqrestore(&client_lock, flags);
 }
 
 static struct console mc_console = { .name	= "mc",
@@ -740,11 +756,12 @@ static void with_console(struct mc_request *req, void (*proc)(void *),
 
 	(*proc)(arg);
 
-	mconsole_reply_len(req, "", 0, 0, 0);
-
+	/* No console text follows the final reply. */
 	spin_lock_irqsave(&client_lock, flags);
 	list_del(&entry.list);
 	spin_unlock_irqrestore(&client_lock, flags);
+
+	mconsole_reply_len(req, "", 0, 0, 0);
 }
 
 #ifdef CONFIG_MAGIC_SYSRQ
