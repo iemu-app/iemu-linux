@@ -65,4 +65,18 @@ config GNSS_USB
 
 	  If unsure, say N.
 
+config GNSS_KERNARIUM_VIRTIO
+	tristate "Kernarium host GNSS receiver over Virtio"
+	depends on VIRTIO
+	help
+	  Say Y here to expose the location of the Apple host, which the
+	  Kernarium emulator provides as a local experimental Virtio device, as
+	  an NMEA GNSS receiver. The receiver is powered while its node is
+	  open.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called gnss-kernarium.
+
+	  If unsure, say N.
+
 endif # GNSS
