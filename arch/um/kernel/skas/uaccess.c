@@ -18,6 +18,7 @@
 #ifdef CONFIG_UML_ARM64_AARCH32
 #include <asm/aarch32.h>
 #endif
+#include <as-layout.h>
 #include <mem_user.h>
 #include <os.h>
 #include <skas.h>
@@ -102,6 +103,11 @@ static pte_t *user_walk_lock_pte(struct user_walk *walk, unsigned long addr,
  * still landing in the shared page, would reach the child, and a parent that
  * broke the copy-on-write first would lose it.  Release with
  * unpin_user_mapping().
+ *
+ * Only guest RAM has a struct page to hold and a kernel alias to copy
+ * through. A PTE that maps past it, such as a Virtio-GPU blob in the
+ * vhost-user shared-memory aperture, has neither, so the access fails, as
+ * get_user_pages() fails on such a mapping.
  */
 static struct page *pin_user_mapping(struct mm_struct *mm, unsigned long addr,
 				     int is_write)
@@ -122,7 +128,9 @@ static struct page *pin_user_mapping(struct mm_struct *mm, unsigned long addr,
 		if (pte_present(value) &&
 		    (is_write ? pte_write(value) : pte_read(value))) {
 			page = pte_page(value);
-			if (!is_write)
+			if (pte_pfn(value) >= PHYS_PFN(__pa(high_physmem)))
+				page = ERR_PTR(-EFAULT);
+			else if (!is_write)
 				get_page(page);
 			else if (pin_folio_from_locked_pte(mm,
 							  page_folio(page)))
