@@ -101,6 +101,7 @@ static irqreturn_t mconsole_interrupt(int irq, void *dev_id)
 			else {
 				new->request = req;
 				new->request.regs = get_irq_regs()->regs;
+				mconsole_stamp_request(&new->request);
 				spin_lock_irqsave(&mc_requests_lock, flags);
 				list_add(&new->list, &mc_requests);
 				spin_unlock_irqrestore(&mc_requests_lock,
@@ -262,6 +263,39 @@ void mconsole_go(struct mc_request *req)
 static struct mc_request *suspend_request;
 /* A wake arrived while the host's suspend request was in progress. */
 static bool suspend_woken;
+/* The wake requests answered so far; only a change between two reads counts. */
+static atomic_t mconsole_wakes = ATOMIC_INIT(0);
+
+/*
+ * Called in the interrupt for each request that needs a process.  Such
+ * requests run one after the other, so a suspend can wait behind another
+ * (a sync that is stuck, a trim) while the host's wake arrives; the stamp is
+ * how mconsole_suspend() tells that wake from one sent before the request.
+ */
+void mconsole_stamp_request(struct mc_request *req)
+{
+	req->wakes = atomic_read(&mconsole_wakes);
+}
+
+/*
+ * Record a wake in the count and then in the suspend under way, if any.
+ * mconsole_suspend() claims suspend_request and then reads the count, so a
+ * wake that misses the claim is seen in the count, and one that misses the
+ * count finds the claim.
+ */
+static void mconsole_note_wake(void)
+{
+	atomic_inc(&mconsole_wakes);
+	smp_mb__after_atomic();
+	if (READ_ONCE(suspend_request) != NULL)
+		WRITE_ONCE(suspend_woken, true);
+}
+
+/* Whether the host woke the guest after it sent this request. */
+static bool mconsole_overtaken(const struct mc_request *req)
+{
+	return atomic_read(&mconsole_wakes) != req->wakes;
+}
 
 void um_suspend_notify_entered(void)
 {
@@ -291,7 +325,9 @@ int um_suspend_host_requested(void)
  * fired while the suspend was being entered.  The host still wants the guest
  * suspended, and a new suspend discards the wakeups signaled before it
  * began, so the request enters it again, a few times at most.  The host's
- * own wake ends the request instead, and so does any other failure.
+ * own wake ends the request instead, and so does any other failure.  A wake
+ * the host sent after the request arrived ends it as well, even if it has not
+ * begun: it fails as a woken suspend does, without suspending the guest.
  */
 #define MCONSOLE_SUSPEND_RETRIES 3
 #define MCONSOLE_SUSPEND_RETRY_MS 50
@@ -301,19 +337,30 @@ void mconsole_suspend(struct mc_request *req)
 	struct mc_request *pending;
 	char response[64];
 	int retries = 0;
-	int error;
+	int error = -EBUSY;
 
 	if (cmpxchg(&suspend_request, NULL, req) != NULL) {
 		mconsole_reply(req, "Suspend already in progress", 1, 0);
 		return;
 	}
-	error = pm_suspend(PM_SUSPEND_MEM);
-	while (error == -EBUSY && retries++ < MCONSOLE_SUSPEND_RETRIES &&
-	       !READ_ONCE(suspend_woken) && READ_ONCE(suspend_request) != NULL) {
-		msleep(MCONSOLE_SUSPEND_RETRY_MS);
-		if (READ_ONCE(suspend_woken))
-			break;
+	/*
+	 * A suspend that waited behind another request is stale when the host
+	 * has woken the guest since it asked: the wake could mark only the
+	 * suspend under way, and the host has since given this one up, so it
+	 * must not put the guest to sleep when its turn comes.  The wake and
+	 * the claim of suspend_request above each come first for the other, so
+	 * one of them sees it, in whichever order the requests run.
+	 */
+	if (!mconsole_overtaken(req)) {
 		error = pm_suspend(PM_SUSPEND_MEM);
+		while (error == -EBUSY && retries++ < MCONSOLE_SUSPEND_RETRIES &&
+		       !READ_ONCE(suspend_woken) &&
+		       READ_ONCE(suspend_request) != NULL) {
+			msleep(MCONSOLE_SUSPEND_RETRY_MS);
+			if (READ_ONCE(suspend_woken))
+				break;
+			error = pm_suspend(PM_SUSPEND_MEM);
+		}
 	}
 	pending = xchg(&suspend_request, NULL);
 	WRITE_ONCE(suspend_woken, false);
@@ -331,16 +378,21 @@ void mconsole_wake(struct mc_request *req)
 	 * suspend anyway, whether the host or the guest started it: as a
 	 * wakeup, it aborts a suspend at the PM core's next check from the
 	 * moment that suspend began, file system sync included.  A suspend the
-	 * host asked for might not have begun yet, so it also does not sleep
-	 * after a wake that arrived since the request.  A guest that is not
-	 * suspending only answers: its next suspend discards the wakeup.
+	 * host asked for might not have begun yet, or wait behind a request
+	 * that is stuck, so it also does not sleep after a wake that arrived
+	 * since the request: the count of wakes tells mconsole_suspend().  A
+	 * guest that is not suspending only answers: its next suspend discards
+	 * the wakeup.
 	 */
-	if (READ_ONCE(suspend_request) != NULL)
-		WRITE_ONCE(suspend_woken, true);
+	mconsole_note_wake();
 	pm_system_wakeup();
 	mconsole_reply(req, "running", 0, 0);
 }
 #else
+void mconsole_stamp_request(struct mc_request *req)
+{
+}
+
 void um_suspend_notify_entered(void)
 {
 }
