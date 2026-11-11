@@ -163,14 +163,16 @@ void darwin_timer_poll(struct uml_pt_regs *registers)
 		int previous = darwin_mask_irqs_trace();
 
 		/*
-		 * Darwin does not provide Linux-style per-thread SIGIO ownership.
-		 * CPU0 therefore owns host descriptor polling.  Do it at the same
-		 * safe clock boundary while CPU0 is busy as well as from its idle
-		 * path; otherwise a CPU-bound guest can starve console and network
-		 * readiness indefinitely.
+		 * Darwin does not provide Linux-style per-thread SIGIO ownership,
+		 * so host descriptor events are collected by the CPUs themselves,
+		 * one at a time.  Do it at the same safe clock boundary while the
+		 * CPU is busy as well as from the idle path; otherwise a CPU-bound
+		 * guest can starve console and network readiness indefinitely.
+		 * CPU0 always collects.  Another CPU takes over only when no CPU
+		 * has dispatched for a while, as the host can hold CPU0's carrier
+		 * for much longer than a tick; see darwin_irq_dispatch().
 		 */
-		if (cpu == 0)
-			sigio_handler(SIGIO, NULL, registers, NULL);
+		darwin_irq_dispatch(cpu, now, registers);
 		timer_handler(SIGALRM, NULL, registers);
 		darwin_restore_irqs_trace(previous);
 	}
@@ -242,7 +244,6 @@ void os_idle_sleep(void)
 		pause();
 	} else {
 		sigset_t mask;
-		sigset_t previous_mask;
 		fd_set read_fds;
 		struct uml_pt_regs registers;
 		struct timespec timeout;
@@ -254,11 +255,10 @@ void os_idle_sleep(void)
 		int deadline_fd = -1;
 		int wake_fd;
 		int fire_timer = 0;
+		int edge_left = 0;
 
 		if (cpu == 0)
-			darwin_irq_idle_begin(&previous_mask);
-		else
-			pthread_sigmask(SIG_SETMASK, NULL, &previous_mask);
+			edge_left = darwin_irq_idle_begin();
 		pthread_sigmask(SIG_SETMASK, NULL, &mask);
 		if (cpu == 0)
 			sigdelset(&mask, SIGUSR2);
@@ -269,7 +269,8 @@ void os_idle_sleep(void)
 		 */
 		memset(&registers, 0, sizeof(registers));
 		if (cpu == 0)
-			sigio_handler(SIGIO, NULL, &registers, NULL);
+			darwin_irq_dispatch(0, (unsigned long long)os_nsecs(),
+					    &registers);
 		if (state->active) {
 			now = (unsigned long long)os_nsecs();
 			remaining = state->deadline_ns > now ?
@@ -300,8 +301,10 @@ void os_idle_sleep(void)
 		darwin_ipi_idle_begin();
 		/* A vector pending here has no wake edge of its own; see
 		 * darwin_ipi_idle_pending().  Drain it below rather than sleep on it.
+		 * Nor has an edge which the notification thread left for this idle
+		 * entry (darwin_irq_idle_begin()).
 		 */
-		if (darwin_ipi_idle_pending()) {
+		if (darwin_ipi_idle_pending() || edge_left) {
 			timeout.tv_sec = 0;
 			timeout.tv_nsec = 0;
 			timeout_pointer = &timeout;
@@ -320,9 +323,7 @@ void os_idle_sleep(void)
 		if (state->active)
 			fire_timer = consume_expired_timer(state, now);
 		if (cpu == 0)
-			darwin_irq_idle_end(&previous_mask);
-		else
-			pthread_sigmask(SIG_SETMASK, &previous_mask, NULL);
+			darwin_irq_idle_end();
 		darwin_host_stop_checkpoint();
 		/* Drain the pipe before the bitmask.  An IPI which races after the
 		 * mask exchange leaves a fresh byte readable for the next idle wait;
@@ -332,12 +333,12 @@ void os_idle_sleep(void)
 		darwin_ipi_poll();
 		if (fire_timer)
 			timer_handler(SIGALRM, NULL, &registers);
-		/* CPU0 dispatches descriptor IRQs here, from idle kernel context.
-		 * The kqueue notification thread's SIGUSR2 only ends the wait
-		 * above; its handler does no work.
+		/* A CPU which may dispatches descriptor IRQs here, from idle
+		 * kernel context.  The kqueue notification thread's SIGUSR2 only
+		 * ends the wait above; its handler does no work.
 		 */
 		memset(&registers, 0, sizeof(registers));
-		if (cpu == 0)
-			sigio_handler(SIGIO, NULL, &registers, NULL);
+		darwin_irq_dispatch(cpu, (unsigned long long)os_nsecs(),
+				    &registers);
 	}
 }
