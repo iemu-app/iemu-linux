@@ -212,12 +212,14 @@ static int virtio_video_ctrl_s_ctrl(struct v4l2_ctrl *ctrl)
 		return -EIO;
 
 	if (ctrl->type >= V4L2_CTRL_COMPOUND_TYPES)
-		return virtio_video_cmd_set_v4l2_control(vvd, stream, ctrl->id,
-							 0, ctrl->p_new.p,
+		return virtio_video_cmd_set_v4l2_control(vvd, stream->stream_id,
+							 ctrl->id, 0,
+							 ctrl->p_new.p,
 							 ctrl->elem_size);
 
 	/* A button has no value; the device runs it when it is set. */
-	return virtio_video_cmd_set_v4l2_control(vvd, stream, ctrl->id,
+	return virtio_video_cmd_set_v4l2_control(vvd, stream->stream_id,
+						 ctrl->id,
 						 ctrl->type == V4L2_CTRL_TYPE_BUTTON ?
 						 1 : ctrl->val, NULL, 0);
 }
@@ -233,13 +235,13 @@ static int virtio_video_ctrl_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
 		return -EIO;
 
 	if (ctrl->type >= V4L2_CTRL_COMPOUND_TYPES)
-		return virtio_video_cmd_get_v4l2_control(vvd, stream, ctrl->id,
-							 &value,
+		return virtio_video_cmd_get_v4l2_control(vvd, stream->stream_id,
+							 ctrl->id, &value,
 							 ctrl->p_new.p,
 							 ctrl->elem_size);
 
-	ret = virtio_video_cmd_get_v4l2_control(vvd, stream, ctrl->id, &value,
-						NULL, 0);
+	ret = virtio_video_cmd_get_v4l2_control(vvd, stream->stream_id,
+						ctrl->id, &value, NULL, 0);
 	if (ret)
 		return ret;
 

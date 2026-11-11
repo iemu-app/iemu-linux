@@ -20,6 +20,7 @@
 #include <linux/dma-map-ops.h>
 
 #include "virtio_video.h"
+#include "virtio_video_camera.h"
 
 static unsigned int debug;
 module_param(debug, uint, 0644);
@@ -84,9 +85,17 @@ static int virtio_video_probe(struct virtio_device *vdev)
 	 * An encoder is described by its V4L2 controls and stream information,
 	 * which only a device that offers them can answer.
 	 */
-	if (vdev->id.device == VIRTIO_ID_VIDEO_ENCODER &&
+	if ((vdev->id.device == VIRTIO_ID_VIDEO_ENCODER ||
+	     vdev->id.device == VIRTIO_ID_VIDEO_CAMERA) &&
 	    !virtio_has_feature(vdev, VIRTIO_VIDEO_F_V4L2_CONTROLS)) {
-		dev_err(dev, "an encoder must support V4L2 controls\n");
+		dev_err(dev, "an encoder and a camera must support V4L2 controls\n");
+		return -ENODEV;
+	}
+
+	/* A camera's buffers are pages the device reads and writes in place. */
+	if (vdev->id.device == VIRTIO_ID_VIDEO_CAMERA &&
+	    !virtio_has_feature(vdev, VIRTIO_VIDEO_F_RESOURCE_NON_CONTIG)) {
+		dev_err(dev, "a camera must support non-contiguous buffers\n");
 		return -ENODEV;
 	}
 
@@ -99,7 +108,9 @@ static int virtio_video_probe(struct virtio_device *vdev)
 		return -ENOMEM;
 
 	vvd->encoder = vdev->id.device == VIRTIO_ID_VIDEO_ENCODER;
+	vvd->camera = vdev->id.device == VIRTIO_ID_VIDEO_CAMERA;
 	vvd->vid_dev_nr = vvd->encoder ? vid_nr_enc : vid_nr_dec;
+	kref_init(&vvd->ref);
 	vvd->vdev = vdev;
 	vvd->debug = debug;
 	vvd->use_dma_mem = use_dma_mem;
@@ -193,6 +204,17 @@ static int virtio_video_probe(struct virtio_device *vdev)
 	vvd->commandq.ready = true;
 	vvd->eventq.ready = true;
 
+	if (vvd->camera) {
+		ret = virtio_video_camera_init(vvd);
+		if (ret) {
+			v4l2_err(&vvd->v4l2_dev,
+				 "failed to init the virtio camera\n");
+			goto err_camera;
+		}
+
+		return 0;
+	}
+
 	ret = virtio_video_device_init(vvd);
 	if (ret) {
 		v4l2_err(&vvd->v4l2_dev,
@@ -204,6 +226,13 @@ static int virtio_video_probe(struct virtio_device *vdev)
 	vvd->video_dev.release = virtio_video_release;
 
 	return 0;
+
+err_camera:
+	/* The nodes it registered, if any, hold the device until they close. */
+	virtio_video_camera_deinit(vvd);
+	virtio_video_stop(vvd);
+	virtio_video_camera_put(vvd);
+	return ret;
 
 err_init:
 err_events:
@@ -237,15 +266,49 @@ static void virtio_video_remove(struct virtio_device *vdev)
 	struct virtio_video_device *vvd = vdev->priv;
 	struct device *video = &vvd->video_dev.dev;
 
+	if (vvd->camera) {
+		/* The driver's reference outlives the stop, the nodes' the files. */
+		virtio_video_camera_deinit(vvd);
+		virtio_video_stop(vvd);
+		virtio_video_camera_put(vvd);
+		return;
+	}
+
 	get_device(video);
 	virtio_video_device_deinit(vvd);
 	virtio_video_stop(vvd);
 	put_device(video);
 }
 
+/*
+ * A system suspend stops the camera's streams that hold buffers, so the device
+ * is not reset for holding a request; the resume makes good what a reset took
+ * all the same. The codecs keep their requests across a suspend at the
+ * transport and need nothing here.
+ */
+static int virtio_video_suspend(struct device *dev)
+{
+	struct virtio_device *vdev = dev_to_virtio(dev);
+	struct virtio_video_device *vvd = vdev->priv;
+
+	return vvd->camera ? virtio_video_camera_suspend(vvd) : 0;
+}
+
+static int virtio_video_resume(struct device *dev)
+{
+	struct virtio_device *vdev = dev_to_virtio(dev);
+	struct virtio_video_device *vvd = vdev->priv;
+
+	return vvd->camera ? virtio_video_camera_resume(vvd) : 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(virtio_video_pm_ops, virtio_video_suspend,
+				virtio_video_resume);
+
 static struct virtio_device_id id_table[] = {
 	{ VIRTIO_ID_VIDEO_ENCODER, VIRTIO_DEV_ANY_ID },
 	{ VIRTIO_ID_VIDEO_DECODER, VIRTIO_DEV_ANY_ID },
+	{ VIRTIO_ID_VIDEO_CAMERA, VIRTIO_DEV_ANY_ID },
 	{ 0 },
 };
 
@@ -261,6 +324,7 @@ static struct virtio_driver virtio_video_driver = {
 	.feature_table_size = ARRAY_SIZE(features),
 	.driver.name = DRIVER_NAME,
 	.driver.owner = THIS_MODULE,
+	.driver.pm = pm_sleep_ptr(&virtio_video_pm_ops),
 	.id_table = id_table,
 	.probe = virtio_video_probe,
 	.remove = virtio_video_remove,

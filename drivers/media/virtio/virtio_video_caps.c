@@ -53,6 +53,12 @@ static void virtio_video_free_fmts(struct virtio_video_device *vvd)
 	virtio_video_free_fmt(&vvd->output_fmt_list);
 }
 
+/* A list of formats that does not belong to the device, a camera's. */
+void virtio_video_free_format_list(struct list_head *fmts_list)
+{
+	virtio_video_free_fmt(fmts_list);
+}
+
 static void virtio_video_copy_fmt_range(struct virtio_video_format_range *d_rge,
 					struct virtio_video_format_range *s_rge)
 {
@@ -138,7 +144,11 @@ static size_t virtio_video_parse_virtio_fmt(struct virtio_video_device *vvd,
 
 	fmt_desc->mask = le64_to_cpu(virtio_fmt_desc->mask);
 	fmt_desc->planes_layout = le32_to_cpu(virtio_fmt_desc->planes_layout);
-	if (vvd->encoder) {
+	if (vvd->camera) {
+		/* A format this kernel has no name for is zero, and unlisted. */
+		fmt_desc->format = virtio_video_camera_wire_to_v4l2(
+			le32_to_cpu(virtio_fmt_desc->format));
+	} else if (vvd->encoder) {
 		u32 wire = le32_to_cpu(virtio_fmt_desc->format);
 
 		if (wire >= VIRTIO_VIDEO_FORMAT_CODED_MIN) {

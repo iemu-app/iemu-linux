@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 config VIRTIO_VIDEO
-	tristate "Virtio video decoder and encoder"
+	tristate "Virtio video decoder, encoder and camera"
 	depends on VIRTIO && VIDEO_DEV
 	select VIDEOBUF2_DMA_SG
 	select VIDEOBUF2_DMA_CONTIG
@@ -8,4 +8,7 @@ config VIRTIO_VIDEO
 	help
 	  Stateful V4L2 decoding and encoding through the Virtio video
 	  queues. A decoder is a device with ID 31 and an encoder a device
-	  with ID 30 that offers VIRTIO_VIDEO_F_V4L2_CONTROLS.
+	  with ID 30 that offers VIRTIO_VIDEO_F_V4L2_CONTROLS. A camera is a
+	  device with ID 65533 that offers the same feature: it makes a
+	  V4L2 capture node and a metadata node for each camera of the host,
+	  from /dev/video10 up.
