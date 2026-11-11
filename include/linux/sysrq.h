@@ -44,6 +44,7 @@ struct sysrq_key_op {
  */
 
 void handle_sysrq(u8 key);
+int handle_sysrq_result(u8 key);
 void __handle_sysrq(u8 key, bool check_mask);
 int register_sysrq_key(u8 key, const struct sysrq_key_op *op);
 int unregister_sysrq_key(u8 key, const struct sysrq_key_op *op);
