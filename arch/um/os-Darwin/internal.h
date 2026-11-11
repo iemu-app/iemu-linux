@@ -70,6 +70,7 @@ void darwin_retire_cpu_thread(pthread_t thread);
 int darwin_start_primary_cpu_carrier(void *stack, jmp_buf *switch_buffer);
 void __attribute__((noreturn)) darwin_exit_cpu_carrier(void);
 void darwin_ipi_poll(void);
+void darwin_ipi_idle_poll(void);
 int darwin_ipi_idle_fd(void);
 void darwin_ipi_idle_begin(void);
 int darwin_ipi_idle_pending(void);
@@ -108,6 +109,7 @@ static inline void __attribute__((noreturn)) darwin_exit_cpu_carrier(void)
 	__builtin_unreachable();
 }
 static inline void darwin_ipi_poll(void) { }
+static inline void darwin_ipi_idle_poll(void) { }
 static inline int darwin_ipi_idle_fd(void) { return -1; }
 static inline void darwin_ipi_idle_begin(void) { }
 static inline int darwin_ipi_idle_pending(void) { return 0; }
