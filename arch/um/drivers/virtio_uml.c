@@ -225,15 +225,16 @@ static void vu_backend_gone(struct virtio_uml_device *vu_dev, int polled_fd)
 /*
  * Wait for the backend to answer on the main socket, serving its requests
  * meanwhile. Darwin delivers the backend-request socket through an ordinary
- * SIGIO IRQ, which only CPU 0 polls. A backend may send a request that needs
- * a reply, such as a config change or a SHMEM_MAP, and wait for that reply
- * before it reads its next frontend message. A frontend that waited on the
- * main socket alone, for a GET_CONFIG answer or an acknowledgement, would
- * then leave both channels blocked, and a CPU 0 blocked in that read could
- * never take the IRQ that answers. Serving a request here only records its
- * Virtio interrupt and replies on the request socket; it sends nothing on the
- * main socket. The recorded interrupts are delivered from interrupt context
- * once this CPU can take interrupts again.
+ * SIGIO IRQ, which a CPU collects at its tick and idle exit (CPU 0 always,
+ * another only when CPU 0 is late; see darwin_irq_dispatch()). A backend may
+ * send a request that needs a reply, such as a config change or a SHMEM_MAP,
+ * and wait for that reply before it reads its next frontend message. A
+ * frontend that waited on the main socket alone, for a GET_CONFIG answer or
+ * an acknowledgement, would then leave both channels blocked, and a CPU
+ * blocked in that read could not collect the IRQ that answers. Serving a
+ * request here only records its Virtio interrupt and replies on the request
+ * socket; it sends nothing on the main socket. The recorded interrupts are
+ * delivered from interrupt context once this CPU can take interrupts again.
  */
 static int vhost_user_wait_resp(struct virtio_uml_device *vu_dev)
 {
