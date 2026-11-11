@@ -13,6 +13,7 @@
 #include <linux/interrupt.h>
 #include <linux/kernel_stat.h>
 #include <linux/module.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -52,6 +53,7 @@ struct irq_reg {
 
 struct irq_entry {
 	struct list_head list;
+	struct rcu_head rcu;
 	int fd;
 	struct irq_reg reg[NUM_IRQ_TYPES];
 	bool suspended;
@@ -274,6 +276,22 @@ void sigio_handler(int sig, struct siginfo *unused_si, struct uml_pt_regs *regs,
 		ct_irq_exit();
 }
 
+/*
+ * The CPU that dispatches host events reads an entry from the event that
+ * names it until its handlers return, with preemption off and no lock, while
+ * another CPU can free the entry here: removing the registration stops new
+ * events, not one already returned.  Free it after a grace period, which
+ * waits for every dispatch that began before the registration was removed
+ * (sigio_handler() disables preemption, and makes RCU watch the CPU if it
+ * dispatches from idle), and so for any dispatch that holds the pointer.  An
+ * entry that was never registered is freed directly.
+ */
+static void free_irq_entry(struct irq_entry *entry)
+{
+	if (entry)
+		kfree_rcu(entry, rcu);
+}
+
 static struct irq_entry *get_irq_entry_by_fd(int fd)
 {
 	struct irq_entry *walk;
@@ -405,7 +423,7 @@ void free_irq_by_fd(int fd)
 	to_free = get_irq_entry_by_fd(fd);
 	remove_irq_entry(to_free, true);
 	raw_spin_unlock_irqrestore(&irq_lock, flags);
-	kfree(to_free);
+	free_irq_entry(to_free);
 }
 EXPORT_SYMBOL(free_irq_by_fd);
 
@@ -436,7 +454,7 @@ static void free_irq_by_irq_and_dev(unsigned int irq, void *dev)
 	}
 out:
 	raw_spin_unlock_irqrestore(&irq_lock, flags);
-	kfree(to_free);
+	free_irq_entry(to_free);
 }
 
 void deactivate_fd(int fd, int irqnum)
@@ -462,7 +480,7 @@ void deactivate_fd(int fd, int irqnum)
 	entry = update_or_remove_irq_entry(entry);
 out:
 	raw_spin_unlock_irqrestore(&irq_lock, flags);
-	kfree(entry);
+	free_irq_entry(entry);
 
 	ignore_sigio_fd(fd);
 }
