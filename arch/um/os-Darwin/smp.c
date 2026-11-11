@@ -274,7 +274,7 @@ void __attribute__((noreturn)) darwin_exit_cpu_carrier(void)
 	__builtin_unreachable();
 }
 
-static void drain_ipis(void)
+static void drain_ipis(int drain_pipe)
 {
 	int cpu = uml_curr_cpu();
 	int previous;
@@ -293,9 +293,11 @@ static void drain_ipis(void)
 	 * code.  Consume that edge whenever the corresponding pending mask is
 	 * handled, not only after pselect().  Otherwise kernel-boundary delivery
 	 * clears pending_ipis while stale bytes accumulate until the nonblocking
-	 * pipe is full and can no longer wake a genuinely idle vCPU.
+	 * pipe is full and can no longer wake a genuinely idle vCPU.  An idle exit
+	 * which has just drained the pipe passes drain_pipe as 0.
 	 */
-	darwin_ipi_idle_drain();
+	if (drain_pipe)
+		darwin_ipi_idle_drain();
 	pending = __atomic_exchange_n(&pending_ipis[cpu], 0, __ATOMIC_ACQUIRE);
 	uml_ipi_handler_mask(pending);
 	darwin_restore_irqs_trace(previous);
@@ -319,7 +321,7 @@ void os_raise_local_ipi(int vector)
 	__atomic_fetch_or(&pending_ipis[cpu], 1U << vector, __ATOMIC_RELEASE);
 }
 
-void darwin_ipi_poll(void)
+static void poll_ipis(int pipe_handled)
 {
 	int cpu;
 
@@ -328,15 +330,31 @@ void darwin_ipi_poll(void)
 	/* Finishing a reschedule batch may resume this task on another virtual
 	 * CPU.  Recheck there before returning so callers never continue from an
 	 * IPI boundary with a stale CPU identity or an already-pending local
-	 * callback queue.
+	 * callback queue.  A pipe the caller dealt with is the first CPU's only.
 	 */
 	do {
 		cpu = uml_curr_cpu();
 		if (__atomic_load_n(&pending_ipis[cpu], __ATOMIC_ACQUIRE))
-			drain_ipis();
+			drain_ipis(!pipe_handled);
+		pipe_handled = 0;
 	} while (cpu != uml_curr_cpu());
 	if (darwin_task_shutdown_requested())
 		darwin_exit_cpu_carrier();
+}
+
+void darwin_ipi_poll(void)
+{
+	poll_ipis(0);
+}
+
+/*
+ * The poll of an idle exit which has just drained the wake pipe: it handles the
+ * pending vectors without a second drain.  A byte which a sender writes after
+ * that drain stays in the pipe and ends the next idle wait at once.
+ */
+void darwin_ipi_idle_poll(void)
+{
+	poll_ipis(1);
 }
 
 void darwin_cpu_relax(void)
