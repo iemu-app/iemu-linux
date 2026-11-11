@@ -333,22 +333,25 @@ static size_t virtio_video_sglist_capacity(struct vb2_buffer *vb,
 }
 
 /*
- * Attaches a buffer to the device by sending the scatter list of each plane,
- * one after another, as the payload of a RESOURCE_ATTACH command. The list is
- * proportional to the buffer's runs of pages, so it is built in chunks and
- * sent as a descriptor each; no allocation here is larger than one chunk.
+ * Attaches a buffer to a stream of the device by sending the scatter list of
+ * each plane, one after another, as the payload of a RESOURCE_ATTACH command.
+ * The list is proportional to the buffer's runs of pages, so it is built in
+ * chunks and sent as a descriptor each; no allocation here is larger than one
+ * chunk. A zero *resource_id asks for a new resource ID, which is returned
+ * through it; a non-zero one attaches the buffer again under the ID the
+ * device last knew it by (a camera does after the device was reset).
  */
-int virtio_video_buf_init(struct vb2_buffer *vb)
+int virtio_video_attach_buffer(struct virtio_video_device *vvd,
+			       uint32_t stream_id, struct vb2_buffer *vb,
+			       uint32_t *resource_id)
 {
 	int ret = 0;
 	struct virtio_video_payload *payload;
 	size_t buf_size = 0, offset = 0;
-	unsigned int i, used, resource_id, nents;
+	unsigned int i, used, nents;
+	uint32_t id = *resource_id;
 	struct vb2_queue *vq = vb->vb2_queue;
 	enum v4l2_buf_type queue_type = vq->type;
-	struct virtio_video_stream *stream = vb2_get_drv_priv(vq);
-	struct virtio_video_buffer *virtio_vb = to_virtio_vb(vb);
-	struct virtio_video_device *vvd = to_virtio_vd(stream->video_dev);
 	bool blob = vb->memory != VB2_MEMORY_DMABUF &&
 		    vq->mem_ops == &virtio_video_blob_memops;
 
@@ -401,17 +404,36 @@ int virtio_video_buf_init(struct vb2_buffer *vb)
 	if (offset < buf_size)
 		virtio_video_payload_trim(payload, offset);
 
-	virtio_video_resource_id_get(vvd, &resource_id);
+	if (!id)
+		virtio_video_resource_id_get(vvd, &id);
 
-	ret = virtio_video_cmd_resource_attach(vvd, stream->stream_id,
-					       resource_id,
+	ret = virtio_video_cmd_resource_attach(vvd, stream_id, id,
 					       to_virtio_queue_type(queue_type),
 					       payload);
 	if (ret) {
-		virtio_video_resource_id_put(vvd, resource_id);
+		if (!*resource_id)
+			virtio_video_resource_id_put(vvd, id);
 		virtio_video_payload_free(payload);
 		return ret;
 	}
+
+	*resource_id = id;
+
+	return 0;
+}
+
+int virtio_video_buf_init(struct vb2_buffer *vb)
+{
+	int ret;
+	uint32_t resource_id = 0;
+	struct virtio_video_stream *stream = vb2_get_drv_priv(vb->vb2_queue);
+	struct virtio_video_buffer *virtio_vb = to_virtio_vb(vb);
+	struct virtio_video_device *vvd = to_virtio_vd(stream->video_dev);
+
+	ret = virtio_video_attach_buffer(vvd, stream->stream_id, vb,
+					 &resource_id);
+	if (ret)
+		return ret;
 
 	virtio_vb->queued = false;
 	virtio_vb->resource_id = resource_id;

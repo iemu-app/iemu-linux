@@ -35,6 +35,8 @@
 #define DRIVER_NAME "virtio-video"
 
 #define VIRTIO_ID_VIDEO_DECODER 31
+/* An experimental ID of the Virtio specification's local range. */
+#define VIRTIO_ID_VIDEO_CAMERA UML_VIRTIO_VIDEO_CAMERA_DEVICE_ID
 
 #define MIN_BUFS_MIN 0
 #define MIN_BUFS_MAX VIDEO_MAX_FRAME
@@ -177,6 +179,12 @@ struct virtio_video_vbuffer {
 
 	void *priv;
 	virtio_video_resp_cb resp_cb;
+	/*
+	 * Optional: where the owner keeps a pointer to the command while it
+	 * is pending (set when the ring takes it, cleared before its callback
+	 * runs), for virtio_video_cmd_orphan().
+	 */
+	struct virtio_video_vbuffer **owner;
 
 	bool is_sync;
 	struct completion reclaimed;
@@ -281,6 +289,19 @@ struct virtio_video_device {
 
 	/* Device ID 30, the encoder; the decoder otherwise. */
 	bool encoder;
+
+	/*
+	 * Device ID 65533, the camera. Its nodes are registered per camera, not
+	 * through video_dev, and its last user frees it: the driver and every
+	 * registered node hold a reference.
+	 */
+	bool camera;
+	struct kref ref;
+	struct virtio_video_camera *cameras;
+	unsigned int num_cameras;
+	u32 camera_session_flags;
+	/* The camera buffers the device holds: VIRTIO_VIDEO_CAMERA_MAX_QUEUED. */
+	atomic_t cam_queued;
 
 	bool has_iommu;
 	bool supp_non_contig;
@@ -428,8 +449,7 @@ int virtio_video_dec_init(struct virtio_video_device *vvd);
 int virtio_video_enc_init(struct virtio_video_device *vvd);
 
 void virtio_video_stream_id_get(struct virtio_video_device *vvd,
-				struct virtio_video_stream *stream,
-				uint32_t *id);
+				void *stream, uint32_t *id);
 void virtio_video_stream_id_put(struct virtio_video_device *vvd, uint32_t id);
 void virtio_video_resource_id_get(struct virtio_video_device *vvd,
 				  uint32_t *id);
@@ -489,11 +509,11 @@ int virtio_video_cmd_query_v4l2_controls(struct virtio_video_device *vvd,
 					 uint32_t start_index, void *resp_buf,
 					 size_t resp_size, size_t *resp_len);
 int virtio_video_cmd_set_v4l2_control(struct virtio_video_device *vvd,
-				      struct virtio_video_stream *stream,
+				      uint32_t stream_id,
 				      uint32_t id, int64_t value,
 				      const void *payload, uint32_t size);
 int virtio_video_cmd_get_v4l2_control(struct virtio_video_device *vvd,
-				      struct virtio_video_stream *stream,
+				      uint32_t stream_id,
 				      uint32_t id, int64_t *value,
 				      void *payload, uint32_t size);
 int virtio_video_cmd_set_stream_info(struct virtio_video_device *vvd,
@@ -504,6 +524,35 @@ int virtio_video_cmd_get_stream_info(struct virtio_video_device *vvd,
 				     struct virtio_video_stream *stream,
 				     enum virtio_video_queue_type queue_type,
 				     struct video_stream_info *info);
+
+/* Commands the camera shares with the codecs (virtio_video_vq.c). */
+void *virtio_video_alloc_req_resp(struct virtio_video_device *vvd,
+				  virtio_video_resp_cb cb,
+				  struct virtio_video_vbuffer **vbuffer_p,
+				  int req_size, int resp_size, void *resp_buf);
+int virtio_video_queue_cmd_buffer(struct virtio_video_device *vvd,
+				  struct virtio_video_vbuffer *vbuf);
+int virtio_video_cmd_sync(struct virtio_video_device *vvd, const void *req,
+			  size_t req_size, void *resp, size_t resp_size,
+			  size_t *resp_len);
+bool virtio_video_cmd_orphan(struct virtio_video_device *vvd,
+			     struct virtio_video_vbuffer **owner);
+int virtio_video_resp_errno(uint32_t type);
+
+/* virtio_video_device.c: attach a buffer's pages to a stream of the device. */
+int virtio_video_attach_buffer(struct virtio_video_device *vvd,
+			       uint32_t stream_id, struct vb2_buffer *vb,
+			       uint32_t *resource_id);
+
+/* virtio_video_camera_dev.c: the camera device. */
+int virtio_video_camera_init(struct virtio_video_device *vvd);
+void virtio_video_camera_deinit(struct virtio_video_device *vvd);
+void virtio_video_camera_put(struct virtio_video_device *vvd);
+void virtio_video_camera_event(struct virtio_video_device *vvd, u32 type,
+			       u32 camera);
+int virtio_video_camera_suspend(struct virtio_video_device *vvd);
+int virtio_video_camera_resume(struct virtio_video_device *vvd);
+u32 virtio_video_camera_wire_to_v4l2(u32 wire_format);
 
 void virtio_video_queue_res_chg_event(struct virtio_video_stream *stream);
 void virtio_video_queue_eos_event(struct virtio_video_stream *stream);
@@ -544,6 +593,11 @@ int virtio_video_subscribe_event(struct v4l2_fh *fh,
 				 const struct v4l2_event_subscription *sub);
 
 void virtio_video_free_caps_list(struct list_head *caps_list);
+int virtio_video_parse_virtio_capability(struct virtio_video_device *vvd,
+					 void *resp_buf,
+					 struct list_head *ret_fmt_list,
+					 uint32_t *ret_num_fmts);
+void virtio_video_free_format_list(struct list_head *fmts_list);
 int virtio_video_parse_virtio_capabilities(struct virtio_video_device *vvd,
 					   void *input_buf, void *output_buf);
 void virtio_video_clean_capability(struct virtio_video_device *vvd);

@@ -146,8 +146,7 @@ void virtio_video_resource_id_put(struct virtio_video_device *vvd, uint32_t id)
 }
 
 void virtio_video_stream_id_get(struct virtio_video_device *vvd,
-				struct virtio_video_stream *stream,
-				uint32_t *id)
+				void *stream, uint32_t *id)
 {
 	int handle;
 
@@ -180,6 +179,20 @@ static bool vbuf_is_pending(struct virtio_video_device *vvd,
 	return false;
 }
 
+/*
+ * A command that names its owner is pointed at by it for as long as it is
+ * pending, and drops the pointer before its callback runs or it is freed, so
+ * the owner can take the command back (virtio_video_cmd_orphan()) without
+ * ever reaching a command that is gone. Under the queue's lock.
+ */
+static void vbuf_disown(struct virtio_video_vbuffer *vbuf)
+{
+	if (vbuf->owner) {
+		*vbuf->owner = NULL;
+		vbuf->owner = NULL;
+	}
+}
+
 /* Frees a command on no list, apart from the data it was given. */
 static void put_vbuf(struct virtio_video_device *vvd,
 		     struct virtio_video_vbuffer *vbuf)
@@ -192,6 +205,7 @@ static void put_vbuf(struct virtio_video_device *vvd,
 static void free_vbuf(struct virtio_video_device *vvd,
 		      struct virtio_video_vbuffer *vbuf)
 {
+	vbuf_disown(vbuf);
 	list_del(&vbuf->pending_list_entry);
 	virtio_video_payload_free(vbuf->payload);
 	put_vbuf(vvd, vbuf);
@@ -220,6 +234,7 @@ void virtio_video_cmd_cb(struct virtqueue *vq)
 
 			/* The used length is the device's word: keep it inside the buffer. */
 			vbuf->resp_len = min_t(unsigned int, len, vbuf->resp_size);
+			vbuf_disown(vbuf);
 			if (vbuf->resp_cb)
 				vbuf->resp_cb(vvd, vbuf);
 
@@ -393,6 +408,7 @@ void virtio_video_cancel_cmds(struct virtio_video_device *vvd)
 		}
 
 		vbuf->resp_len = 0;
+		vbuf_disown(vbuf);
 		if (vbuf->resp_cb)
 			vbuf->resp_cb(vvd, vbuf);
 
@@ -404,6 +420,31 @@ void virtio_video_cancel_cmds(struct virtio_video_device *vvd)
 		}
 	}
 	spin_unlock_irqrestore(&vvd->commandq.qlock, flags);
+}
+
+/*
+ * Takes back a command whose owner no longer wants its answer: the command
+ * stays on the ring and its callback runs, but finds no private data. Returns
+ * whether the command was still pending, and so whether its callback will not
+ * run for the owner. The owner's pointer is cleared under the queue's lock, so
+ * a callback that is running when this is called has finished by the time
+ * this returns.
+ */
+bool virtio_video_cmd_orphan(struct virtio_video_device *vvd,
+			     struct virtio_video_vbuffer **owner)
+{
+	struct virtio_video_vbuffer *vbuf;
+	unsigned long flags;
+
+	spin_lock_irqsave(&vvd->commandq.qlock, flags);
+	vbuf = *owner;
+	if (vbuf) {
+		vbuf->priv = NULL;
+		vbuf_disown(vbuf);
+	}
+	spin_unlock_irqrestore(&vvd->commandq.qlock, flags);
+
+	return vbuf != NULL;
 }
 
 /* Every command buffer has been freed, and the queues are gone. */
@@ -434,7 +475,7 @@ static void *virtio_video_alloc_req(struct virtio_video_device *vvd,
 	return vbuf->buf;
 }
 
-static void *
+void *
 virtio_video_alloc_req_resp(struct virtio_video_device *vvd,
 			    virtio_video_resp_cb cb,
 			    struct virtio_video_vbuffer **vbuffer_p,
@@ -475,7 +516,7 @@ static bool virtio_video_cmd_room(struct virtio_video_device *vvd,
  * A command that cannot be queued, because the device is gone or the ring
  * refused it, is freed here; its payload stays the caller's.
  */
-static int
+int
 virtio_video_queue_cmd_buffer(struct virtio_video_device *vvd,
 			      struct virtio_video_vbuffer *vbuf)
 {
@@ -531,6 +572,8 @@ virtio_video_queue_cmd_buffer(struct virtio_video_device *vvd,
 		vbuf->id = vvd->vbufs_sent++;
 		list_add_tail(&vbuf->pending_list_entry,
 			      &vvd->pending_vbuf_list);
+		if (vbuf->owner)
+			*vbuf->owner = vbuf;
 		virtqueue_kick(vvd->commandq.vq);
 	}
 	spin_unlock_irqrestore(&vvd->commandq.qlock, flags);
@@ -611,6 +654,13 @@ static void virtio_video_handle_event(struct virtio_video_device *vvd,
 	struct virtio_video_stream *stream;
 	uint32_t stream_id = evt->stream_id;
 	struct video_device *vd = &vvd->video_dev;
+
+	/* A camera's events name a camera, not a stream. */
+	if (vvd->camera) {
+		virtio_video_camera_event(vvd, le32_to_cpu(evt->event_type),
+					  le32_to_cpu(evt->stream_id));
+		return;
+	}
 
 	mutex_lock(vd->lock);
 
@@ -1295,7 +1345,7 @@ int virtio_video_cmd_query_v4l2_controls(struct virtio_video_device *vvd,
 }
 
 int virtio_video_cmd_set_v4l2_control(struct virtio_video_device *vvd,
-				      struct virtio_video_stream *stream,
+				      uint32_t stream_id,
 				      uint32_t id, int64_t value,
 				      const void *payload, uint32_t size)
 {
@@ -1317,7 +1367,7 @@ int virtio_video_cmd_set_v4l2_control(struct virtio_video_device *vvd,
 		return PTR_ERR(req_p);
 
 	req_p->hdr.type = cpu_to_le32(VIRTIO_VIDEO_CMD_SET_V4L2_CONTROLS);
-	req_p->hdr.stream_id = cpu_to_le32(stream->stream_id);
+	req_p->hdr.stream_id = cpu_to_le32(stream_id);
 	req_p->num_controls = cpu_to_le32(1);
 	entry = (void *)(req_p + 1);
 	entry->id = cpu_to_le32(id);
@@ -1339,7 +1389,7 @@ int virtio_video_cmd_set_v4l2_control(struct virtio_video_device *vvd,
 }
 
 int virtio_video_cmd_get_v4l2_control(struct virtio_video_device *vvd,
-				      struct virtio_video_stream *stream,
+				      uint32_t stream_id,
 				      uint32_t id, int64_t *value,
 				      void *payload, uint32_t size)
 {
@@ -1365,7 +1415,7 @@ int virtio_video_cmd_get_v4l2_control(struct virtio_video_device *vvd,
 	}
 
 	req_p->hdr.type = cpu_to_le32(VIRTIO_VIDEO_CMD_GET_V4L2_CONTROLS);
-	req_p->hdr.stream_id = cpu_to_le32(stream->stream_id);
+	req_p->hdr.stream_id = cpu_to_le32(stream_id);
 	req_p->num_controls = cpu_to_le32(1);
 	entry = (void *)(req_p + 1);
 	entry->id = cpu_to_le32(id);
@@ -1481,4 +1531,70 @@ int virtio_video_cmd_get_stream_info(struct virtio_video_device *vvd,
 	info->quantization = le32_to_cpu(resp.info.quantization);
 
 	return 0;
+}
+
+/*
+ * Sends one command and waits for its answer, which is copied to `resp` for
+ * `resp_size` bytes; `resp_len` says how many of them the device wrote. The
+ * camera's commands use it, because each of them depends on the device's word
+ * that it took effect.
+ */
+int virtio_video_cmd_sync(struct virtio_video_device *vvd, const void *req,
+			  size_t req_size, void *resp, size_t resp_size,
+			  size_t *resp_len)
+{
+	struct virtio_video_vbuffer *vbuf;
+	struct virtio_video_answer answer = {};
+	void *buf;
+	int ret;
+
+	if (req_size > MAX_INLINE_CMD_SIZE)
+		return -EINVAL;
+
+	buf = virtio_video_alloc_req_resp(vvd, virtio_video_answer_cb, &vbuf,
+					  req_size, resp_size, resp);
+	if (IS_ERR(buf))
+		return PTR_ERR(buf);
+
+	memcpy(buf, req, req_size);
+	vbuf->priv = &answer;
+
+	ret = virtio_video_queue_cmd_buffer_sync(vvd, vbuf);
+	if (ret)
+		return ret;
+
+	if (resp_len)
+		*resp_len = answer.len;
+
+	return 0;
+}
+
+/* The errno an answer's header type stands for. */
+int virtio_video_resp_errno(uint32_t type)
+{
+	switch (type) {
+	case VIRTIO_VIDEO_RESP_OK_NODATA:
+	case VIRTIO_VIDEO_RESP_OK_QUERY_CAPABILITY:
+	case VIRTIO_VIDEO_RESP_OK_RESOURCE_QUEUE:
+	case VIRTIO_VIDEO_RESP_OK_GET_PARAMS:
+	case VIRTIO_VIDEO_RESP_OK_QUERY_CONTROL:
+	case VIRTIO_VIDEO_RESP_OK_GET_CONTROL:
+	case VIRTIO_VIDEO_RESP_OK_QUERY_V4L2_CONTROLS:
+	case VIRTIO_VIDEO_RESP_OK_V4L2_CONTROLS:
+	case VIRTIO_VIDEO_RESP_OK_STREAM_INFO:
+	case VIRTIO_VIDEO_RESP_OK_CAMERA_QUERY:
+		return 0;
+	case VIRTIO_VIDEO_RESP_ERR_INVALID_STREAM_ID:
+		return -ENOENT;
+	case VIRTIO_VIDEO_RESP_ERR_INVALID_PARAMETER:
+	case VIRTIO_VIDEO_RESP_ERR_INVALID_RESOURCE_ID:
+	case VIRTIO_VIDEO_RESP_ERR_UNSUPPORTED_CONTROL:
+		return -EINVAL;
+	case VIRTIO_VIDEO_RESP_ERR_OUT_OF_MEMORY:
+		return -ENOMEM;
+	case VIRTIO_VIDEO_RESP_ERR_BUSY:
+		return -EBUSY;
+	default:
+		return -EIO;
+	}
 }
