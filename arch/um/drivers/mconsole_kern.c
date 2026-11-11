@@ -753,40 +753,53 @@ static int mc_add_console(void)
 
 late_initcall(mc_add_console);
 
-static void with_console(struct mc_request *req, void (*proc)(void *),
-			 void *arg)
+/*
+ * Run @proc, sending the client what the kernel prints meanwhile, then end
+ * with a final reply that names the command and what @proc returned: "<name>
+ * ok", or "<name> disabled" or "<name> failed" as an error. The client keys
+ * on that reply, not on the printed text: a console may print the text after
+ * the final reply, from another CPU, or not at all.
+ */
+static void with_console(struct mc_request *req, int (*proc)(void *),
+			 void *arg, const char *name)
 {
 	struct mconsole_output entry;
+	char status[64];
 	unsigned long flags;
+	int result;
 
 	entry.req = req;
 	spin_lock_irqsave(&client_lock, flags);
 	list_add(&entry.list, &clients);
 	spin_unlock_irqrestore(&client_lock, flags);
 
-	(*proc)(arg);
+	result = (*proc)(arg);
 
 	/* No console text follows the final reply. */
 	spin_lock_irqsave(&client_lock, flags);
 	list_del(&entry.list);
 	spin_unlock_irqrestore(&client_lock, flags);
 
-	mconsole_reply_len(req, "", 0, 0, 0);
+	snprintf(status, sizeof(status), "%s %s", name,
+		 !result ? "ok" : result == -EPERM ? "disabled" : "failed");
+	mconsole_reply(req, status, result != 0, 0);
 }
 
 #ifdef CONFIG_MAGIC_SYSRQ
 
 #include <linux/sysrq.h>
 
-static void sysrq_proc(void *arg)
+static int sysrq_proc(void *arg)
 {
 	char *op = arg;
-	handle_sysrq(*op);
+
+	return handle_sysrq_result(*op);
 }
 
 void mconsole_sysrq(struct mc_request *req)
 {
 	char *ptr = req->request.data;
+	char name[sizeof("sysrq ?")];
 
 	ptr += strlen("sysrq");
 	ptr = skip_spaces(ptr);
@@ -798,7 +811,8 @@ void mconsole_sysrq(struct mc_request *req)
 	if (*ptr == 'b')
 		mconsole_reply(req, "", 0, 0);
 
-	with_console(req, sysrq_proc, ptr);
+	snprintf(name, sizeof(name), "sysrq %c", *ptr ? *ptr : '?');
+	with_console(req, sysrq_proc, ptr, name);
 }
 #else
 void mconsole_sysrq(struct mc_request *req)
@@ -807,11 +821,12 @@ void mconsole_sysrq(struct mc_request *req)
 }
 #endif
 
-static void stack_proc(void *arg)
+static int stack_proc(void *arg)
 {
 	struct task_struct *task = arg;
 
 	show_stack(task, NULL, KERN_INFO);
+	return 0;
 }
 
 /*
@@ -849,7 +864,7 @@ void mconsole_stack(struct mc_request *req)
 		mconsole_reply(req, "Couldn't find that pid", 1, 0);
 		return;
 	}
-	with_console(req, stack_proc, to);
+	with_console(req, stack_proc, to, "stack");
 }
 
 void mconsole_trim(struct mc_request *req)
