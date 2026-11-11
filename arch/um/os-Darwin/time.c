@@ -235,6 +235,15 @@ static void add_wake_fd(fd_set *read_fds, int fd)
 		1U << ((unsigned int)fd % (sizeof(read_fds->fds_bits[0]) * 8));
 }
 
+static int wake_fd_ready(const fd_set *read_fds, int fd)
+{
+	/* Unfortified for the same reason as add_wake_fd(). */
+	return (read_fds->fds_bits[(unsigned int)fd /
+		(sizeof(read_fds->fds_bits[0]) * 8)] &
+		(1U << ((unsigned int)fd %
+			(sizeof(read_fds->fds_bits[0]) * 8)))) != 0;
+}
+
 void os_idle_sleep(void)
 {
 	int cpu = uml_curr_cpu();
@@ -256,6 +265,8 @@ void os_idle_sleep(void)
 		int wake_fd;
 		int fire_timer = 0;
 		int edge_left = 0;
+		int pipe_empty;
+		int ready;
 
 		if (cpu == 0)
 			edge_left = darwin_irq_idle_begin();
@@ -309,9 +320,9 @@ void os_idle_sleep(void)
 			timeout.tv_nsec = 0;
 			timeout_pointer = &timeout;
 		}
-		(void)pselect(wake_fd >= 0 ? wake_fd + 1 : 0,
-			      wake_fd >= 0 ? &read_fds : NULL, NULL, NULL,
-			      timeout_pointer, &mask);
+		ready = pselect(wake_fd >= 0 ? wake_fd + 1 : 0,
+				wake_fd >= 0 ? &read_fds : NULL, NULL, NULL,
+				timeout_pointer, &mask);
 		if (deadline_fd >= 0)
 			disarm_idle_deadline(state);
 		/* Clear before draining.  A sender which observed the idle state has
@@ -325,12 +336,31 @@ void os_idle_sleep(void)
 		if (cpu == 0)
 			darwin_irq_idle_end();
 		darwin_host_stop_checkpoint();
-		/* Drain the pipe before the bitmask.  An IPI which races after the
-		 * mask exchange leaves a fresh byte readable for the next idle wait;
-		 * one which races before it is included in this drain.
+		/* A wait which returned without an error and left the IPI pipe out
+		 * of its result set found the pipe empty, as it is at nearly every
+		 * wake by the deadline or the stop descriptor, so draining it first
+		 * would only confirm that.  Nothing is lost by not looking: the byte
+		 * only ends a wait, the vectors are the pending mask, which the poll
+		 * reads whatever woke the wait, and a sender sets its vector before
+		 * it writes its byte.  A byte which lands after the wait looked is
+		 * consumed by the drain a poll makes when it finds a vector pending,
+		 * or else ends the next wait at once.  An error leaves the result
+		 * set undefined (EINTR is how SIGUSR2 and the IPI signal end a
+		 * wait), so then the pipe is drained first, as it always was.
 		 */
-		darwin_ipi_idle_drain();
-		darwin_ipi_poll();
+		pipe_empty = ready >= 0 && ipi_fd >= 0 &&
+			     !wake_fd_ready(&read_fds, ipi_fd);
+		if (pipe_empty) {
+			darwin_ipi_poll();
+		} else {
+			/* Drain the pipe before the bitmask.  An IPI which races after
+			 * the mask exchange leaves a fresh byte readable for the next
+			 * idle wait; one which races before it is included in this
+			 * drain, so the poll makes no drain of its own.
+			 */
+			darwin_ipi_idle_drain();
+			darwin_ipi_idle_poll();
+		}
 		if (fire_timer)
 			timer_handler(SIGALRM, NULL, &registers);
 		/* A CPU which may dispatches descriptor IRQs here, from idle
