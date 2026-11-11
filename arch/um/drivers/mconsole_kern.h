@@ -14,6 +14,9 @@ struct mconsole_entry {
 	struct mc_request request;
 };
 
+/* Record, in the interrupt, how many wakes the console has answered. */
+void mconsole_stamp_request(struct mc_request *req);
+
 /* All these methods are called in process context. */
 struct mc_device {
 	struct list_head list;
