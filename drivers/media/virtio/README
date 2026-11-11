@@ -1,4 +1,4 @@
-Darwin UML stateful decoder and encoder
+Darwin UML stateful decoder and encoder, and camera
 
 Adapted from OpenSynergy's Virtio video driver in Android common-modules
 virtual-device commit 4733665ecb4a3adc05f27a59779ee7e1bb247420
@@ -56,3 +56,11 @@ driver binds it only when the device offers VIRTIO_VIDEO_F_V4L2_CONTROLS.
   is sent. START, or a restart of either queue, resumes. A coded buffer
   holding only parameter sets (header mode SEPARATE) carries no frame-type
   flag.
+
+The camera (device ID 65533, a local experimental ID) is a Virtio device that
+offers VIRTIO_VIDEO_F_V4L2_CONTROLS and carries every camera of the host. The
+driver registers, for each camera, a V4L2 capture node and a metadata node,
+from /dev/video10 up. The nodes, the streams, stills, metadata, controls and
+the suspend behaviour are described in the "Camera" and "Guest nodes" sections
+of kernel/common/video/README.md in the owning Darwin host repository, which is
+the one place that states them.
