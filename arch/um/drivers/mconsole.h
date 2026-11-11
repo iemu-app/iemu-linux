@@ -64,6 +64,9 @@ struct mc_request
 	struct mconsole_request request;
 	struct mconsole_command *cmd;
 	struct uml_pt_regs regs;
+
+	/* The wake requests the console had answered when this one arrived. */
+	int wakes;
 };
 
 extern char mconsole_socket_name[];
