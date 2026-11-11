@@ -400,6 +400,39 @@ void darwin_ipi_idle_end(void)
 	__atomic_store_n(&ipi_idle_waiting[uml_curr_cpu()], 0, __ATOMIC_RELEASE);
 }
 
+/*
+ * Wake one secondary CPU that is in its idle wait, through the pipe that wait
+ * already reads, so that its idle exit can dispatch host descriptor events
+ * for a CPU0 that is late (see darwin_irq_dispatch()).  No vector is raised
+ * and no signal is sent, so a CPU running guest code is never interrupted.
+ * Only the IRQ notification thread calls it.  Returns 1 if a CPU was woken, 0
+ * if none is idle, and -1 if there is no secondary CPU.
+ */
+int darwin_wake_idle_secondary(void)
+{
+	static unsigned int cursor;
+	char wake = 1;
+	int ncpus = uml_ncpus;
+	int step;
+
+	if (ncpus < 2)
+		return -1;
+	for (step = 1; step < ncpus; step++) {
+		int cpu = 1 + (int)((cursor + (unsigned int)step) %
+				    (unsigned int)(ncpus - 1));
+
+		if (!__atomic_load_n(&ipi_idle_waiting[cpu], __ATOMIC_ACQUIRE) ||
+		    ipi_wake_pipes[cpu][1] < 0)
+			continue;
+		cursor = (unsigned int)cpu;
+		/* A full pipe already holds a wake for it. */
+		if (write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake)) == 1 ||
+		    errno == EAGAIN)
+			return 1;
+	}
+	return 0;
+}
+
 unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence)
 {
 	int cpu = uml_curr_cpu();

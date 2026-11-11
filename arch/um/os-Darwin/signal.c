@@ -16,6 +16,7 @@
 #include <sysdep/ptrace.h>
 #include <smp.h>
 #include "internal.h"
+#include "irq.h"
 
 struct darwin_signal_state {
 	volatile sig_atomic_t enabled;
@@ -133,7 +134,8 @@ static void run_timer(ucontext_t *context)
 	/* Darwin has no epoll-compatible SIGIO ownership.  Poll registered
 	 * descriptors at the timer boundary before advancing the clock.
 	 */
-	sigio_handler(SIGIO, NULL, &registers, NULL);
+	darwin_irq_dispatch(uml_curr_cpu(), (unsigned long long)os_nsecs(),
+			    &registers);
 	timer_handler(SIGALRM, NULL, &registers);
 }
 

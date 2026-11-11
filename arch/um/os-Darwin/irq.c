@@ -9,11 +9,13 @@
 #include <unistd.h>
 #include <irq_user.h>
 #include <os.h>
+#include "internal.h"
 #include "irq.h"
 
 #define DARWIN_MAX_EVENTS 64
 #define DARWIN_NOTIFICATION_BATCH 16
 #define DARWIN_NOTIFICATION_STOP_IDENT 1
+#define DARWIN_NOTIFICATION_PARK_IDENT 2
 #define DARWIN_EVENT_READ 1
 #define DARWIN_EVENT_WRITE 2
 
@@ -31,24 +33,180 @@ static int watched_count;
 /* Orders the registry against callers that hold no kernel IRQ lock. */
 static pthread_mutex_t watched_lock = PTHREAD_MUTEX_INITIALIZER;
 static int notification_kqueue = -1;
+/* Holds the stop event and the one that CPU0's idle entry triggers; see
+ * darwin_irq_idle_begin().
+ */
+static int park_kqueue = -1;
 static int dispatch_kqueue = -1;
-static pthread_mutex_t idle_waiter_lock = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t idle_waiter_ready = PTHREAD_COND_INITIALIZER;
 static pthread_t idle_waiter;
 static pthread_t notification_worker;
-static int idle_waiter_valid;
 static int notification_worker_joinable;
-static int notification_stopping;
+/* CPU0's carrier is stored in idle_waiter at its first idle entry, once. */
+static int idle_waiter_set;
+/*
+ * The wake of CPU0's idle wait, shared between the notification thread and
+ * CPU0's carrier without a lock; see darwin_irq_idle_begin().  Both are
+ * accessed in sequentially consistent order only.
+ */
+static int idle_waiter_valid;
+static int idle_wake_pending;
+/* The notification thread waits on park_kqueue for CPU0's next idle entry. */
+static int notification_parked;
+
+/*
+ * The dispatch token.  triggered[] and the IRQ core's per-IRQ active and
+ * pending flags belong to whoever dispatches host events, so only one CPU
+ * dispatches at a time.  CPU0 tries at every tick and idle exit.  Another
+ * CPU tries only when no CPU has begun a dispatch for
+ * DARWIN_IRQ_TAKEOVER_NS, which bounds how long an event waits when the host
+ * keeps CPU0 from running.  Nothing waits for the token: a CPU that finds it
+ * taken skips its dispatch, and the edge stays in the dispatch queue for the
+ * holder to collect.
+ *
+ * The holder collects with a loop that ends at a kevent() that returns
+ * nothing, and releases the token a little later.  An edge that arrives in
+ * between, and a CPU0 that tried and found the token taken, would both be
+ * missed, so CPU0 leaves a note.  `dispatch_missed' and `dispatch_owner' are
+ * accessed in sequentially consistent order, and each side stores one and
+ * then loads the other:
+ *
+ *	CPU0: (1) the compare-and-swap fails, with the owner still set
+ *	      (2) store dispatch_missed = 1
+ *	      (3) load dispatch_owner
+ *	holder: (a) store dispatch_owner = -1
+ *	        (b) load dispatch_missed
+ *
+ * In the one total order either (2) precedes (b), so the holder sees the note,
+ * clears it and dispatches again, and that kevent() follows (1) and so every
+ * edge CPU0 meant to collect; or (b) precedes (2), so (a) precedes (3), and
+ * CPU0 sees the token free or taken again.  Free, it takes the token and
+ * collects.  Taken again, by a CPU whose compare-and-swap follows (a) and so
+ * (1), that CPU's collection covers the edge.  Either way a kevent() follows
+ * every failed attempt of CPU0, and no timed poll is needed.  Another CPU
+ * leaves no note: its attempt is the takeover of a late CPU0, and the next
+ * follows within DARWIN_IRQ_TAKEOVER_NS.  The compare-and-swap is sequentially
+ * consistent, so that (1) is in the total order as well.
+ */
+static int dispatch_owner = -1;
+static int dispatch_missed;
+static unsigned long long last_dispatch_ns;
 
 static void wake_signal_handler(int signal)
 {
 	(void)signal;
 }
 
+/* True once a dispatch has begun at or after `edge'. */
+static int dispatched_since(unsigned long long edge)
+{
+	return (long long)(__atomic_load_n(&last_dispatch_ns,
+					   __ATOMIC_RELAXED) - edge) >= 0;
+}
+
+static int take_token(int cpu, int *owner)
+{
+	*owner = -1;
+	return __atomic_compare_exchange_n(&dispatch_owner, owner, cpu, 0,
+					   __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+
+/*
+ * Dispatch the host's descriptor events if this CPU may: CPU0 always, any other
+ * CPU only when no dispatch has begun for DARWIN_IRQ_TAKEOVER_NS, and only
+ * while no other CPU holds the token.  Returns whether it dispatched.  It is
+ * called where an interrupt could arrive on this CPU, with the logical IRQs
+ * as the caller's tick has them, and may run any handler and softirq.
+ */
+int darwin_irq_dispatch(int cpu, unsigned long long now,
+			struct uml_pt_regs *registers)
+{
+	int owner;
+
+	if (cpu != 0 &&
+	    (long long)(now - __atomic_load_n(&last_dispatch_ns,
+					      __ATOMIC_RELAXED)) <
+		    (long long)DARWIN_IRQ_TAKEOVER_NS)
+		return 0;
+	if (!take_token(cpu, &owner)) {
+		/* This CPU's own dispatch is under way: its loop collects. */
+		if (cpu != 0 || owner == cpu)
+			return 0;
+		__atomic_store_n(&dispatch_missed, 1, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&dispatch_owner, __ATOMIC_SEQ_CST) != -1 ||
+		    !take_token(cpu, &owner))
+			return 0;
+		/* What the note was left for is collected below. */
+		__atomic_store_n(&dispatch_missed, 0, __ATOMIC_SEQ_CST);
+	}
+	/* Only the holder writes the stamp, and it never goes back. */
+	if ((long long)(now - last_dispatch_ns) > 0)
+		__atomic_store_n(&last_dispatch_ns, now, __ATOMIC_RELAXED);
+	do {
+		sigio_handler(SIGIO, NULL, registers, NULL);
+		__atomic_store_n(&dispatch_owner, -1, __ATOMIC_SEQ_CST);
+	} while (__atomic_load_n(&dispatch_missed, __ATOMIC_SEQ_CST) &&
+		 __atomic_exchange_n(&dispatch_missed, 0, __ATOMIC_SEQ_CST) &&
+		 take_token(cpu, &owner));
+	return 1;
+}
+
+static struct timespec relative_time(unsigned long long target,
+				     unsigned long long now)
+{
+	unsigned long long left = target > now ? target - now : 0;
+	struct timespec time = {
+		.tv_sec = (time_t)(left / UM_NSEC_PER_SEC),
+		.tv_nsec = (long)(left % UM_NSEC_PER_SEC),
+	};
+
+	return time;
+}
+
+/*
+ * The thread that turns a descriptor's edge into a wake.  It never consumes
+ * the edge, which stays in the dispatch queue; it makes sure a CPU comes to
+ * collect it:
+ *
+ * - a CPU0 in its idle wait is signalled, which ends the wait, and one that
+ *   is not idle is signalled at its next idle entry (idle_wake_pending; a
+ *   system suspend drains nothing before it sleeps, so it relies on this); and
+ * - an edge that no dispatch has begun after for DARWIN_IRQ_TAKEOVER_NS means
+ *   CPU0 is late, busy or idle, so an idle secondary is woken to dispatch it,
+ *   and again after each interval until a dispatch begins.  A secondary that
+ *   is busy needs no wake: its own tick takes over.
+ *
+ * The thread never waits for CPU0, so it reads the next edge while CPU0 is
+ * held.  While CPU0 is not idle it stops reading edges, though, because a
+ * busy CPU0 collects them at its tick and each further edge would only wake
+ * the thread to do nothing.  It leaves idle_wake_pending set and waits on
+ * park_kqueue, which holds the stop event and the event that CPU0's next idle
+ * entry triggers, for as long as the takeover deadline allows.  The edges
+ * that arrive meanwhile coalesce in notification_kqueue; see
+ * darwin_irq_idle_begin() for why none of them waits for the deadline when
+ * CPU0 is idle.
+ *
+ * On leaving such a wait the thread polls once.  An edge that poll returns
+ * has been in the queue since some time after the previous read.  One that
+ * arrived before the last dispatch began was collected by it, so the earliest
+ * the edge can have gone unserved is the later of the previous read and that
+ * dispatch, and its deadline is counted from there, not from this read, which
+ * could keep an edge of a late CPU0 waiting for a second period.  Only a
+ * dispatch that begins after the read counts as serving it, and a dispatch
+ * that began after the oldest unserved edge was read is cleared before a
+ * later edge is counted, because it may have preceded that edge.
+ */
 static void *notification_thread(void *unused)
 {
 	struct kevent events[DARWIN_NOTIFICATION_BATCH];
 	sigset_t blocked;
+	unsigned long long seen = 0;
+	unsigned long long late_at = 0;
+	unsigned long long read_at = 0;
+	unsigned long long retry = DARWIN_IRQ_TAKEOVER_CHECK_NS;
+	int unserved = 0;
+	int parked = 0;
+	int waited;
+	int delayed = 0;
 
 	(void)unused;
 	os_set_thread_name("uml-irq-notify");
@@ -60,13 +218,25 @@ static void *notification_thread(void *unused)
 	sigaddset(&blocked, SIGALRM);
 	(void)pthread_sigmask(SIG_BLOCK, &blocked, NULL);
 	for (;;) {
-		pthread_t target;
-		int have_target;
+		struct timespec wait;
+		const struct timespec *timeout = NULL;
+		unsigned long long now;
 		int count;
 		int index;
 
-		count = kevent(notification_kqueue, NULL, 0, events,
-			       DARWIN_NOTIFICATION_BATCH, NULL);
+		if (delayed) {
+			/* Just unparked: collect what arrived meanwhile. */
+			wait.tv_sec = 0;
+			wait.tv_nsec = 0;
+			timeout = &wait;
+		} else if (unserved) {
+			wait = relative_time(late_at,
+					     (unsigned long long)os_nsecs());
+			timeout = &wait;
+		}
+		count = kevent(parked ? park_kqueue : notification_kqueue,
+			       NULL, 0, events, DARWIN_NOTIFICATION_BATCH,
+			       timeout);
 		if (count < 0) {
 			if (errno == EINTR)
 				continue;
@@ -76,21 +246,105 @@ static void *notification_thread(void *unused)
 			if (events[index].filter == EVFILT_USER &&
 			    events[index].ident == DARWIN_NOTIFICATION_STOP_IDENT)
 				return NULL;
-		pthread_mutex_lock(&idle_waiter_lock);
-		/* Keep the wake until an idle carrier can dispatch it.  Dispatch has
-		 * its own kqueue, so this helper never consumes the guest IRQ edge.
-		 */
-		while (!idle_waiter_valid && !notification_stopping)
-			pthread_cond_wait(&idle_waiter_ready, &idle_waiter_lock);
-		if (notification_stopping) {
-			pthread_mutex_unlock(&idle_waiter_lock);
-			return NULL;
+		now = (unsigned long long)os_nsecs();
+		waited = parked;
+		if (parked) {
+			/* An event is CPU0's idle entry, which has cleared
+			 * notification_parked; none is the deadline.
+			 */
+			if (count > 0) {
+				parked = 0;
+				delayed = 1;
+			}
+			count = 0;
 		}
-		have_target = idle_waiter_valid;
-		target = idle_waiter;
-		if (have_target)
-			(void)pthread_kill(target, SIGUSR2);
-		pthread_mutex_unlock(&idle_waiter_lock);
+		/* A dispatch that began after the oldest edge was read may
+		 * have preceded an edge read now, so this one is counted from
+		 * here: the dispatch is cleared first.
+		 */
+		if (unserved && dispatched_since(seen))
+			unserved = 0;
+		/* The oldest edge no dispatch has begun after sets the
+		 * deadline; later ones share its dispatch.
+		 */
+		if (count > 0 && !unserved) {
+			unsigned long long since = now;
+
+			if (delayed) {
+				since = read_at;
+				if ((long long)(__atomic_load_n(
+					&last_dispatch_ns,
+					__ATOMIC_RELAXED) - since) > 0)
+					since = __atomic_load_n(
+						&last_dispatch_ns,
+						__ATOMIC_RELAXED);
+			}
+			unserved = 1;
+			seen = now;
+			late_at = since + DARWIN_IRQ_TAKEOVER_NS;
+			retry = DARWIN_IRQ_TAKEOVER_CHECK_NS;
+			/* One that has begun since is after the read. */
+			if (dispatched_since(seen))
+				unserved = 0;
+		}
+		if (!waited) {
+			delayed = 0;
+			read_at = now;
+		}
+		if (unserved && now >= late_at) {
+			int woke = darwin_wake_idle_secondary();
+
+			if (woke < 0) {
+				/* A single CPU has nobody to take over. */
+				unserved = 0;
+			} else if (woke) {
+				late_at = now + DARWIN_IRQ_TAKEOVER_NS;
+			} else {
+				/* None is idle.  A busy one takes over at its
+				 * own tick, an idle one may be about to wait:
+				 * look again soon, then less often.
+				 */
+				late_at = now + retry;
+				retry = retry * 2 < DARWIN_IRQ_TAKEOVER_NS ?
+					retry * 2 : DARWIN_IRQ_TAKEOVER_NS;
+			}
+		}
+		if (parked) {
+			if (unserved)
+				continue;
+			/* Everything read so far has been served: read edges
+			 * again.  If CPU0 has cleared the flag meanwhile its
+			 * event is on the way, and ends the next park at once,
+			 * which costs one wake.
+			 */
+			parked = 0;
+			delayed = 1;
+			(void)__atomic_exchange_n(&notification_parked, 0,
+						  __ATOMIC_SEQ_CST);
+			continue;
+		}
+		if (count == 0)
+			continue;
+		/* Dispatch has its own kqueue, so this helper never consumes the
+		 * guest IRQ edge.  Make an idle CPU0 come and collect it; see
+		 * darwin_irq_idle_begin() for why this loses no wake.
+		 */
+		__atomic_store_n(&idle_wake_pending, 1, __ATOMIC_SEQ_CST);
+		if (__atomic_load_n(&idle_waiter_valid, __ATOMIC_SEQ_CST)) {
+			if (__atomic_exchange_n(&idle_wake_pending, 0,
+						__ATOMIC_SEQ_CST))
+				(void)pthread_kill(idle_waiter, SIGUSR2);
+		} else if (unserved) {
+			/* CPU0 is not idle: park until it is. */
+			__atomic_store_n(&notification_parked, 1,
+					 __ATOMIC_SEQ_CST);
+			if (__atomic_load_n(&idle_waiter_valid,
+					    __ATOMIC_SEQ_CST))
+				(void)__atomic_exchange_n(&notification_parked,
+							  0, __ATOMIC_SEQ_CST);
+			else
+				parked = 1;
+		}
 	}
 }
 
@@ -117,8 +371,8 @@ static int update_filter(int queue, int fd, short filter, int add, void *data)
 }
 
 /* The dispatch queue keeps every registered edge, so nothing that arrives
- * while a descriptor's notification is off is lost: CPU0 dispatches it at
- * its next poll.  Only the notification queue follows `notify'.
+ * while a descriptor's notification is off is lost: a dispatch collects it at
+ * the next poll.  Only the notification queue follows `notify'.
  */
 static int update_registration(int fd, int events, void *data, int notify)
 {
@@ -212,28 +466,100 @@ int os_irq_wake_pending(void)
 	return pending;
 }
 
-void darwin_irq_idle_begin(sigset_t *previous_mask)
+/*
+ * CPU0's carrier enters an idle wait.  Returns whether an edge was left for
+ * it, in which case the wait must not sleep.
+ *
+ * The notification thread wakes CPU0 without taking anything CPU0 holds, so
+ * a carrier the host has stopped cannot hold the thread up with it.  They share
+ * `idle_waiter_valid' (CPU0 is in, or about to enter, the wait that SIGUSR2
+ * ends) and `idle_wake_pending' (an edge is waiting for CPU0), in sequentially
+ * consistent order, and each side stores one and then loads the other:
+ *
+ *	thread: (1) store idle_wake_pending = 1
+ *	        (2) load idle_waiter_valid; if set, (3) exchange idle_wake_pending
+ *	            for 0, and if that was 1, signal CPU0
+ *	CPU0:   (a) store idle_waiter_valid = 1
+ *	        (b) exchange idle_wake_pending for 0, and if that was 1, do not
+ *	            sleep
+ *
+ * In the one total order either (1) precedes (b), so CPU0 takes the edge and
+ * does not sleep; or (b) precedes (1), so (a) precedes (2), the thread sees
+ * the wait and, unless CPU0 has left it, takes the edge and signals.  If CPU0
+ * has left it, valid is clear and the edge stays pending for the next entry.
+ * The exchange gives the edge to one side only, so a signal is not repeated.
+ * A signal sent after CPU0 left the wait stays pending: SIGUSR2 is blocked on
+ * this carrier from its first idle entry on, except inside the idle
+ * pselect()'s mask, so it can never interrupt guest code (nor a carrier that
+ * is not allowed asynchronous signals, see carriers_block_async_signals()),
+ * and ends the next idle wait early at the worst.  The thread signals only
+ * after it saw `idle_waiter_valid' set, which is after the first entry, so
+ * the signal is blocked by then.  The mask changes with pthread_sigmask(), as
+ * sigprocmask() rewrites every thread's mask on Darwin.  `idle_waiter' is
+ * stored before the first (a), so a thread that saw valid set sees it.
+ *
+ * Parking.  A thread that read an edge while CPU0 is not idle waits on
+ * park_kqueue instead of reading further edges (see notification_thread()),
+ * and CPU0's idle entry ends that wait.  They meet through
+ * `notification_parked', again a store and then a load on each side:
+ *
+ *	thread: (p1) store notification_parked = 1
+ *	        (p2) load idle_waiter_valid; if set, do not park
+ *	CPU0:   (a) store idle_waiter_valid = 1, as above
+ *	        (c) exchange notification_parked for 0, and if that was 1,
+ *	            trigger the user event of park_kqueue
+ *
+ * A thread that parks saw valid clear at (p2), so the next entry of CPU0 has
+ * its (a), and so its (c), after (p1).  That (c) finds the flag set, unless
+ * an earlier (c) cleared it and has its event on the way, and triggers the
+ * event, which stays pending until a wait on park_kqueue returns it.  So
+ * whenever the thread is parked the flag is set or an event is on the way,
+ * and CPU0's next entry wakes it.  For an edge that arrives while CPU0 is
+ * in its wait, the thread therefore either is reading edges or is woken by
+ * that entry to read them, and signals CPU0 after a wake-up latency; it is
+ * never left to the takeover deadline, which is only the timeout of a wait
+ * that CPU0's entry ends.  The edge that parked the thread is not lost
+ * either: (1) precedes (p1), so the pending flag is set, and (b) of the
+ * entry that wakes the thread takes it.  When the thread leaves the park for
+ * its deadline it clears the flag itself; if CPU0 cleared it first, that
+ * event ends the thread's next park early, which costs one wake.
+ */
+int darwin_irq_idle_begin(void)
 {
-	sigset_t block;
+	int edge;
 
-	sigemptyset(&block);
-	sigaddset(&block, SIGUSR2);
-	if (pthread_sigmask(SIG_BLOCK, &block, previous_mask) != 0)
-		panic("Darwin: unable to block the IRQ wake signal");
-	pthread_mutex_lock(&idle_waiter_lock);
-	idle_waiter = pthread_self();
-	idle_waiter_valid = 1;
-	pthread_cond_signal(&idle_waiter_ready);
-	pthread_mutex_unlock(&idle_waiter_lock);
+	if (!idle_waiter_set) {
+		sigset_t block;
+
+		sigemptyset(&block);
+		sigaddset(&block, SIGUSR2);
+		if (pthread_sigmask(SIG_BLOCK, &block, NULL) != 0)
+			panic("Darwin: unable to block the IRQ wake signal");
+		idle_waiter = pthread_self();
+		idle_waiter_set = 1;
+	}
+	__atomic_store_n(&idle_waiter_valid, 1, __ATOMIC_SEQ_CST);
+	edge = __atomic_exchange_n(&idle_wake_pending, 0, __ATOMIC_SEQ_CST);
+	if (__atomic_exchange_n(&notification_parked, 0, __ATOMIC_SEQ_CST)) {
+		struct kevent trigger;
+
+		EV_SET(&trigger, DARWIN_NOTIFICATION_PARK_IDENT, EVFILT_USER,
+		       0, NOTE_TRIGGER, 0, NULL);
+		while (kevent(park_kqueue, &trigger, 1, NULL, 0, NULL) < 0) {
+			/* The queue is closed once the thread is stopped. */
+			if (errno == EBADF)
+				break;
+			if (errno != EINTR)
+				panic("Darwin: unable to wake the IRQ notification thread: %d",
+				      errno);
+		}
+	}
+	return edge;
 }
 
-void darwin_irq_idle_end(const sigset_t *previous_mask)
+void darwin_irq_idle_end(void)
 {
-	pthread_mutex_lock(&idle_waiter_lock);
-	idle_waiter_valid = 0;
-	pthread_mutex_unlock(&idle_waiter_lock);
-	if (pthread_sigmask(SIG_SETMASK, previous_mask, NULL) != 0)
-		panic("Darwin: unable to restore the IRQ wake signal mask");
+	__atomic_store_n(&idle_waiter_valid, 0, __ATOMIC_SEQ_CST);
 }
 
 void *os_epoll_get_data_pointer(int index)
@@ -251,15 +577,42 @@ int os_event_mask(enum um_irq_type type)
 	return type == IRQ_READ ? DARWIN_EVENT_READ : DARWIN_EVENT_WRITE;
 }
 
+static void close_kqueues(void)
+{
+	if (park_kqueue >= 0) {
+		close(park_kqueue);
+		park_kqueue = -1;
+	}
+	if (dispatch_kqueue >= 0) {
+		close(dispatch_kqueue);
+		dispatch_kqueue = -1;
+	}
+	if (notification_kqueue >= 0) {
+		close(notification_kqueue);
+		notification_kqueue = -1;
+	}
+}
+
 int os_setup_epoll(void)
 {
 	struct sigaction action = { };
 	struct kevent stop_event;
+	struct kevent park_events[2];
 	int index;
 	int error;
 
 	if (notification_kqueue >= 0)
 		return 0;
+	/* A guest that restarts in this process starts with a free token and
+	 * no idle wait.
+	 */
+	__atomic_store_n(&dispatch_owner, -1, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&dispatch_missed, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&last_dispatch_ns, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&idle_waiter_valid, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&idle_wake_pending, 0, __ATOMIC_SEQ_CST);
+	__atomic_store_n(&notification_parked, 0, __ATOMIC_SEQ_CST);
+	idle_waiter_set = 0;
 	action.sa_handler = wake_signal_handler;
 	sigemptyset(&action.sa_mask);
 	/* SIGUSR2 is a wake edge for the idle pselect(), not work to run from a
@@ -276,15 +629,28 @@ int os_setup_epoll(void)
 	       EV_ADD | EV_CLEAR, 0, 0, NULL);
 	if (kevent(notification_kqueue, &stop_event, 1, NULL, 0, NULL) < 0) {
 		error = -errno;
-		close(notification_kqueue);
-		notification_kqueue = -1;
+		close_kqueues();
+		return error;
+	}
+	park_kqueue = kqueue();
+	if (park_kqueue < 0) {
+		error = -errno;
+		close_kqueues();
+		return error;
+	}
+	EV_SET(&park_events[0], DARWIN_NOTIFICATION_STOP_IDENT, EVFILT_USER,
+	       EV_ADD | EV_CLEAR, 0, 0, NULL);
+	EV_SET(&park_events[1], DARWIN_NOTIFICATION_PARK_IDENT, EVFILT_USER,
+	       EV_ADD | EV_CLEAR, 0, 0, NULL);
+	if (kevent(park_kqueue, park_events, 2, NULL, 0, NULL) < 0) {
+		error = -errno;
+		close_kqueues();
 		return error;
 	}
 	dispatch_kqueue = kqueue();
 	if (dispatch_kqueue < 0) {
 		error = -errno;
-		close(notification_kqueue);
-		notification_kqueue = -1;
+		close_kqueues();
 		return error;
 	}
 	/* Preserve registrations made before the common IRQ layer starts. */
@@ -295,24 +661,15 @@ int os_setup_epoll(void)
 					    watched[index].notify);
 		if (error < 0) {
 			pthread_mutex_unlock(&watched_lock);
-			close(dispatch_kqueue);
-			dispatch_kqueue = -1;
-			close(notification_kqueue);
-			notification_kqueue = -1;
+			close_kqueues();
 			return error;
 		}
 	}
 	pthread_mutex_unlock(&watched_lock);
-	pthread_mutex_lock(&idle_waiter_lock);
-	notification_stopping = 0;
-	pthread_mutex_unlock(&idle_waiter_lock);
 	error = pthread_create(&notification_worker, NULL,
 			       notification_thread, NULL);
 	if (error != 0) {
-		close(dispatch_kqueue);
-		dispatch_kqueue = -1;
-		close(notification_kqueue);
-		notification_kqueue = -1;
+		close_kqueues();
 		return -error;
 	}
 	notification_worker_joinable = 1;
@@ -427,14 +784,12 @@ void os_close_epoll_fd(void)
 	watched_count = 0;
 	pthread_mutex_unlock(&watched_lock);
 	if (notification_worker_joinable) {
-		pthread_mutex_lock(&idle_waiter_lock);
-		notification_stopping = 1;
-		pthread_cond_broadcast(&idle_waiter_ready);
-		pthread_mutex_unlock(&idle_waiter_lock);
+		/* The thread waits on one of the two queues. */
 		EV_SET(&stop_event, DARWIN_NOTIFICATION_STOP_IDENT, EVFILT_USER,
 		       0, NOTE_TRIGGER, 0, NULL);
-		if (notification_kqueue < 0 ||
-		    kevent(notification_kqueue, &stop_event, 1, NULL, 0, NULL) < 0)
+		if (notification_kqueue < 0 || park_kqueue < 0 ||
+		    kevent(notification_kqueue, &stop_event, 1, NULL, 0, NULL) < 0 ||
+		    kevent(park_kqueue, &stop_event, 1, NULL, 0, NULL) < 0)
 			panic("Darwin: unable to stop IRQ notification thread: %d",
 			      errno);
 		error = pthread_join(notification_worker, NULL);
@@ -442,13 +797,8 @@ void os_close_epoll_fd(void)
 			panic("Darwin: unable to join IRQ notification thread: %d",
 			      error);
 		notification_worker_joinable = 0;
+		/* It may have been stopped while parked. */
+		__atomic_store_n(&notification_parked, 0, __ATOMIC_SEQ_CST);
 	}
-	if (dispatch_kqueue >= 0) {
-		close(dispatch_kqueue);
-		dispatch_kqueue = -1;
-	}
-	if (notification_kqueue >= 0) {
-		close(notification_kqueue);
-		notification_kqueue = -1;
-	}
+	close_kqueues();
 }
