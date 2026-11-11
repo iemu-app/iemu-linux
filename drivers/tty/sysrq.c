@@ -580,10 +580,11 @@ static void __sysrq_put_key_op(u8 key, const struct sysrq_key_op *op_p)
 		sysrq_key_table[i] = op_p;
 }
 
-void __handle_sysrq(u8 key, bool check_mask)
+static int run_sysrq(u8 key, bool check_mask)
 {
 	const struct sysrq_key_op *op_p;
 	int orig_suppress_printk;
+	int result;
 	int i;
 
 	orig_suppress_printk = suppress_printk;
@@ -609,11 +610,14 @@ void __handle_sysrq(u8 key, bool check_mask)
 			pr_info("%s\n", op_p->action_msg);
 			printk_force_console_exit();
 			op_p->handler(key);
+			result = 0;
 		} else {
 			pr_info("This sysrq operation is disabled.\n");
 			printk_force_console_exit();
+			result = -EPERM;
 		}
 	} else {
+		result = -EINVAL;
 		pr_info("HELP : ");
 		/* Only print the help msg once per handler */
 		for (i = 0; i < ARRAY_SIZE(sysrq_key_table); i++) {
@@ -635,6 +639,12 @@ void __handle_sysrq(u8 key, bool check_mask)
 	rcu_sysrq_end();
 
 	suppress_printk = orig_suppress_printk;
+	return result;
+}
+
+void __handle_sysrq(u8 key, bool check_mask)
+{
+	run_sysrq(key, check_mask);
 }
 
 void handle_sysrq(u8 key)
@@ -643,6 +653,23 @@ void handle_sysrq(u8 key)
 		__handle_sysrq(key, true);
 }
 EXPORT_SYMBOL(handle_sysrq);
+
+/**
+ * handle_sysrq_result - run a SysRq operation as handle_sysrq() does
+ * @key: the operation's key
+ *
+ * Return: 0 when the operation ran, -EPERM when SysRq or the operation is
+ * disabled, -EINVAL when no operation has @key. A caller that must know
+ * whether the operation ran uses this rather than look for its message,
+ * which a console may print later or not at all.
+ */
+int handle_sysrq_result(u8 key)
+{
+	if (!sysrq_on())
+		return -EPERM;
+	return run_sysrq(key, true);
+}
+EXPORT_SYMBOL_GPL(handle_sysrq_result);
 
 #ifdef CONFIG_INPUT
 static int sysrq_reset_downtime_ms;
