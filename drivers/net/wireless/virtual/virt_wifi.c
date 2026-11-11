@@ -10,6 +10,7 @@
  */
 
 #include <net/cfg80211.h>
+#include <net/netdev_lock.h>
 #include <net/rtnetlink.h>
 #include <linux/etherdevice.h>
 #include <linux/math64.h>
@@ -820,7 +821,19 @@ static void virt_wifi_change_rx_flags(struct net_device *dev, int change)
 				    dev->flags & IFF_PROMISC ? 1 : -1);
 }
 
+/* A virt_wifi device transmits through its lower device, so the two take
+ * their transmit locks one inside the other. Give this device classes of
+ * its own, as macvlan does, so that lockdep does not take that for the
+ * same lock twice.
+ */
+static int virt_wifi_net_device_init(struct net_device *dev)
+{
+	netdev_lockdep_set_classes(dev);
+	return 0;
+}
+
 static const struct net_device_ops virt_wifi_ops = {
+	.ndo_init	= virt_wifi_net_device_init,
 	.ndo_start_xmit = virt_wifi_start_xmit,
 	.ndo_open	= virt_wifi_net_device_open,
 	.ndo_stop	= virt_wifi_net_device_stop,
