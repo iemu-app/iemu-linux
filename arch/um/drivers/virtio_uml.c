@@ -45,6 +45,8 @@
 #define to_virtio_uml_device(_vdev) \
 	container_of(_vdev, struct virtio_uml_device, vdev)
 
+#define VU_DEV_REGISTERED	0
+
 struct virtio_uml_platform_data {
 	u32 virtio_device_id;
 	const char *socket_path;
@@ -65,11 +67,20 @@ struct virtio_uml_device {
 	u64 max_vqs;
 	struct virtio_shm_region shmem_region;
 	u8 status;
-	u8 registered:1;
 	u8 suspended:1;
 	u8 no_vq_suspend:1;
 	u8 has_shmem_region:1;
 	u8 req_fd_gone:1;
+
+	/*
+	 * VU_DEV_REGISTERED is set once the virtio device is registered and is
+	 * cleared by whoever comes first: the report of a lost connection,
+	 * which then queues the work that unregisters the device, or the
+	 * removal of the device.  Reporters run on any CPU, so the bit is
+	 * changed only by atomic bit operations, and it is a word of its own
+	 * rather than a bitfield beside flags that other contexts write.
+	 */
+	unsigned long state;
 
 	/* Set once the backend has gone; it is never cleared. */
 	bool backend_gone;
@@ -188,10 +199,9 @@ static void vhost_user_check_reset(struct virtio_uml_device *vu_dev,
 
 	WRITE_ONCE(vu_dev->backend_gone, true);
 
-	if (!vu_dev->registered)
+	/* However many report the loss, one of them queues the work. */
+	if (!test_and_clear_bit(VU_DEV_REGISTERED, &vu_dev->state))
 		return;
-
-	vu_dev->registered = 0;
 
 	schedule_work(&pdata->conn_broken_wk);
 }
@@ -1716,7 +1726,7 @@ static int virtio_uml_probe(struct platform_device *pdev)
 		put_device(&vu_dev->vdev.dev);
 		return rc;
 	}
-	vu_dev->registered = 1;
+	set_bit(VU_DEV_REGISTERED, &vu_dev->state);
 	return 0;
 
 error_init:
@@ -1738,6 +1748,12 @@ static void virtio_uml_remove(struct platform_device *pdev)
 {
 	struct virtio_uml_device *vu_dev = platform_get_drvdata(pdev);
 
+	/*
+	 * A device that is being removed has nothing left to break or to
+	 * unregister: a connection lost while its virtqueues are deleted must
+	 * not queue the work that unregisters the device a second time.
+	 */
+	clear_bit(VU_DEV_REGISTERED, &vu_dev->state);
 	unregister_virtio_device(&vu_dev->vdev);
 }
 
@@ -1772,9 +1788,18 @@ static void vu_conn_broken(struct work_struct *wk)
 
 	pdata = container_of(wk, struct virtio_uml_platform_data, conn_broken_wk);
 
+	/*
+	 * Unbinding the driver removes the device and clears the driver data
+	 * with this lock held, so a device that the lookup finds cannot go
+	 * before it is broken. The lock is released before the unregistration,
+	 * which takes it.
+	 */
+	device_lock(&pdata->pdev->dev);
 	vu_dev = platform_get_drvdata(pdata->pdev);
-
-	virtio_break_device(&vu_dev->vdev);
+	/* The driver may already be unbound from a device that was removed. */
+	if (vu_dev)
+		virtio_break_device(&vu_dev->vdev);
+	device_unlock(&pdata->pdev->dev);
 
 	vu_unregister_cmdline_device(&pdata->pdev->dev, NULL);
 }
@@ -1871,6 +1896,27 @@ __uml_help(vu_cmdline_param_ops,
 );
 
 
+static int vu_disable_cmdline_conn_broken(struct device *dev, void *data)
+{
+	struct platform_device *pdev = to_platform_device(dev);
+	struct virtio_uml_platform_data *pdata = pdev->dev.platform_data;
+
+	disable_work_sync(&pdata->conn_broken_wk);
+	return 0;
+}
+
+/*
+ * Wait for the work of a lost connection that is running, drop the one that
+ * is queued, and refuse the ones to come, so that a device is unregistered by
+ * one path only: the work or the caller's.
+ */
+static void vu_disable_cmdline_conn_broken_work(void)
+{
+	if (vu_cmdline_parent_registered)
+		device_for_each_child(&vu_cmdline_parent, NULL,
+				      vu_disable_cmdline_conn_broken);
+}
+
 static void vu_unregister_cmdline_devices(void)
 {
 	if (vu_cmdline_parent_registered) {
@@ -1953,6 +1999,12 @@ static int __init virtio_uml_init(void)
 
 static void __exit virtio_uml_exit(void)
 {
+	/*
+	 * Removing a device sends its backend messages, and a backend that
+	 * goes while they are sent queues the work that unregisters the
+	 * device. That work must be over before the devices are removed here.
+	 */
+	vu_disable_cmdline_conn_broken_work();
 	platform_driver_unregister(&virtio_uml_driver);
 	vu_unregister_cmdline_devices();
 }
