@@ -90,6 +90,11 @@ static int notification_parked;
 static int dispatch_owner = -1;
 static int dispatch_missed;
 static unsigned long long last_dispatch_ns;
+/*
+ * Set by the poll of the dispatch queue when it returns an edge, and read and
+ * cleared by the holder of the token around its own handlers.
+ */
+static int dispatch_collected;
 
 static void wake_signal_handler(int signal)
 {
@@ -113,14 +118,23 @@ static int take_token(int cpu, int *owner)
 /*
  * Dispatch the host's descriptor events if this CPU may: CPU0 always, any other
  * CPU only when no dispatch has begun for DARWIN_IRQ_TAKEOVER_NS, and only
- * while no other CPU holds the token.  Returns whether it dispatched.  It is
- * called where an interrupt could arrive on this CPU, with the logical IRQs
- * as the caller's tick has them, and may run any handler and softirq.
+ * while no other CPU holds the token.  Returns 0 if it did not dispatch, 1 if
+ * it dispatched and no edge was waiting, and DARWIN_IRQ_HANDLED if it ran the
+ * handlers of an edge.  It is called where an interrupt could arrive on this
+ * CPU, with the logical IRQs as the caller's tick has them, and may run any
+ * handler and softirq.
+ *
+ * A handler can make a task runnable on this CPU, which sets the idle task's
+ * need-resched flag and leaves the switch to the idle loop; the dispatch ends
+ * without a preempt check (see sigio_handler()).  A caller that is about to
+ * sleep must therefore not sleep when the result is DARWIN_IRQ_HANDLED, but
+ * return to the idle loop, which looks at the flag.
  */
 int darwin_irq_dispatch(int cpu, unsigned long long now,
 			struct uml_pt_regs *registers)
 {
 	int owner;
+	int handled = 0;
 
 	if (cpu != 0 &&
 	    (long long)(now - __atomic_load_n(&last_dispatch_ns,
@@ -142,12 +156,15 @@ int darwin_irq_dispatch(int cpu, unsigned long long now,
 	if ((long long)(now - last_dispatch_ns) > 0)
 		__atomic_store_n(&last_dispatch_ns, now, __ATOMIC_RELAXED);
 	do {
+		__atomic_store_n(&dispatch_collected, 0, __ATOMIC_RELAXED);
 		sigio_handler(SIGIO, NULL, registers, NULL);
+		if (__atomic_load_n(&dispatch_collected, __ATOMIC_RELAXED))
+			handled = 1;
 		__atomic_store_n(&dispatch_owner, -1, __ATOMIC_SEQ_CST);
 	} while (__atomic_load_n(&dispatch_missed, __ATOMIC_SEQ_CST) &&
 		 __atomic_exchange_n(&dispatch_missed, 0, __ATOMIC_SEQ_CST) &&
 		 take_token(cpu, &owner));
-	return 1;
+	return handled ? DARWIN_IRQ_HANDLED : 1;
 }
 
 static struct timespec relative_time(unsigned long long target,
@@ -689,6 +706,8 @@ int os_waiting_for_events_epoll(void)
 		       DARWIN_MAX_EVENTS, &immediate);
 	if (count < 0)
 		return errno == EINTR ? 0 : -errno;
+	if (count > 0)
+		__atomic_store_n(&dispatch_collected, 1, __ATOMIC_RELAXED);
 	for (index = 0; index < count; index++) {
 		triggered[index] = (struct watched_fd) {
 			.fd = (int)events[index].ident,
