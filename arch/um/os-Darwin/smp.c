@@ -291,7 +291,7 @@ static void drain_ipis(int drain_pipe)
 	/*
 	 * A sender leaves one pipe edge when the target is in host kernel or idle
 	 * code.  Consume that edge whenever the corresponding pending mask is
-	 * handled, not only after pselect().  Otherwise kernel-boundary delivery
+	 * handled, not only after an idle wait.  Otherwise kernel-boundary delivery
 	 * clears pending_ipis while stale bytes accumulate until the nonblocking
 	 * pipe is full and can no longer wake a genuinely idle vCPU.  An idle exit
 	 * which has just drained the pipe passes drain_pipe as 0.
@@ -496,6 +496,37 @@ void darwin_wake_cpu_threads_for_shutdown(void)
 	pthread_mutex_unlock(&futex_lock);
 }
 
+/*
+ * Take the bytes an idle wait reported in the wake pipe.  This CPU is the
+ * pipe's only reader and the wait saw `bytes' of them, so a read returns at
+ * once whatever the descriptor's status flags are.  The first read asks for
+ * more than was counted, which takes a byte that landed since the wait looked
+ * as well and so leaves none behind to end the next wait; the reads that may
+ * follow take no more than what is still known to be there.  Unlike
+ * darwin_ipi_idle_drain(), which does not know whether anything is there, it
+ * needs no poll() before each read.
+ */
+void darwin_ipi_idle_consume(long bytes)
+{
+	char buffer[64];
+	size_t size = sizeof(buffer);
+	int fd = darwin_ipi_idle_fd();
+	int saved_errno = errno;
+
+	if (fd < 0)
+		return;
+	while (bytes > 0) {
+		ssize_t count = read(fd, buffer, size);
+
+		if (count <= 0)
+			break;
+		bytes -= count;
+		if (bytes > 0 && bytes < (long)sizeof(buffer))
+			size = (size_t)bytes;
+	}
+	errno = saved_errno;
+}
+
 void darwin_ipi_idle_drain(void)
 {
 	char bytes[64];
@@ -560,8 +591,8 @@ int os_send_ipi(int cpu, int vector)
 	target_in_guest = __atomic_load_n(&guest_executing[cpu],
 					  __ATOMIC_ACQUIRE);
 	/* A pipe is the reliable idle wake transport.  Darwin can restart an
-	 * interrupted pselect or pthread wait even when a signal handler is meant
-	 * to be only a wake edge.  One byte is sufficient for every transition
+	 * interrupted pthread wait even when a signal handler is meant to be only
+	 * a wake edge.  One byte is sufficient for every transition
 	 * from no pending vectors to at least one; the pending bitmask coalesces
 	 * later IPIs until the target drains it.  A target already executing guest
 	 * code observes guest_ipi_sequences at every translated block and must not
@@ -576,8 +607,9 @@ int os_send_ipi(int cpu, int vector)
 	/* An idle target is waiting on the pipe above.  Avoid a Darwin signal for
 	 * that common case: pthread_kill() is substantially more expensive than
 	 * the coalesced pipe edge and was the dominant active cost in SMP wakeup
-	 * profiles.  The idle flag is published before pselect(), so an edge sent
-	 * during the transition remains readable when the target starts waiting.
+	 * profiles.  The idle flag is published before the idle wait, so an edge
+	 * sent during the transition remains readable when the target starts
+	 * waiting.
 	 */
 	if (pipe_error == 0 &&
 	    __atomic_load_n(&ipi_idle_waiting[cpu], __ATOMIC_ACQUIRE))
@@ -618,9 +650,10 @@ int os_send_ipi(int cpu, int vector)
  * XNU delivers a signal to a thread in streaming mode without leaving it, and
  * the return loses the upper bits of the Z registers, so when the run
  * implements SME no asynchronous signal may reach a carrier while it can run
- * translated streaming code.  The IPI wake signal stays blocked on carriers
- * except inside the idle pselect(), whose mask unblocks it; it is only a wake
- * edge, and every other carrier wait polls the pending IPIs or does not rely
+ * translated streaming code.  The IPI wake signal stays blocked on such a
+ * carrier throughout, the idle wait included; it is only a wake edge, and the
+ * idle wait ends on the wake pipe, which every sender writes before it would
+ * signal.  Every other carrier wait polls the pending IPIs or does not rely
  * on its EINTR.  The process-directed signals stay blocked on carriers from
  * their creation, so the process takes them on a thread that runs no guest:
  * the launcher, or a thread of the embedding host.
@@ -812,7 +845,7 @@ void os_init_smp(void)
 
 	action.sa_handler = ipi_signal_handler;
 	/* The handler deliberately does not run Linux interrupt code.  Its only
-	 * purpose is to make a target blocked in pselect() return to the idle
+	 * purpose is to make a target blocked in a host wait return to the idle
 	 * boundary, where darwin_ipi_poll() can drain the pending vector safely.
 	 * SA_RESTART defeats that contract on Darwin and can leave a reschedule
 	 * IPI pending indefinitely while an idle vCPU remains asleep.

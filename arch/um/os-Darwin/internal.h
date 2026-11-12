@@ -76,6 +76,7 @@ void darwin_ipi_idle_begin(void);
 int darwin_ipi_idle_pending(void);
 void darwin_ipi_idle_end(void);
 void darwin_ipi_idle_drain(void);
+void darwin_ipi_idle_consume(long bytes);
 int darwin_wake_idle_secondary(void);
 unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence);
 void darwin_ipi_guest_begin(void);
@@ -115,6 +116,7 @@ static inline void darwin_ipi_idle_begin(void) { }
 static inline int darwin_ipi_idle_pending(void) { return 0; }
 static inline void darwin_ipi_idle_end(void) { }
 static inline void darwin_ipi_idle_drain(void) { }
+static inline void darwin_ipi_idle_consume(long bytes) { (void)bytes; }
 static inline int darwin_wake_idle_secondary(void) { return -1; }
 static inline unsigned int darwin_ipi_guest_snapshot(
 	const unsigned int **sequence)

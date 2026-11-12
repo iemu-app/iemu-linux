@@ -15,7 +15,13 @@ struct uml_pt_regs;
 /* What darwin_irq_dispatch() returns when it ran the handlers of an edge. */
 #define DARWIN_IRQ_HANDLED 2
 
-int darwin_irq_idle_begin(void);
+/*
+ * The user event CPU0's idle queue holds for the notification thread to
+ * trigger; it ends the idle wait (see darwin_irq_idle_begin()).
+ */
+#define DARWIN_IRQ_IDLE_WAKE_IDENT 1
+
+int darwin_irq_idle_begin(int queue);
 void darwin_irq_idle_end(void);
 int darwin_irq_dispatch(int cpu, unsigned long long now,
 			struct uml_pt_regs *registers);

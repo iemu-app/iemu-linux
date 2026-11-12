@@ -38,10 +38,14 @@ static int notification_kqueue = -1;
  */
 static int park_kqueue = -1;
 static int dispatch_kqueue = -1;
-static pthread_t idle_waiter;
 static pthread_t notification_worker;
 static int notification_worker_joinable;
-/* CPU0's carrier is stored in idle_waiter at its first idle entry, once. */
+/*
+ * CPU0's idle queue, the kqueue its idle wait blocks on, is stored in
+ * idle_waiter_queue at its first idle entry, once.  The notification thread
+ * triggers the queue's DARWIN_IRQ_IDLE_WAKE_IDENT event to end the wait.
+ */
+static int idle_waiter_queue = -1;
 static int idle_waiter_set;
 /*
  * The wake of CPU0's idle wait, shared between the notification thread and
@@ -99,6 +103,23 @@ static int dispatch_collected;
 static void wake_signal_handler(int signal)
 {
 	(void)signal;
+}
+
+/*
+ * End CPU0's idle wait.  The trigger waits in the wait's own kqueue until a
+ * kevent() collects it, so it needs no atomic signal mask, and it is posted
+ * without taking anything CPU0 holds: the host can stop CPU0's carrier,
+ * inside its wait or out of it, and the trigger returns all the same.
+ */
+static void wake_idle_waiter(void)
+{
+	struct kevent trigger;
+	int queue = __atomic_load_n(&idle_waiter_queue, __ATOMIC_RELAXED);
+
+	EV_SET(&trigger, DARWIN_IRQ_IDLE_WAKE_IDENT, EVFILT_USER, 0,
+	       NOTE_TRIGGER, 0, NULL);
+	while (kevent(queue, &trigger, 1, NULL, 0, NULL) < 0 && errno == EINTR)
+		;
 }
 
 /* True once a dispatch has begun at or after `edge'. */
@@ -184,9 +205,9 @@ static struct timespec relative_time(unsigned long long target,
  * the edge, which stays in the dispatch queue; it makes sure a CPU comes to
  * collect it:
  *
- * - a CPU0 in its idle wait is signalled, which ends the wait, and one that
- *   is not idle is signalled at its next idle entry (idle_wake_pending; a
- *   system suspend drains nothing before it sleeps, so it relies on this); and
+ * - a CPU0 in its idle wait is woken, which ends the wait, and one that is
+ *   not idle is woken at its next idle entry (idle_wake_pending; a system
+ *   suspend drains nothing before it sleeps, so it relies on this); and
  * - an edge that no dispatch has begun after for DARWIN_IRQ_TAKEOVER_NS means
  *   CPU0 is late, busy or idle, so an idle secondary is woken to dispatch it,
  *   and again after each interval until a dispatch begins.  A secondary that
@@ -350,7 +371,7 @@ static void *notification_thread(void *unused)
 		if (__atomic_load_n(&idle_waiter_valid, __ATOMIC_SEQ_CST)) {
 			if (__atomic_exchange_n(&idle_wake_pending, 0,
 						__ATOMIC_SEQ_CST))
-				(void)pthread_kill(idle_waiter, SIGUSR2);
+				wake_idle_waiter();
 		} else if (unserved) {
 			/* CPU0 is not idle: park until it is. */
 			__atomic_store_n(&notification_parked, 1,
@@ -484,36 +505,43 @@ int os_irq_wake_pending(void)
 }
 
 /*
- * CPU0's carrier enters an idle wait.  Returns whether an edge was left for
- * it, in which case the wait must not sleep.
+ * CPU0's carrier enters an idle wait, which blocks on `queue'.  Returns whether
+ * an edge was left for it, in which case the wait must not sleep.
  *
  * The notification thread wakes CPU0 without taking anything CPU0 holds, so
  * a carrier the host has stopped cannot hold the thread up with it.  They share
- * `idle_waiter_valid' (CPU0 is in, or about to enter, the wait that SIGUSR2
- * ends) and `idle_wake_pending' (an edge is waiting for CPU0), in sequentially
- * consistent order, and each side stores one and then loads the other:
+ * `idle_waiter_valid' (CPU0 is in, or about to enter, the wait that a trigger
+ * of `queue' ends) and `idle_wake_pending' (an edge is waiting for CPU0), in
+ * sequentially consistent order, and each side stores one and then loads the
+ * other:
  *
  *	thread: (1) store idle_wake_pending = 1
  *	        (2) load idle_waiter_valid; if set, (3) exchange idle_wake_pending
- *	            for 0, and if that was 1, signal CPU0
+ *	            for 0, and if that was 1, trigger CPU0's queue
  *	CPU0:   (a) store idle_waiter_valid = 1
  *	        (b) exchange idle_wake_pending for 0, and if that was 1, do not
  *	            sleep
  *
  * In the one total order either (1) precedes (b), so CPU0 takes the edge and
  * does not sleep; or (b) precedes (1), so (a) precedes (2), the thread sees
- * the wait and, unless CPU0 has left it, takes the edge and signals.  If CPU0
+ * the wait and, unless CPU0 has left it, takes the edge and triggers.  If CPU0
  * has left it, valid is clear and the edge stays pending for the next entry.
- * The exchange gives the edge to one side only, so a signal is not repeated.
- * A signal sent after CPU0 left the wait stays pending: SIGUSR2 is blocked on
- * this carrier from its first idle entry on, except inside the idle
- * pselect()'s mask, so it can never interrupt guest code (nor a carrier that
- * is not allowed asynchronous signals, see carriers_block_async_signals()),
- * and ends the next idle wait early at the worst.  The thread signals only
- * after it saw `idle_waiter_valid' set, which is after the first entry, so
- * the signal is blocked by then.  The mask changes with pthread_sigmask(), as
- * sigprocmask() rewrites every thread's mask on Darwin.  `idle_waiter' is
- * stored before the first (a), so a thread that saw valid set sees it.
+ * The exchange gives the edge to one side only, so a trigger is not repeated.
+ * A trigger posted after CPU0 left the wait stays pending in the queue, which
+ * clears it only when a wait returns it, and ends the next idle wait early at
+ * the worst; unlike a signal it cannot interrupt guest code.  The thread
+ * triggers only after it saw `idle_waiter_valid' set, which is after the first
+ * entry, and `idle_waiter_queue' is stored before the first (a), so a thread
+ * that saw valid set sees the queue.  The queue holds the trigger's event from
+ * its creation, before the first entry.
+ *
+ * The wait is a kevent(), which has no signal mask to change atomically, so
+ * the wake is not a signal.  CPU0 still installs SIGUSR2's no-op handler and
+ * blocks the signal from its first idle entry on, as it did when the signal
+ * was the wake: a stray process-directed SIGUSR2 then never lands on the
+ * carrier between its waits (nor on one that is not allowed asynchronous
+ * signals, see carriers_block_async_signals()).  The mask changes with
+ * pthread_sigmask(), as sigprocmask() rewrites every thread's mask on Darwin.
  *
  * Parking.  A thread that read an edge while CPU0 is not idle waits on
  * park_kqueue instead of reading further edges (see notification_thread()),
@@ -533,7 +561,7 @@ int os_irq_wake_pending(void)
  * whenever the thread is parked the flag is set or an event is on the way,
  * and CPU0's next entry wakes it.  For an edge that arrives while CPU0 is
  * in its wait, the thread therefore either is reading edges or is woken by
- * that entry to read them, and signals CPU0 after a wake-up latency; it is
+ * that entry to read them, and wakes CPU0 after a wake-up latency; it is
  * never left to the takeover deadline, which is only the timeout of a wait
  * that CPU0's entry ends.  The edge that parked the thread is not lost
  * either: (1) precedes (p1), so the pending flag is set, and (b) of the
@@ -541,7 +569,7 @@ int os_irq_wake_pending(void)
  * its deadline it clears the flag itself; if CPU0 cleared it first, that
  * event ends the thread's next park early, which costs one wake.
  */
-int darwin_irq_idle_begin(void)
+int darwin_irq_idle_begin(int queue)
 {
 	int edge;
 
@@ -552,7 +580,7 @@ int darwin_irq_idle_begin(void)
 		sigaddset(&block, SIGUSR2);
 		if (pthread_sigmask(SIG_BLOCK, &block, NULL) != 0)
 			panic("Darwin: unable to block the IRQ wake signal");
-		idle_waiter = pthread_self();
+		__atomic_store_n(&idle_waiter_queue, queue, __ATOMIC_RELAXED);
 		idle_waiter_set = 1;
 	}
 	__atomic_store_n(&idle_waiter_valid, 1, __ATOMIC_SEQ_CST);
@@ -630,11 +658,13 @@ int os_setup_epoll(void)
 	__atomic_store_n(&idle_wake_pending, 0, __ATOMIC_SEQ_CST);
 	__atomic_store_n(&notification_parked, 0, __ATOMIC_SEQ_CST);
 	idle_waiter_set = 0;
+	__atomic_store_n(&idle_waiter_queue, -1, __ATOMIC_RELAXED);
 	action.sa_handler = wake_signal_handler;
 	sigemptyset(&action.sa_mask);
-	/* SIGUSR2 is a wake edge for the idle pselect(), not work to run from a
-	 * signal frame.  It must interrupt that wait so the idle kernel context
-	 * can poll and deliver descriptor IRQs.
+	/* SIGUSR2 once ended CPU0's idle wait and no longer does; CPU0 blocks it
+	 * from its first idle entry on (darwin_irq_idle_begin()).  The handler
+	 * stays, so the signal is never fatal and, were one unblocked, it would
+	 * only end a system call early.
 	 */
 	action.sa_flags = 0;
 	if (sigaction(SIGUSR2, &action, NULL) < 0)
