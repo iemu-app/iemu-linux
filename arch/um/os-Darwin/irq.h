@@ -12,6 +12,9 @@ struct uml_pt_regs;
 #define DARWIN_IRQ_TAKEOVER_NS 20000000ULL
 #define DARWIN_IRQ_TAKEOVER_CHECK_NS 2000000ULL
 
+/* What darwin_irq_dispatch() returns when it ran the handlers of an edge. */
+#define DARWIN_IRQ_HANDLED 2
+
 int darwin_irq_idle_begin(void);
 void darwin_irq_idle_end(void);
 int darwin_irq_dispatch(int cpu, unsigned long long now,

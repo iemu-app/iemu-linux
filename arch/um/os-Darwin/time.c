@@ -265,6 +265,7 @@ void os_idle_sleep(void)
 		int wake_fd;
 		int fire_timer = 0;
 		int edge_left = 0;
+		int handled = 0;
 		int pipe_empty;
 		int ready;
 
@@ -280,8 +281,10 @@ void os_idle_sleep(void)
 		 */
 		memset(&registers, 0, sizeof(registers));
 		if (cpu == 0)
-			darwin_irq_dispatch(0, (unsigned long long)os_nsecs(),
-					    &registers);
+			handled = darwin_irq_dispatch(0,
+						      (unsigned long long)os_nsecs(),
+						      &registers) ==
+				  DARWIN_IRQ_HANDLED;
 		if (state->active) {
 			now = (unsigned long long)os_nsecs();
 			remaining = state->deadline_ns > now ?
@@ -313,9 +316,12 @@ void os_idle_sleep(void)
 		/* A vector pending here has no wake edge of its own; see
 		 * darwin_ipi_idle_pending().  Drain it below rather than sleep on it.
 		 * Nor has an edge which the notification thread left for this idle
-		 * entry (darwin_irq_idle_begin()).
+		 * entry (darwin_irq_idle_begin()).  Nor has a task which a handler of
+		 * the dispatch above made runnable here: it set this idle task's
+		 * need-resched flag, which the idle loop reads only when this
+		 * function returns, so the wait is skipped for it to switch.
 		 */
-		if (darwin_ipi_idle_pending() || edge_left) {
+		if (darwin_ipi_idle_pending() || edge_left || handled) {
 			timeout.tv_sec = 0;
 			timeout.tv_nsec = 0;
 			timeout_pointer = &timeout;
