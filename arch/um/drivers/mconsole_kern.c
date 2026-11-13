@@ -222,7 +222,9 @@ void mconsole_proc(struct mc_request *req)
     cad - invoke the Ctrl-Alt-Del handler \n\
     stop - pause the UML; it will do nothing until it receives a 'go' \n\
     go - continue the UML after a 'stop' \n\
-    suspend - enter system suspend until the host sends 'wake' \n\
+    suspend - enter system suspend until the host sends 'wake'; replies\n\
+        'suspended, synced' or 'suspended, not synced', by whether the\n\
+        suspend synced the file systems \n\
     wake - resume a system-suspended UML \n\
     log <string> - make UML enter <string> into the kernel log\n\
     proc <file> - returns the contents of the UML's /proc/<file>\n\
@@ -264,6 +266,11 @@ void mconsole_go(struct mc_request *req)
 
 #ifdef CONFIG_SUSPEND
 static struct mc_request *suspend_request;
+/*
+ * The task that runs pm_suspend() for suspend_request: set after the request
+ * is claimed, and cleared before it is released.
+ */
+static struct task_struct *suspend_requester;
 /* A wake arrived while the host's suspend request was in progress. */
 static bool suspend_woken;
 /* The wake requests answered so far; only a change between two reads counts. */
@@ -300,12 +307,35 @@ static bool mconsole_overtaken(const struct mc_request *req)
 	return atomic_read(&mconsole_wakes) != req->wakes;
 }
 
+/*
+ * The host's suspend is answered once the guest has reached the sleep
+ * boundary, after the PM core's own sync, which it does only while
+ * sync_on_suspend is set (pm_suspend_synced()).  "suspended, synced" says
+ * that sync returned for this suspend; "suspended, not synced" says there was
+ * none.  Tasks are frozen after the sync, so a write between the two is not
+ * covered.
+ *
+ * Only the task that runs the request's pm_suspend() states it.  The request
+ * is claimed before that task has the PM transition mutex, so a suspend the
+ * guest began earlier can enter first and find the request: its sync may
+ * predate the host's request and say nothing of what the host asked, so it
+ * answers "suspended", as does a kernel without this statement, which the
+ * host takes as nothing confirmed.  The console runs its requests one after
+ * the other and clears the requester before it releases the request, so a
+ * stale requester never meets a later request.
+ */
 void um_suspend_notify_entered(void)
 {
 	struct mc_request *req = xchg(&suspend_request, NULL);
 
-	if (req != NULL)
+	if (req == NULL)
+		return;
+	if (READ_ONCE(suspend_requester) != current)
 		mconsole_reply(req, "suspended", 0, 0);
+	else
+		mconsole_reply(req, pm_suspend_synced() ?
+			       "suspended, synced" : "suspended, not synced",
+			       0, 0);
 }
 
 int um_suspend_wake_requested(void)
@@ -355,16 +385,25 @@ void mconsole_suspend(struct mc_request *req)
 	 * one of them sees it, in whichever order the requests run.
 	 */
 	if (!mconsole_overtaken(req)) {
+		WRITE_ONCE(suspend_requester, current);
 		error = pm_suspend(PM_SUSPEND_MEM);
 		while (error == -EBUSY && retries++ < MCONSOLE_SUSPEND_RETRIES &&
 		       !READ_ONCE(suspend_woken) &&
 		       READ_ONCE(suspend_request) != NULL) {
 			msleep(MCONSOLE_SUSPEND_RETRY_MS);
-			if (READ_ONCE(suspend_woken))
+			/*
+			 * A suspend of the guest's own may have taken the
+			 * request at its entry meanwhile, and the host has its
+			 * answer: another suspend would put the guest to sleep
+			 * with nobody waiting to wake it.
+			 */
+			if (READ_ONCE(suspend_woken) ||
+			    READ_ONCE(suspend_request) == NULL)
 				break;
 			error = pm_suspend(PM_SUSPEND_MEM);
 		}
 	}
+	WRITE_ONCE(suspend_requester, NULL);
 	pending = xchg(&suspend_request, NULL);
 	WRITE_ONCE(suspend_woken, false);
 	if (pending == NULL)
