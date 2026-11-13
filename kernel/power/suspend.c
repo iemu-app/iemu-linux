@@ -558,6 +558,24 @@ static void suspend_finish(void)
 	pm_restore_console();
 }
 
+static bool suspend_synced;
+
+/**
+ * pm_suspend_synced - Whether the suspend under way has synced file systems.
+ *
+ * True once enter_state() has run ksys_sync_helper() to its return for the
+ * suspend that is under way: not when sync_on_suspend is off, and not for an
+ * earlier suspend, since it is cleared when a suspend begins and again before
+ * the transition mutex is released.  Tasks are frozen only after that sync,
+ * so one that wrote in between leaves dirty pages it does not cover.  Meant
+ * for the platform's enter callback, which runs in the task that called
+ * enter_state() and so holds the mutex.
+ */
+bool pm_suspend_synced(void)
+{
+	return READ_ONCE(suspend_synced);
+}
+
 /**
  * enter_state - Do common work needed to enter system sleep state.
  * @state: System sleep state to enter.
@@ -591,6 +609,7 @@ static int enter_state(suspend_state_t state)
 	 * the suspend keeps it.
 	 */
 	pm_wakeup_clear(0);
+	WRITE_ONCE(suspend_synced, false);
 
 	if (state == PM_SUSPEND_TO_IDLE)
 		s2idle_begin();
@@ -599,6 +618,7 @@ static int enter_state(suspend_state_t state)
 		trace_suspend_resume(TPS("sync_filesystems"), 0, true);
 		ksys_sync_helper();
 		trace_suspend_resume(TPS("sync_filesystems"), 0, false);
+		WRITE_ONCE(suspend_synced, true);
 	}
 
 	/* A wakeup signaled while file systems were synced ends the suspend. */
@@ -625,6 +645,7 @@ static int enter_state(suspend_state_t state)
 	pm_pr_dbg("Finishing wakeup.\n");
 	suspend_finish();
  Unlock:
+	WRITE_ONCE(suspend_synced, false);
 	mutex_unlock(&system_transition_mutex);
 	return error;
 }
