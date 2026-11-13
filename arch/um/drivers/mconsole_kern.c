@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/string.h>
 #include <linux/interrupt.h>
+#include <linux/ktime.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -229,6 +230,8 @@ void mconsole_proc(struct mc_request *req)
     mem - returns the memory total=, available= and free=, in bytes\n\
     trim on|off|once - trim page cache the host already caches:\n\
 	periodically, no longer, or all of the cold cache now\n\
+    sync - write every file system back, as sync(2) does, and reply when\n\
+	that has returned\n\
 "
 
 void mconsole_help(struct mc_request *req)
@@ -938,6 +941,51 @@ void mconsole_trim(struct mc_request *req)
 	} else {
 		mconsole_reply(req, "Usage: trim on|off|once", 1, 0);
 	}
+}
+
+struct mconsole_sync {
+	struct work_struct work;
+	struct mc_request req;
+};
+
+static void mconsole_sync_work(struct work_struct *work)
+{
+	struct mconsole_sync *sync =
+		container_of(work, struct mconsole_sync, work);
+	ktime_t start = ktime_get();
+	char reply[32];
+
+	ksys_sync();
+	snprintf(reply, sizeof(reply), "synced in %lld ms",
+		 ktime_ms_delta(ktime_get(), start));
+	mconsole_reply(&sync->req, reply, 0, 0);
+	kfree(sync);
+}
+
+/*
+ * Write every file system and block device back, as sync(2) does, and reply
+ * once that has returned.  The host asks before it stops running the guest, to
+ * have the guest's dirty pages in its hands.  SysRq 's' only starts the
+ * writeback and is refused while the SysRq mask is off; this does neither.
+ *
+ * The sync runs on a work item of its own, so one that has to wait, for a
+ * block device the host holds while its disk is full or for a FUSE daemon
+ * that does not answer, delays no other console request.  It sends no reply
+ * until it has returned, and the host bounds its own wait.  The reply says
+ * the pass returned.  sync(2) reports no I/O error, so one that a file
+ * system lost is not reported either.
+ */
+void mconsole_sync(struct mc_request *req)
+{
+	struct mconsole_sync *sync = kmalloc(sizeof(*sync), GFP_KERNEL);
+
+	if (sync == NULL) {
+		mconsole_reply(req, "Out of memory", 1, 0);
+		return;
+	}
+	sync->req = *req;
+	INIT_WORK(&sync->work, mconsole_sync_work);
+	queue_work(system_unbound_wq, &sync->work);
 }
 
 static int __init mount_proc(void)
