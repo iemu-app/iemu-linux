@@ -36,6 +36,7 @@ static struct mconsole_command commands[] = {
 	{ "stack", mconsole_stack, MCONSOLE_INTR },
 	{ "mem", mconsole_mem, MCONSOLE_INTR },
 	{ "trim", mconsole_trim, MCONSOLE_PROC },
+	{ "sync", mconsole_sync, MCONSOLE_PROC },
 };
 
 /* Initialized in mconsole_init, which is an initcall */
