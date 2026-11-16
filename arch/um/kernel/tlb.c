@@ -3,8 +3,11 @@
  * Copyright (C) 2000 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
  */
 
+#include <linux/fs.h>
+#include <linux/magic.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/pagemap.h>
 #include <linux/sched/signal.h>
 #include <linux/string.h>
 #include <linux/uaccess.h>
@@ -82,21 +85,16 @@ static spinlock_t *darwin_pte_lockptr(struct mm_struct *mm, pmd_t *pmd)
 #define DARWIN_VMA_EXEC		(1U << 0)
 #define DARWIN_VMA_WRITABLE	(1U << 1)
 
-static unsigned int darwin_vma_protection(struct mm_struct *mm,
-					  unsigned long address)
+/*
+ * The VMA's protection of the Linux page at @address, from the one lookup
+ * a user PTE needs.  The complete page-table walk holds mmap_read_lock().
+ * Looking up only the current Linux page avoids the four-quarter bookkeeping
+ * that was needed when a 4 KiB guest shared a 16 KiB Darwin VM slot.
+ */
+static unsigned int darwin_vma_protection(const struct vm_area_struct *vma)
 {
-	struct vm_area_struct *vma;
 	unsigned int protection = 0;
 
-	if (mm == &init_mm)
-		return 0;
-	/* The complete page-table walk holds mmap_read_lock().  Looking up only
-	 * the current Linux page avoids the four-quarter bookkeeping that was
-	 * needed when a 4 KiB guest shared a 16 KiB Darwin VM slot.
-	 */
-	vma = find_vma(mm, address);
-	if (vma == NULL || vma->vm_start > address)
-		return 0;
 	if (vma->vm_flags & VM_EXEC)
 		protection |= DARWIN_VMA_EXEC;
 	if (vma->vm_flags & VM_WRITE)
@@ -105,18 +103,85 @@ static unsigned int darwin_vma_protection(struct mm_struct *mm,
 }
 
 /*
+ * Whether the page @pteval names cannot change while any mapping of it
+ * exists: an up-to-date page-cache page of a file on EROFS.  The file system
+ * is read-only, and a write through a private mapping copies the page first,
+ * which leaves that mapping on an anonymous page.  The host shares what it
+ * verified about the bytes of such a page between address spaces and about
+ * no other.  The default is false: kernel mappings, absent or special PTEs,
+ * anonymous pages, any other file system and DAX.
+ *
+ * The caller holds the page-table lock of @pteval and the mmap lock for
+ * reading, and the decision is made from the PTE it read under that lock,
+ * so the fact travels with the very mapping it describes.  Nothing here may
+ * sleep.
+ */
+static bool darwin_pte_immutable(struct vm_area_struct *vma,
+				 unsigned long address, pte_t pteval)
+{
+	struct address_space *mapping;
+	struct folio *folio;
+	struct page *page;
+	struct inode *inode;
+
+	if (!pte_exec(pteval))
+		return false;
+	page = vm_normal_page(vma, address, pteval);
+	if (page == NULL)
+		return false;
+	folio = page_folio(page);
+	if (folio_test_anon(folio) || !folio_test_uptodate(folio))
+		return false;
+	mapping = folio_mapping(folio);
+	if (mapping == NULL)
+		return false;
+	inode = mapping->host;
+	return inode != NULL && inode->i_sb->s_magic == EROFS_SUPER_MAGIC_V1 &&
+	       !IS_DAX(inode);
+}
+
+/*
+ * What the host needs to know of a present user PTE besides the PTE itself,
+ * from one VMA lookup under the page-table lock: the VMA's protection and
+ * whether the page is immutable.  Both stay zero for a kernel mapping, an
+ * absent PTE, and an address no VMA covers.
+ */
+static void darwin_pte_facts(struct mm_struct *mm, unsigned long address,
+			     pte_t pteval, unsigned int *vma_protection,
+			     bool *immutable)
+{
+	struct vm_area_struct *vma;
+
+	*vma_protection = 0;
+	*immutable = false;
+	if (mm == &init_mm || !pte_present(pteval))
+		return;
+	vma = find_vma(mm, address);
+	if (vma == NULL || vma->vm_start > address)
+		return;
+	*vma_protection = darwin_vma_protection(vma);
+	*immutable = darwin_pte_immutable(vma, address, pteval);
+}
+
+/*
  * Add Darwin's guest bits to generic UML's host protection.  A kernel page
  * keeps generic UML's host execute bit, which Darwin applies to a whole VM
  * slot.  A user page takes both bits from its VMA, whose execute state is
- * metadata used only to decide which guest pages need translation.
+ * metadata used only to decide which guest pages need translation.  The
+ * immutable fact is meaningful only for a page that is guest code and
+ * executable, and is added to no other.
  */
 static inline int darwin_guest_protection(struct mm_struct *mm, int prot,
-					  int x, unsigned int vma_protection)
+					  int x, unsigned int vma_protection,
+					  bool immutable)
 {
 	if (mm == &init_mm)
 		return x ? prot | UM_PROT_GUEST_CODE : prot;
-	if (vma_protection & DARWIN_VMA_EXEC)
+	if (vma_protection & DARWIN_VMA_EXEC) {
 		prot |= UM_PROT_GUEST_CODE;
+		if (x && immutable)
+			prot |= UM_PROT_GUEST_IMMUTABLE;
+	}
 	if (vma_protection & DARWIN_VMA_WRITABLE)
 		prot |= UM_PROT_GUEST_WRITABLE;
 	return prot;
@@ -219,7 +284,7 @@ static int darwin_init_mm_pte_prot(pte_t pteval)
 	prot = (r ? UM_PROT_READ : 0) |
 	       (w ? UM_PROT_WRITE : 0) |
 	       (x ? UM_PROT_EXEC : 0);
-	return darwin_guest_protection(&init_mm, prot, x, 0);
+	return darwin_guest_protection(&init_mm, prot, x, 0, false);
 }
 
 static int darwin_map_init_mm_pte(struct vm_ops *ops,
@@ -550,6 +615,8 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 	do {
 #ifdef UML_HOST_DARWIN
 		pte_t pteval;
+		unsigned int vma_protection;
+		bool immutable;
 
 		/*
 		 * UML's original shadow-TLB walker was uniprocessor-only.  Clearing
@@ -581,6 +648,8 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 				return -EAGAIN;
 		}
 		pteval = ptep_get(pte);
+		darwin_pte_facts(ops->mm, addr, pteval, &vma_protection,
+				 &immutable);
 		if (ops->mm == &init_mm)
 			spin_unlock(ptl);
 		else
@@ -601,10 +670,6 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 			unsigned long phys = pte_val(pteval) & PAGE_MASK;
 			int fd = phys_mapping(phys, &offset);
 			int r, w, x, prot;
-#ifdef UML_HOST_DARWIN
-			unsigned int vma_protection =
-				darwin_vma_protection(ops->mm, addr);
-#endif
 
 			r = pte_read(pteval);
 			w = pte_write(pteval);
@@ -620,7 +685,8 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 			       (x ? UM_PROT_EXEC : 0);
 #ifdef UML_HOST_DARWIN
 			prot = darwin_guest_protection(ops->mm, prot, x,
-						       vma_protection);
+						       vma_protection,
+						       immutable);
 #endif
 
 #ifdef UML_HOST_DARWIN
