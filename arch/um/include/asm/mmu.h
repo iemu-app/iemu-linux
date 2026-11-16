@@ -31,6 +31,10 @@ typedef struct mm_context {
 	/* Where the signal-return trampolines of a 32-bit task are mapped. */
 	unsigned long compat_sigpage;
 #endif
+#ifdef CONFIG_UML_ARM64_VDSO
+	/* Where the task's vDSO is mapped, or 0 if it has none. */
+	unsigned long vdso;
+#endif
 	struct mutex turnstile;
 
 	struct list_head list;

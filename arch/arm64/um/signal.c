@@ -66,6 +66,7 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 	};
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
+	int ret;
 
 	if (!uml_darwin_sigpage)
 		return -ENOMEM;
@@ -78,8 +79,13 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 		UML_DARWIN_SIGRETURN_TRAMPOLINE & PAGE_MASK, PAGE_SIZE,
 		VM_READ | VM_EXEC | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC |
 		VM_SEALED_SYSMAP, &sigpage);
+	ret = PTR_ERR_OR_ZERO(vma);
+#ifdef CONFIG_UML_ARM64_VDSO
+	if (!ret)
+		ret = uml_arm64_vdso_map(mm);
+#endif
 	mmap_write_unlock(mm);
-	return PTR_ERR_OR_ZERO(vma);
+	return ret;
 }
 #endif
 

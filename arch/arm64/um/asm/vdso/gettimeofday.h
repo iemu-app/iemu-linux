@@ -4,9 +4,9 @@
 
 #include <uapi/linux/time.h>
 
-/* arm64 UML does not install executable guest vDSO code.  These fallbacks
- * satisfy the generic time-data contract used by time namespaces; any future
- * guest vDSO must replace them with the normal translated syscall gateway.
+/* The guest's vDSO (arch/arm64/um/vdso) builds none of lib/vdso: each of its
+ * entries is the system call.  These definitions satisfy the generic time-data
+ * contract used by time namespaces and never run in the guest.
  */
 static __always_inline u64 __arch_get_hw_counter(
 	s32 clock_mode, const struct vdso_time_data *vd)
