@@ -60,4 +60,6 @@ void foo(void)
 	/* Semantic Darwin translation flag; never passed to mmap(2). */
 	DEFINE(UM_PROT_GUEST_CODE, 8);
 	DEFINE(UM_PROT_GUEST_WRITABLE, 16);
+	/* The page cannot change while mapped; see darwin_pte_immutable(). */
+	DEFINE(UM_PROT_GUEST_IMMUTABLE, 32);
 }
