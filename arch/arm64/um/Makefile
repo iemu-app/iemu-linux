@@ -4,6 +4,7 @@ obj-y := bugs.o delay.o fault.o mem.o mmap.o ptrace.o registers.o setjmp.o \
 	signal.o subarch.o syscall_table.o syscalls.o sysrq.o tls.o
 obj-$(CONFIG_UML_ARM64_SME) += sme.o sme_signal.o
 obj-$(CONFIG_UML_ARM64_TAGGED_ADDR_ABI) += tagged_addr.o
+obj-$(CONFIG_UML_ARM64_VDSO) += vdso/
 obj-$(CONFIG_UML_ARM64_AARCH32) += aarch32.o aarch32_pages.o \
 	armv8_deprecated.o ptrace32.o signal32.o sys32.o sys_compat.o
 

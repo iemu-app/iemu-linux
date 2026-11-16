@@ -87,3 +87,9 @@ config GENERIC_HWEIGHT
 
 config GENERIC_CSUM
 	def_bool y
+
+# Every arm64 task maps the vDSO of arch/arm64/um/vdso at exec, whose entries
+# are plain system calls.  An AArch32 task has none, and the x86-64 slice's
+# tasks run x86 code.
+config UML_ARM64_VDSO
+	def_bool y
