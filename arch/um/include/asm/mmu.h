@@ -13,6 +13,8 @@
 
 #ifdef UML_HOST_DARWIN
 #include <asm/tlb_sync_ranges.h>
+
+struct task_struct;
 #endif
 
 typedef struct mm_context {
@@ -34,6 +36,14 @@ typedef struct mm_context {
 #ifdef CONFIG_UML_ARM64_VDSO
 	/* Where the task's vDSO is mapped, or 0 if it has none. */
 	unsigned long vdso;
+#endif
+#ifdef UML_HOST_DARWIN
+	/*
+	 * The task whose dup_mmap() flushes this mm next, set by
+	 * arch_dup_mmap() and consumed by that task's flush_tlb_mm(), which
+	 * then leaves the VMAs fork cannot have changed alone.
+	 */
+	struct task_struct *darwin_fork_flusher;
 #endif
 	struct mutex turnstile;
 

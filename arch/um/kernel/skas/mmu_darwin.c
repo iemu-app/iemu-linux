@@ -110,18 +110,27 @@ void arch_ring_unpin(struct mm_struct *mm)
 	atomic_dec_return_release(&mm->context.darwin_ring_pins);
 }
 
+#endif
+
 /*
+ * dup_mmap() has copied the page tables and flushes oldmm next, in this task
+ * and under the same mmap_lock, which both mms hold for writing here: say so,
+ * so that flush_tlb_mm() can tell that flush from any other.  A dup_mmap()
+ * that fails earlier never gets here, and its flush stays complete.
+ *
  * A fork child gets the shared vmas its parent may not keep to itself
- * (MADV_DONTFORK); both mmap_locks are held for writing.  Its pages that
- * io_uring pins were copied for it, so it starts with no pinned ring.
+ * (MADV_DONTFORK).  Its pages that io_uring pins were copied for it, so it
+ * starts with no pinned ring.
  */
 int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm)
 {
+	WRITE_ONCE(oldmm->context.darwin_fork_flusher, current);
+#ifdef CONFIG_UML_DARWIN_MM_SHARED
 	if (READ_ONCE(oldmm->context.darwin_maps_shared) && maps_shared(mm))
 		WRITE_ONCE(mm->context.darwin_maps_shared, 1);
+#endif
 	return 0;
 }
-#endif
 
 int arch_unmap_one(struct mm_struct *mm, struct vm_area_struct *vma,
 		   unsigned long addr, pte_t orig_pte)
@@ -139,6 +148,8 @@ int init_new_context(struct task_struct *task, struct mm_struct *mm)
 	mutex_init(&mm->context.turnstile);
 	spin_lock_init(&mm->context.sync_tlb_lock);
 	mm->context.sync_tlb_range_count = 0;
+	/* dup_mm() copied the parent's context over this one. */
+	mm->context.darwin_fork_flusher = NULL;
 
 	/*
 	 * This is a guest address-space number, not a Darwin PID.  The host
