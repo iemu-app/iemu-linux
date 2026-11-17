@@ -36,6 +36,21 @@ extern void darwin_flush_icache_remote_user_range(struct mm_struct *mm,
 #endif
 
 /*
+ * x86 userspace runs translated code the host caches by frame, and an x86
+ * core would run the bytes a kernel write left in a page-cache or memfd frame
+ * a process executes through a mapping that stays in place.  Linux ends such
+ * a write with flush_dcache_folio(), so name the frame there: the host
+ * publishes it at the frames' holders.  Only a folio some user PTE with
+ * guest-code permission was queued for needs the call (PG_arch_1, which no
+ * other code here uses), so other file I/O pays a barrier and a bit test.
+ */
+#define ARCH_IMPLEMENTS_FLUSH_DCACHE_PAGE 1
+struct folio;
+extern void flush_dcache_folio(struct folio *folio);
+#define flush_dcache_folio flush_dcache_folio
+extern void flush_dcache_page(struct page *page);
+
+/*
  * With 4 KiB pages on a 16 KiB host, a kernel alias whose host page does not
  * map one aligned group of four consecutive frames is a private copy, and
  * behaves like a virtually indexed cache line toward the other aliases of
