@@ -1292,12 +1292,51 @@ void darwin_flush_icache_user_page(struct vm_area_struct *vma,
 }
 #endif
 
+#ifdef UML_HOST_DARWIN
+/*
+ * Whether fork can have changed a present PTE of @vma in the parent.  The
+ * parent's page tables change at fork only where copy_present_ptes() write
+ * protects a writable PTE of a copy-on-write mapping (mm/memory.c,
+ * __copy_present_ptes()), and every site that makes a PTE writable also
+ * requires VM_WRITE of its vma (maybe_mkwrite() and the like), while
+ * mprotect() rewrites the PTEs of a vma that loses it.  The other entries
+ * fork rewrites in the parent are not present, and a page that may be
+ * pinned is copied for the child alone.
+ *
+ * The host never maps a page with more than its PTE grants, drops a frame
+ * before Linux reuses it, and moves the code stamp after every code change,
+ * so a vma this returns false for has host mappings, stamps and code
+ * holders that are still exact: a fork that left them alone made the parent
+ * fault and the engines translate or validate every page of its text again.
+ */
+static bool darwin_fork_changes_vma(const struct vm_area_struct *vma)
+{
+	return is_cow_mapping(vma->vm_flags) && (vma->vm_flags & VM_WRITE);
+}
+#endif
+
 void flush_tlb_mm(struct mm_struct *mm)
 {
 	struct vm_area_struct *vma;
 	VMA_ITERATOR(vmi, mm, 0);
+#ifdef UML_HOST_DARWIN
+	/*
+	 * Only the flush that ends dup_mmap(), by the task that marked the mm
+	 * in arch_dup_mmap(), is the fork's.  Every other flush of this mm,
+	 * another task's included, and every flush of an mm no fork marked
+	 * covers all of it.
+	 */
+	bool fork = READ_ONCE(mm->context.darwin_fork_flusher) == current;
+
+	if (fork)
+		WRITE_ONCE(mm->context.darwin_fork_flusher, NULL);
+#endif
 
 	for_each_vma(vmi, vma) {
+#ifdef UML_HOST_DARWIN
+		if (fork && !darwin_fork_changes_vma(vma))
+			continue;
+#endif
 		um_tlb_mark_sync(mm, vma->vm_start, vma->vm_end);
 #ifdef UML_HOST_DARWIN
 		/*
