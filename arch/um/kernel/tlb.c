@@ -186,6 +186,27 @@ static inline int darwin_guest_protection(struct mm_struct *mm, int prot,
 		prot |= UM_PROT_GUEST_WRITABLE;
 	return prot;
 }
+
+/*
+ * Mark the folio of @pfn as one a translation may exist for, before the host
+ * maps it with guest-code permission.  The bit stays until the folio is
+ * freed, so a stale mark costs one more call and never a missed one.  The
+ * barrier pairs with flush_dcache_folio()'s: a writer that finds the bit
+ * clear ran before this mark, so the host's later fetch reads its bytes.  The
+ * barrier follows a set bit too, as another mapper's mark may not have
+ * completed its barrier.
+ */
+static void darwin_mark_guest_code_folio(unsigned long pfn)
+{
+	struct folio *folio;
+
+	if (!pfn_valid(pfn))
+		return;
+	folio = page_folio(pfn_to_page(pfn));
+	if (!test_bit(PG_arch_1, folio_flags(folio, 0)))
+		set_bit(PG_arch_1, folio_flags(folio, 0));
+	smp_mb();
+}
 #endif
 
 static int kern_map(struct mm_id *mm_idp,
@@ -650,6 +671,18 @@ static inline int update_pte_range(pmd_t *pmd, unsigned long addr,
 		pteval = ptep_get(pte);
 		darwin_pte_facts(ops->mm, addr, pteval, &vma_protection,
 				 &immutable);
+		/*
+		 * Mark the folio of a present PTE in an executable VMA, which is
+		 * where the host gives the page guest-code permission and so the
+		 * only place a translation of it can come from.  pte_exec() is no
+		 * test of this: here it holds for every readable user PTE.  The
+		 * host's guest-code permission and this mark come from the one
+		 * read of the VMA above, as they must.  The lock holds the frame,
+		 * which a zap could otherwise free under the mark.
+		 */
+		if (ops->mm != &init_mm && pte_present(pteval) &&
+		    (vma_protection & DARWIN_VMA_EXEC))
+			darwin_mark_guest_code_folio(pte_pfn(pteval));
 		if (ops->mm == &init_mm)
 			spin_unlock(ptl);
 		else
@@ -1372,6 +1405,55 @@ static void darwin_flush_icache_frame(struct mm_struct *mm, struct page *page,
 		panic("Darwin: unable to invalidate guest mm %lu frame code %#lx+%#lx",
 		      mm->context.id.darwin_generation, addr, len);
 }
+
+/*
+ * A kernel write ended in flush_dcache_folio() or flush_dcache_page(): name
+ * the frames it covers, and the host publishes the change at their holders.
+ * @phys and @length name the written frames inside @folio.  No process or
+ * address is known, and a frame the host cannot name takes the every-process
+ * route.
+ *
+ * The host cannot be entered from an interrupt, as the tick may arrive inside
+ * another bridge call that holds the host locks this one takes. The folios
+ * that interrupt handlers write are not marked: a completed read fills a
+ * folio not yet mapped, and the rings that softirqs and bio completions
+ * write for user space (AF_PACKET, AIO) are mapped without VM_EXEC. Warn
+ * about any other interrupt-context write to a marked folio, which is not
+ * published.
+ */
+static void darwin_flush_dcache_frames(struct folio *folio,
+				       phys_addr_t phys, unsigned long length)
+{
+	unsigned long long offset = 0;
+	int fd;
+
+	smp_mb();
+	if (!test_bit(PG_arch_1, folio_flags(folio, 0)))
+		return;
+	if (WARN_ONCE(!in_task(),
+		      "Darwin: kernel write to guest code frame %pa from interrupt context is not published\n",
+		      &phys))
+		return;
+	fd = phys_mapping(phys, &offset);
+	if (darwin_uml_vm_invalidate_code_frames(fd, fd < 0 ? 0 : offset,
+						 length) < 0)
+		panic("Darwin: unable to invalidate guest code frames %pa+%#lx",
+		      &phys, length);
+}
+
+void flush_dcache_folio(struct folio *folio)
+{
+	darwin_flush_dcache_frames(folio, PFN_PHYS(folio_pfn(folio)),
+				   folio_size(folio));
+}
+EXPORT_SYMBOL(flush_dcache_folio);
+
+void flush_dcache_page(struct page *page)
+{
+	darwin_flush_dcache_frames(page_folio(page), page_to_phys(page),
+				   PAGE_SIZE);
+}
+EXPORT_SYMBOL(flush_dcache_page);
 
 /* __access_remote_vm() untagged @addr before it looked the page up. */
 void darwin_flush_icache_user_page(struct vm_area_struct *vma,
