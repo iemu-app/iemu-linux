@@ -286,6 +286,13 @@ extern int darwin_uml_vm_flush_generation(unsigned long generation);
 extern int darwin_uml_vm_invalidate_code(unsigned long generation,
 					 unsigned long address,
 					 unsigned long length);
+extern int darwin_uml_vm_invalidate_code_frame(unsigned long generation,
+					       unsigned long address,
+					       unsigned long length, int fd,
+					       unsigned long long offset);
+extern int darwin_uml_vm_invalidate_code_frames(int fd,
+						unsigned long long offset,
+						unsigned long long length);
 extern int darwin_uml_vm_unmap_generation(unsigned long generation,
 					  void *address,
 					  unsigned long length);

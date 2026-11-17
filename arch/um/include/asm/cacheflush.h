@@ -14,17 +14,26 @@ struct page;
 /*
  * Darwin guests run translated code cached by address. A ptrace,
  * /proc/pid/mem or process_vm_writev() store reaches another process's
- * memory through the kernel's view of the frame, so tell the host which of
- * that process's pages changed.
+ * memory through the kernel's view of the frame, so name that frame to the
+ * host, which publishes the change at the frame's holders whatever the
+ * process maps at the address by now. An AArch32 cacheflush() changes no
+ * frame and is told by address, in a kernel that runs AArch32 tasks.
  */
 extern void darwin_flush_icache_user_page(struct vm_area_struct *vma,
 					  struct page *page,
 					  unsigned long addr, int len);
-extern void darwin_flush_icache_remote_user_range(struct mm_struct *mm,
+extern void darwin_flush_icache_remote_user_pages(struct mm_struct *mm,
+						  struct page **pages,
 						  unsigned long start,
 						  unsigned long len);
 #define flush_icache_user_page darwin_flush_icache_user_page
+#define flush_icache_remote_user_pages darwin_flush_icache_remote_user_pages
+#ifdef CONFIG_UML_ARM64_AARCH32
+extern void darwin_flush_icache_remote_user_range(struct mm_struct *mm,
+						  unsigned long start,
+						  unsigned long len);
 #define flush_icache_remote_user_range darwin_flush_icache_remote_user_range
+#endif
 
 /*
  * With 4 KiB pages on a 16 KiB host, a kernel alias whose host page does not
