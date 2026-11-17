@@ -6,15 +6,7 @@
 struct mm_struct;
 struct vm_area_struct;
 
-#ifdef CONFIG_UML_DARWIN_MM_SHARED
 int arch_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm);
-#else
-static inline int arch_dup_mmap(struct mm_struct *oldmm,
-				struct mm_struct *mm)
-{
-	return 0;
-}
-#endif
 
 void arch_exit_mmap(struct mm_struct *mm);
 
