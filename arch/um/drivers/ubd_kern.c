@@ -1408,6 +1408,15 @@ static void darwin_ubd_work(struct work_struct *work)
 		rq_for_each_segment(bvec, req, iter) {
 			darwin_ubd_run(dev, io_req, bvec_virt(&bvec),
 				       bvec.bv_len, byte_offset);
+			/*
+			 * A read wrote the page through the kernel's alias, and
+			 * the page may be one a process runs, pinned before the
+			 * read (O_DIRECT, io_uring buffers): where a core holds
+			 * the old bytes, flush_dcache_page() says so. It is the
+			 * way a driver that fills pages itself ends the write.
+			 */
+			if (req_op(req) == REQ_OP_READ)
+				flush_dcache_page(bvec.bv_page);
 			if (io_req->error)
 				goto out;
 			byte_offset += bvec.bv_len;
