@@ -123,6 +123,14 @@ size_t iterate_bvec(struct iov_iter *iter, size_t len, void *priv, void *priv2,
 		remain = step(kaddr + offset % PAGE_SIZE, progress, part, priv, priv2);
 		kunmap_local(kaddr);
 		consumed = part - remain;
+		/*
+		 * A copy into a destination page writes it through the kernel's
+		 * alias, as a driver that fills pages itself does, and the page
+		 * may be one a process runs: end the write with
+		 * flush_dcache_page() where the architecture has a hook for it.
+		 */
+		if (consumed && !iter->data_source)
+			flush_dcache_page(p->bv_page + offset / PAGE_SIZE);
 		len -= consumed;
 		progress += consumed;
 		skip += consumed;
