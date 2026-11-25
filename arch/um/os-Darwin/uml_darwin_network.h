@@ -113,6 +113,77 @@ struct darwin_uml_hsock_error {
 	struct darwin_uml_hsock_address destination;
 };
 
+/*
+ * The host's network, which a guest mirrors instead of joining a user
+ * network: a run offers one or the other, never both, and its host sockets
+ * then carry the guest's traffic to every address.
+ *
+ * A snapshot lists the host's interfaces and their addresses. `primary` is
+ * the interface the system's path uses, its first physical one (Wi-Fi,
+ * Ethernet or cellular) when a tunnel leads; 0 for none. The notification
+ * descriptor is readable while a snapshot newer than the last read exists.
+ */
+#define DARWIN_UML_HNET_NAME_SIZE 16
+
+#define DARWIN_UML_HNET_KIND_OTHER 0
+#define DARWIN_UML_HNET_KIND_WIFI 1
+#define DARWIN_UML_HNET_KIND_ETHERNET 2
+#define DARWIN_UML_HNET_KIND_CELLULAR 3
+#define DARWIN_UML_HNET_KIND_LOOPBACK 4
+#define DARWIN_UML_HNET_KIND_TUNNEL 5
+
+/* Interface flags. */
+#define DARWIN_UML_HNET_UP 0x01u
+#define DARWIN_UML_HNET_RUNNING 0x02u
+#define DARWIN_UML_HNET_POINTOPOINT 0x04u
+#define DARWIN_UML_HNET_MULTICAST 0x08u
+#define DARWIN_UML_HNET_BROADCAST 0x10u
+
+/* Path flags. */
+#define DARWIN_UML_HNET_PATH_SATISFIED 0x01u
+/* Cellular or a personal hotspot, as the system judges it. */
+#define DARWIN_UML_HNET_PATH_EXPENSIVE 0x02u
+/* Low Data Mode. */
+#define DARWIN_UML_HNET_PATH_CONSTRAINED 0x04u
+
+/* Address flags. */
+#define DARWIN_UML_HNET_ADDRESS_TEMPORARY 0x01u
+#define DARWIN_UML_HNET_ADDRESS_DEPRECATED 0x02u
+
+struct darwin_uml_hnet_interface {
+	uint32_t index;
+	uint32_t flags;
+	uint32_t kind;
+	uint32_t mtu;
+	char name[DARWIN_UML_HNET_NAME_SIZE];
+};
+
+/* `family` is DARWIN_UML_HSOCK_INET or _INET6; an IPv4 address fills the
+ * first four bytes. */
+struct darwin_uml_hnet_address {
+	uint32_t interface;
+	uint16_t family;
+	uint8_t prefix;
+	uint8_t flags;
+	uint8_t address[16];
+};
+
+struct darwin_uml_hnet_state {
+	/* Rises with every snapshot that differs from the one before. */
+	uint32_t generation;
+	uint32_t primary;
+	uint32_t path;
+	/* The snapshot's sizes, which may exceed what the read returned. */
+	uint32_t interfaces;
+	uint32_t addresses;
+	/* The primary's IPv4 router, or zero when the host does not say. */
+	uint8_t gateway[4];
+	/* The address the host's sockets answer DNS on, over UDP and TCP;
+	 * zero for none. */
+	uint8_t name_server[4];
+	uint8_t name_server6[16];
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -121,6 +192,18 @@ int darwin_uml_net_open(unsigned char mac[6], unsigned int *mtu);
 int darwin_uml_net_irq_fd(void);
 int darwin_uml_net_read(void *buffer, unsigned long capacity);
 int darwin_uml_net_write(const void *buffer, unsigned long length);
+
+/* The notification descriptor, or -ENODEV when the run mirrors no host
+ * network. */
+int darwin_uml_hnet_irq_fd(void);
+/* Fills `state` and up to the capacities of the newest snapshot's
+ * interfaces and addresses, and makes the notification descriptor
+ * unreadable until a newer one exists. Returns 0 or a negated errno. */
+int darwin_uml_hnet_read(struct darwin_uml_hnet_state *state,
+			 struct darwin_uml_hnet_interface *interfaces,
+			 unsigned int interface_capacity,
+			 struct darwin_uml_hnet_address *addresses,
+			 unsigned int address_capacity);
 
 /* The notification descriptor, or a negated errno when the run has no host
  * sockets. */
