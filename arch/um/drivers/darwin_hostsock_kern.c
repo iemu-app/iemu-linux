@@ -47,6 +47,7 @@
 #include <net/ipv6.h>
 #include <net/sock.h>
 #include <darwin_hostsock.h>
+#include <darwin_hostnet.h>
 #include <irq_kern.h>
 
 static bool darwin_hostsock_enable;
@@ -188,6 +189,10 @@ static int hostsock_to_linux(const struct darwin_uml_hsock_address *address,
 	}
 }
 
+/* Whether the guest's interface is on a user network.  A run that mirrors
+ * the host's network has none, and every unicast address is the host's. */
+static bool darwin_hostsock_user_network __ro_after_init = true;
+
 /*
  * Whether an address belongs to the guest's own network: the user network
  * the guest's interface is on (10.0.2.0/24, with the host's name server at
@@ -206,7 +211,8 @@ static bool hostsock_guest_address(const struct darwin_uml_hsock_address *a)
 			return b[0] == 0xff ||
 			       (b[0] == 0xfe && (b[1] & 0x80) == 0x80);
 	}
-	return (b[0] == 10 && b[1] == 0 && b[2] == 2) || b[0] >= 224 ||
+	return (darwin_hostsock_user_network &&
+		b[0] == 10 && b[1] == 0 && b[2] == 2) || b[0] >= 224 ||
 	       (b[0] == 169 && b[1] == 254);
 }
 
@@ -1152,6 +1158,8 @@ static int __init darwin_hostsock_init(void)
 		pr_warn("Darwin host sockets: no interrupt (%d)\n", irq);
 		return 0;
 	}
+	darwin_hostsock_user_network = !IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK) ||
+				       darwin_uml_hnet_irq_fd() < 0;
 	WRITE_ONCE(darwin_hostsock_ready, true);
 	pr_info("Darwin host sockets: TCP, UDP and ping use the host's sockets\n");
 	return 0;
