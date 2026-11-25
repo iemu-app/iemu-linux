@@ -75,6 +75,7 @@
 #include <net/ndisc.h>
 #include <net/ip6_route.h>
 #include <net/addrconf.h>
+#include <net/darwin_hostnet.h>
 #include <net/tcp.h>
 #include <net/ip.h>
 #include <net/netlink.h>
@@ -3074,6 +3075,9 @@ static int inet6_addr_add(struct net *net, struct net_device *dev,
 		return -EINVAL;
 	}
 
+	if (darwin_hostnet_mirror(dev))
+		return 0;
+
 	idev = addrconf_add_dev(dev);
 	if (IS_ERR(idev)) {
 		NL_SET_ERR_MSG_MOD(extack, "IPv6 is disabled on this device");
@@ -3143,6 +3147,8 @@ static int inet6_addr_del(struct net *net, int ifindex, u32 ifa_flags,
 		NL_SET_ERR_MSG_MOD(extack, "Unable to find the interface");
 		return -ENODEV;
 	}
+	if (darwin_hostnet_mirror(dev))
+		return 0;
 
 	idev = __in6_dev_get_rtnl_net(dev);
 	if (!idev) {
@@ -5072,6 +5078,11 @@ inet6_rtm_newaddr(struct sk_buff *skb, struct nlmsghdr *nlh,
 	rtnl_net_lock(net);
 
 	dev =  __dev_get_by_index(net, ifm->ifa_index);
+	/* A mirror of the host's interface keeps the host's addresses. */
+	if (dev && darwin_hostnet_mirror(dev)) {
+		err = 0;
+		goto unlock_rtnl;
+	}
 	if (!dev) {
 		NL_SET_ERR_MSG_MOD(extack, "Unable to find the interface");
 		err = -ENODEV;
@@ -6431,7 +6442,8 @@ static void addrconf_disable_change(struct net *net, __s32 newf)
 
 	for_each_netdev(net, dev) {
 		idev = __in6_dev_get_rtnl_net(dev);
-		if (idev) {
+		/* A mirror of the host's interface keeps IPv6 as the host does. */
+		if (idev && !darwin_hostnet_mirror(dev)) {
 			int changed = (!idev->cnf.disable_ipv6) ^ (!newf);
 
 			WRITE_ONCE(idev->cnf.disable_ipv6, newf);
@@ -6455,6 +6467,11 @@ static int addrconf_disable_ipv6(const struct ctl_table *table, int *p, int newf
 		return restart_syscall();
 
 	old = *p;
+	if (table->extra1 &&
+	    darwin_hostnet_mirror(((struct inet6_dev *)table->extra1)->dev)) {
+		rtnl_net_unlock(net);
+		return 0;
+	}
 	WRITE_ONCE(*p, newf);
 
 	if (p == &net->ipv6.devconf_all->disable_ipv6) {
@@ -7444,6 +7461,61 @@ static void addrconf_sysctl_unregister(struct inet6_dev *idev)
 }
 
 
+#endif
+
+#if IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK)
+int addrconf_mirror_set(struct net_device *dev,
+			const struct in6_addr *addresses, const u8 *prefixes,
+			const bool *deprecated, unsigned int count)
+{
+	struct inet6_ifaddr *ifp, *tmp;
+	struct inet6_dev *idev;
+	unsigned int index;
+
+	ASSERT_RTNL();
+	idev = __in6_dev_get(dev);
+	if (!idev || idev->dead || READ_ONCE(idev->cnf.disable_ipv6))
+		return -ENODEV;
+again:
+	list_for_each_entry_safe(ifp, tmp, &idev->addr_list, if_list) {
+		bool wanted = false;
+
+		for (index = 0; index < count; index++)
+			wanted |= ipv6_addr_equal(&ifp->addr, &addresses[index]) &&
+				  ifp->prefix_len == prefixes[index] &&
+				  !(ifp->flags & IFA_F_DEPRECATED) ==
+					  !deprecated[index];
+		if (!wanted) {
+			in6_ifa_hold(ifp);
+			ipv6_del_addr(ifp);
+			goto again;
+		}
+	}
+	for (index = 0; index < count; index++) {
+		struct ifa6_config cfg = {
+			.pfx = &addresses[index],
+			.plen = prefixes[index],
+			.ifa_flags = IFA_F_PERMANENT | IFA_F_NODAD |
+				     IFA_F_NOPREFIXROUTE |
+				     (deprecated[index] ? IFA_F_DEPRECATED : 0),
+			.valid_lft = INFINITY_LIFE_TIME,
+			.preferred_lft = deprecated[index] ? 0 : INFINITY_LIFE_TIME,
+			.scope = ipv6_addr_scope(&addresses[index]),
+		};
+		bool present = false;
+
+		list_for_each_entry(ifp, &idev->addr_list, if_list)
+			present |= ipv6_addr_equal(&ifp->addr, &addresses[index]);
+		if (present || prefixes[index] > 128)
+			continue;
+		ifp = ipv6_add_addr(idev, &cfg, true, NULL);
+		if (IS_ERR(ifp))
+			return PTR_ERR(ifp);
+		addrconf_dad_start(ifp);
+		in6_ifa_put(ifp);
+	}
+	return 0;
+}
 #endif
 
 static int __net_init addrconf_init_net(struct net *net)
