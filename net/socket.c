@@ -94,6 +94,7 @@
 #include <asm/unistd.h>
 
 #include <net/compat.h>
+#include <net/darwin_hostsock.h>
 #include <net/wext.h>
 #include <net/cls_cgroup.h>
 
@@ -1629,6 +1630,7 @@ int __sock_create(struct net *net, int family, int type, int protocol,
 	err = security_socket_post_create(sock, family, type, protocol, kern);
 	if (err)
 		goto out_sock_release;
+	darwin_hostsock_attach(sock, family, type, protocol, kern);
 	*res = sock;
 
 	return 0;

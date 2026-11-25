@@ -111,6 +111,17 @@ config UML_DARWIN_MM_SHARED
 	bool
 	select ARCH_HAS_MM_SHARED_HOOKS
 
+config UML_DARWIN_HOST_SOCKETS
+	bool "Carry guest TCP and UDP on Darwin host sockets"
+	depends on INET
+	default y
+	help
+	  Give a userspace TCP or UDP socket a Darwin socket as its data path
+	  when the host runs the guest with host sockets
+	  (darwin_hostsock_kern.enable=1).  The guest keeps its own socket for
+	  credentials, security labels and options; a socket that addresses
+	  the guest's own network stays on the guest stack.
+
 config SMP
 	bool "Symmetric multi-processing support"
 	default y

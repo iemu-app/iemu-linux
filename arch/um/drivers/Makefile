@@ -31,6 +31,7 @@ obj-$(CONFIG_STDERR_CONSOLE) += stderr_console.o
 obj-$(CONFIG_UML_NET_VECTOR) += vector.o
 ifeq ($(UML_HOST_OS),Darwin)
 obj-y += darwin_net_kern.o
+obj-$(CONFIG_UML_DARWIN_HOST_SOCKETS) += darwin_hostsock_kern.o
 CFLAGS_virtio_uml.o += -DUML_HOST_DARWIN
 endif
 obj-$(CONFIG_MCONSOLE) += mconsole.o
