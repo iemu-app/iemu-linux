@@ -8,6 +8,7 @@
 #include <linux/pm_wakeup.h>
 #include <linux/skbuff.h>
 #include <darwin_net.h>
+#include <darwin_hostnet.h>
 #include <irq_kern.h>
 #include <kern_util.h>
 
@@ -191,6 +192,10 @@ static int __init darwin_net_init(void)
 	int backend_result;
 	int result;
 
+	/* A run that mirrors the host's network has no user network. */
+	if (IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK) &&
+	    darwin_uml_hnet_irq_fd() >= 0)
+		return 0;
 	device = alloc_etherdev(sizeof(*private));
 	if (device == NULL)
 		return -ENOMEM;
