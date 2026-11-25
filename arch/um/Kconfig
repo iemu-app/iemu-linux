@@ -122,6 +122,17 @@ config UML_DARWIN_HOST_SOCKETS
 	  credentials, security labels and options; a socket that addresses
 	  the guest's own network stays on the guest stack.
 
+config UML_DARWIN_HOST_DIRECTORIES
+	bool "Mount directories the Darwin host shares (darwinfs)"
+	default y
+	select FS_POSIX_ACL
+	help
+	  The darwinfs filesystem: "mount -t darwinfs TAG DIR" mounts the
+	  host directory the host shares under TAG.  Each guest file is a
+	  host file; the guest's type, mode, owner, device number and
+	  extended attributes (SELinux labels and POSIX ACLs among them)
+	  live in extended attributes of the host file.
+
 config SMP
 	bool "Symmetric multi-processing support"
 	default y
