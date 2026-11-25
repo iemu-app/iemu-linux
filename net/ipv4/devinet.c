@@ -62,6 +62,7 @@
 #include <net/rtnetlink.h>
 #include <net/net_namespace.h>
 #include <net/addrconf.h>
+#include <net/darwin_hostnet.h>
 
 #define IPV6ONLY_FLAGS	\
 		(IFA_F_NODAD | IFA_F_OPTIMISTIC | IFA_F_DADFAILED | \
@@ -675,6 +676,11 @@ static int inet_rtm_deladdr(struct sk_buff *skb, struct nlmsghdr *nlh,
 		err = -ENODEV;
 		goto unlock;
 	}
+	/* A mirror of the host's interface keeps the host's addresses. */
+	if (darwin_hostnet_mirror(in_dev->dev)) {
+		err = 0;
+		goto unlock;
+	}
 
 	for (ifap = &in_dev->ifa_list;
 	     (ifa = rtnl_net_dereference(net, *ifap)) != NULL;
@@ -982,6 +988,11 @@ static int inet_rtm_newaddr(struct sk_buff *skb, struct nlmsghdr *nlh,
 		ret = PTR_ERR(ifa);
 		goto unlock;
 	}
+	if (darwin_hostnet_mirror(ifa->ifa_dev->dev)) {
+		inet_free_ifa(ifa);
+		ret = 0;
+		goto unlock;
+	}
 
 	ifa_existing = find_matching_ifa(net, ifa);
 	if (!ifa_existing) {
@@ -1123,6 +1134,13 @@ int devinet_ioctl(struct net *net, unsigned int cmd, struct ifreq *ifr)
 	dev = __dev_get_by_name(net, ifr->ifr_name);
 	if (!dev)
 		goto done;
+
+	if (darwin_hostnet_mirror(dev) &&
+	    (cmd == SIOCSIFADDR || cmd == SIOCSIFBRDADDR ||
+	     cmd == SIOCSIFDSTADDR || cmd == SIOCSIFNETMASK)) {
+		ret = 0;
+		goto done;
+	}
 
 	if (colon)
 		*colon = ':';
@@ -2895,6 +2913,59 @@ static const struct rtnl_msg_handler devinet_rtnl_msg_handlers[] __initconst = {
 	{.owner = THIS_MODULE, .protocol = PF_INET, .msgtype = RTM_GETMULTICAST,
 	 .dumpit = inet_dump_ifmcaddr, .flags = RTNL_FLAG_DUMP_UNLOCKED},
 };
+
+#if IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK)
+int devinet_mirror_set(struct net_device *dev, const __be32 *addresses,
+		       const u8 *prefixes, unsigned int count)
+{
+	struct in_device *in_dev = __in_dev_get_rtnl(dev);
+	struct in_ifaddr __rcu **ifap;
+	struct in_ifaddr *ifa;
+	unsigned int index;
+	int error = 0;
+
+	ASSERT_RTNL();
+	if (!in_dev)
+		return -ENODEV;
+	for (ifap = &in_dev->ifa_list; (ifa = rtnl_dereference(*ifap));) {
+		bool wanted = false;
+
+		for (index = 0; index < count; index++)
+			wanted |= ifa->ifa_local == addresses[index] &&
+				  ifa->ifa_prefixlen == prefixes[index];
+		if (wanted)
+			ifap = &ifa->ifa_next;
+		else
+			inet_del_ifa(in_dev, ifap, 1);
+	}
+	for (index = 0; index < count; index++) {
+		bool present = false;
+
+		in_dev_for_each_ifa_rtnl(ifa, in_dev)
+			present |= ifa->ifa_local == addresses[index] &&
+				   ifa->ifa_prefixlen == prefixes[index];
+		if (present || prefixes[index] > 32)
+			continue;
+		ifa = inet_alloc_ifa(in_dev);
+		if (!ifa)
+			return -ENOBUFS;
+		ifa->ifa_local = ifa->ifa_address = addresses[index];
+		ifa->ifa_prefixlen = prefixes[index];
+		ifa->ifa_mask = inet_make_mask(prefixes[index]);
+		if (prefixes[index] < 31)
+			ifa->ifa_broadcast = addresses[index] | ~ifa->ifa_mask;
+		ifa->ifa_flags = IFA_F_PERMANENT | IFA_F_NOPREFIXROUTE;
+		ifa->ifa_scope = ipv4_is_loopback(addresses[index]) ?
+				 RT_SCOPE_HOST : RT_SCOPE_UNIVERSE;
+		set_ifa_lifetime(ifa, INFINITY_LIFE_TIME, INFINITY_LIFE_TIME);
+		strscpy(ifa->ifa_label, dev->name, IFNAMSIZ);
+		error = __inet_insert_ifa(ifa, NULL, 0, NULL);
+		if (error < 0 && error != -EEXIST)
+			return error;
+	}
+	return 0;
+}
+#endif
 
 void __init devinet_init(void)
 {
