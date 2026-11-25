@@ -7,5 +7,6 @@
 #include "uml_darwin_host.h"
 #include "uml_darwin_memory.h"
 #include "uml_darwin_network.h"
+#include "uml_darwin_files.h"
 
 #endif
