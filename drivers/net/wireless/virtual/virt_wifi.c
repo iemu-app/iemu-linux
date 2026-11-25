@@ -349,7 +349,9 @@ static void virt_wifi_connect_complete(struct work_struct *work)
 	if (is_zero_ether_addr(requested_bss))
 		requested_bss = NULL;
 
-	if (!priv->is_up || (requested_bss && !right_addr) || !right_ssid) {
+	/* The network is out of reach while the lower device has no carrier. */
+	if (!priv->is_up || (requested_bss && !right_addr) || !right_ssid ||
+	    !netif_carrier_ok(priv->lowerdev)) {
 		status = WLAN_STATUS_UNSPECIFIED_FAILURE;
 	} else {
 		struct wiphy *wiphy = priv->upperdev->ieee80211_ptr->wiphy;
@@ -374,7 +376,8 @@ static void virt_wifi_connect_complete(struct work_struct *work)
 			     priv->is_connected ? fake_router_bssid : NULL,
 			     bss, NULL, 0, NULL, 0, status, GFP_KERNEL,
 			     NL80211_TIMEOUT_UNSPECIFIED);
-	netif_carrier_on(priv->upperdev);
+	if (priv->is_connected)
+		netif_carrier_on(priv->upperdev);
 }
 
 /* May acquire and release the rdev event lock. */
@@ -1098,6 +1101,25 @@ static int virt_wifi_event(struct notifier_block *this, unsigned long event,
 
 		upper_dev->rtnl_link_ops->dellink(upper_dev, &list_kill);
 		unregister_netdevice_many(&list_kill);
+		break;
+	case NETDEV_CHANGE:
+		/*
+		 * A lower device that loses its carrier takes the network away,
+		 * as an access point that deauthenticates its stations does: the
+		 * station is disconnected, and its supplicant connects again once
+		 * the carrier is back.
+		 */
+		priv = rtnl_dereference(lower_dev->rx_handler_data);
+		if (!priv || priv->being_deleted || netif_carrier_ok(lower_dev))
+			return NOTIFY_DONE;
+		virt_wifi_cancel_connect(priv->upperdev);
+		if (priv->is_connected) {
+			priv->is_connected = false;
+			cfg80211_disconnected(priv->upperdev,
+					      WLAN_REASON_DEAUTH_LEAVING, NULL,
+					      0, false, GFP_KERNEL);
+			netif_carrier_off(priv->upperdev);
+		}
 		break;
 	}
 
