@@ -18,9 +18,17 @@
  *
  * Every operation names its file by its path beneath the share, as hostfs
  * does, and the host resolves it without following a host symbolic link.
- * Data goes through the page cache: write() writes through to the host, and
- * mapped pages are written back.  An inode keeps one host handle from its
- * first open until it is evicted, so it outlives renames and an unlink.
+ * Data goes through the page cache: write() writes through to the host before
+ * it returns, and mapped pages are written back.  An inode keeps one host
+ * handle from its first open until it is evicted, so it outlives renames and
+ * an unlink.
+ *
+ * A host worker makes every host call (asm/host_call.h), so the vCPU of the
+ * task that needs one runs other tasks meanwhile.  The task sleeps until its
+ * call is done, holding the locks it held, except that a read into the page
+ * cache and writeback end their folios from the call's completion.  Readahead
+ * reads its folios in calls of up to DARWINFS_IO_FOLIOS buffers, and write()
+ * gives the host the bytes it copied in calls as large.
  *
  * An inode's attributes are the host's as of the last time the guest asked,
  * with the guest's own changes since.  A change of the guest's makes the
@@ -49,9 +57,12 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/statfs.h>
+#include <linux/uio.h>
 #include <linux/writeback.h>
 #include <linux/xattr.h>
+#include <asm/host_call.h>
 #include <darwin_files.h>
+#include <os.h>
 
 #define DARWINFS_MAGIC 0x64617277 /* "darw" */
 /* No handler serves system.darwinfs.*, and listxattr leaves it out. */
@@ -60,6 +71,11 @@
 /* The inode flags darwinfs keeps; none of them changes what it does. */
 #define DARWINFS_FLAGS (FS_PROJINHERIT_FL | FS_NODUMP_FL | FS_NOATIME_FL)
 #define DARWINFS_NAME_MAX 255
+/* The folios one host call reads or writes at most. */
+#define DARWINFS_IO_FOLIOS 32
+/* A lookup fetches a file's SELinux label as large as this with its
+ * attributes. */
+#define DARWINFS_LABEL_GUESS 256
 
 static_assert(sizeof(struct darwin_uml_hfs_attributes) == 96);
 static_assert(sizeof(struct darwin_uml_hfs_change) == 48);
@@ -83,6 +99,8 @@ struct darwinfs_mount {
 	bool escape_names;
 };
 
+struct darwinfs_write;
+
 struct darwinfs_inode {
 	struct inode vfs;
 	/* Serializes opening the host handle. */
@@ -101,15 +119,47 @@ struct darwinfs_inode {
 	unsigned int changes;
 	unsigned int checked;
 	unsigned long checked_at;
+	/* The write() under way (darwinfs_write_iter()), under i_rwsem. */
+	struct darwinfs_write *write;
 	/* DARWINFS_FILEATTR once read, under i_lock. */
 	bool fileattr_known;
 	u32 fileattr_flags;
 	u32 fileattr_project;
+	/* The SELinux label the lookup that made the inode fetched, which
+	 * the label's first read takes (darwinfs_take_label()): its bytes,
+	 * or the error that read gave.  Under i_lock. */
+	bool label_held;
+	long label_length;
+	char *label;
 };
 
 struct darwinfs_directory {
 	int handle;
 	bool read;
+};
+
+/* A read or write of up to DARWINFS_IO_FOLIOS folios from `position`: the
+ * buffers are the folios' bytes, one buffer for folios that follow one
+ * another in the kernel's map. */
+struct darwinfs_io {
+	struct os_darwinfs_call call;
+	struct inode *inode;
+	loff_t position;
+	size_t bytes;
+	unsigned int count;
+	unsigned int buffers;
+	struct folio *folios[DARWINFS_IO_FOLIOS];
+	struct os_iovec vector[DARWINFS_IO_FOLIOS];
+};
+
+/* The bytes one write() has copied into the page cache and not yet given the
+ * host, each folio with a reference (darwinfs_write_iter()). */
+struct darwinfs_write {
+	struct darwinfs_io io;
+	int handle;
+	/* The host has the write's bytes before this position. */
+	loff_t done;
+	int error;
 };
 
 static struct kmem_cache *darwinfs_inode_cache;
@@ -130,6 +180,264 @@ static struct darwinfs_inode *DARWINFS_I(struct inode *inode)
 static struct darwinfs_mount *DARWINFS_M(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+/* Host calls.  The task sleeps while a host worker makes each. */
+
+static long darwinfs_call(struct os_darwinfs_call *call)
+{
+	call->call.run = os_darwinfs_call_run;
+	return um_host_call(&call->call);
+}
+
+static int host_mount(const char *tag, u32 *flags)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_MOUNT, .path = tag, .flags = *flags,
+	};
+	int share = darwinfs_call(&call);
+
+	*flags = call.flags;
+	return share;
+}
+
+static int host_unmount(int share)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_UNMOUNT, .handle = share,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_statfs(int share, struct darwin_uml_hfs_volume *volume)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_STATFS, .handle = share, .record = volume,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_getattr(int share, const char *path,
+			struct darwin_uml_hfs_attributes *a)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_GETATTR, .handle = share, .path = path,
+		.record = a,
+	};
+
+	return darwinfs_call(&call);
+}
+
+/* The attributes of a file and, into `label`, its SELinux label; the label's
+ * length or error comes back in `label_length`. */
+static int host_lookup(int share, const char *path,
+		       struct darwin_uml_hfs_attributes *a, char *label,
+		       long *label_length)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_LOOKUP, .handle = share, .path = path,
+		.other = XATTR_NAME_SELINUX, .buffer = label,
+		.length = label ? DARWINFS_LABEL_GUESS : 0, .record = a,
+	};
+	int error = darwinfs_call(&call);
+
+	*label_length = call.error;
+	return error;
+}
+
+static int host_create(int share, const char *path, u32 mode, u32 uid,
+		       u32 gid, u32 rdev, const char *target,
+		       struct darwin_uml_hfs_attributes *a)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_CREATE, .handle = share, .path = path,
+		.mode = mode, .uid = uid, .gid = gid, .rdev = rdev,
+		.buffer = (void *)target, .length = target ? strlen(target) : 0,
+		.record = a,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_setattr(int share, const char *path,
+			const struct darwin_uml_hfs_change *change)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_SETATTR, .handle = share, .path = path,
+		.record = (void *)change,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_unlink(int share, const char *path, bool directory)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_UNLINK, .handle = share, .path = path,
+		.flags = directory,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_link(int share, const char *existing, const char *path)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_LINK, .handle = share, .path = existing,
+		.other = path,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_rename(int share, const char *from, const char *to,
+		       unsigned int flags)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_RENAME, .handle = share, .path = from,
+		.other = to, .flags = flags,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_open(int share, const char *path)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_OPEN, .handle = share, .path = path,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static void host_close_done(struct os_host_call *call)
+{
+	kfree(container_of(call, struct os_darwinfs_call, call));
+}
+
+/* Closes a host file without waiting for the host. */
+static void host_close(int file)
+{
+	struct os_darwinfs_call *call;
+
+	call = kmalloc(sizeof(*call), GFP_NOFS | __GFP_NOWARN);
+	if (!call) {
+		struct os_darwinfs_call now = {
+			.op = OS_DARWINFS_CLOSE, .handle = file,
+		};
+
+		darwinfs_call(&now);
+		return;
+	}
+	*call = (struct os_darwinfs_call){
+		.call = { .run = os_darwinfs_call_run,
+			  .done = host_close_done },
+		.op = OS_DARWINFS_CLOSE, .handle = file,
+	};
+	um_host_call_submit(&call->call);
+}
+
+static int host_truncate(int file, u64 size)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_TRUNCATE, .handle = file, .offset = size,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_sync(int file)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_SYNC, .handle = file,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_allocate(int file, unsigned int mode, u64 offset, u64 length)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_ALLOCATE, .handle = file, .flags = mode,
+		.offset = offset, .length = length,
+	};
+
+	return darwinfs_call(&call);
+}
+
+/* Reads or writes `count` bytes at `buffer` and returns the bytes moved and,
+ * in `error`, what stopped them short (0 at the end of the file). */
+static long host_transfer(enum os_darwinfs_op op, int file, void *buffer,
+			  size_t count, loff_t position, long *error)
+{
+	struct os_iovec vector = { .base = buffer, .length = count };
+	struct os_darwinfs_call call = {
+		.op = op, .handle = file, .buffer = &vector, .length = 1,
+		.offset = position,
+	};
+	long moved = darwinfs_call(&call);
+
+	*error = call.error;
+	if (moved < 0) {
+		*error = moved;
+		moved = 0;
+	}
+	return moved;
+}
+
+static int host_opendir(int share, const char *path)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_OPENDIR, .handle = share, .path = path,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static long host_getxattr(int share, const char *path, const char *name,
+			  void *value, size_t size)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_GETXATTR, .handle = share, .path = path,
+		.other = name, .buffer = value, .length = size,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_setxattr(int share, const char *path, const char *name,
+			 const void *value, size_t size, unsigned int flags)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_SETXATTR, .handle = share, .path = path,
+		.other = name, .buffer = (void *)value, .length = size,
+		.flags = flags,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static long host_listxattr(int share, const char *path, char *list,
+			   size_t size)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_LISTXATTR, .handle = share, .path = path,
+		.buffer = list, .length = size,
+	};
+
+	return darwinfs_call(&call);
+}
+
+static int host_removexattr(int share, const char *path, const char *name)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_REMOVEXATTR, .handle = share, .path = path,
+		.other = name,
+	};
+
+	return darwinfs_call(&call);
 }
 
 /* The dentry's path beneath the share in a __getname() buffer, without the
@@ -181,6 +489,14 @@ static void darwinfs_change_end(struct inode *inode)
 	spin_lock(&inode->i_lock);
 	atomic_dec(&DARWINFS_I(inode)->changing);
 	spin_unlock(&inode->i_lock);
+}
+
+/* The same from a completion interrupt, for writeback, which leaves the inode
+ * as it was and cannot take i_lock there. */
+static void darwinfs_change_ended(struct inode *inode)
+{
+	smp_mb__before_atomic();
+	atomic_dec(&DARWINFS_I(inode)->changing);
 }
 
 /* What darwinfs_check_end() needs to know that the host's attributes are not
@@ -298,10 +614,12 @@ static int darwinfs_set(struct inode *inode, void *data)
 }
 
 /* The inode of the host file `a` describes.  A new inode takes the
- * attributes; one the guest already has keeps its own, which getattr checks
- * when they are stale. */
+ * attributes, and the label in *label (or the error that fetching it gave)
+ * when there is one; one the guest already has keeps its own, which getattr
+ * checks when they are stale. */
 static struct inode *darwinfs_iget(struct super_block *sb,
-				   struct darwin_uml_hfs_attributes *a)
+				   struct darwin_uml_hfs_attributes *a,
+				   char **label, long label_length)
 {
 	struct inode *inode;
 
@@ -309,11 +627,67 @@ static struct inode *darwinfs_iget(struct super_block *sb,
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
 	if (inode->i_state & I_NEW) {
+		struct darwinfs_inode *info = DARWINFS_I(inode);
+
 		darwinfs_update(inode, a);
-		DARWINFS_I(inode)->checked_at = jiffies;
+		info->checked_at = jiffies;
+		if (label && *label &&
+		    (label_length >= 0 || label_length == -ENODATA)) {
+			info->label = *label;
+			info->label_length = label_length;
+			info->label_held = true;
+			*label = NULL;
+		}
 		unlock_new_inode(inode);
 	}
 	return inode;
+}
+
+/* A read of the SELinux label the lookup fetched: true, with the read's
+ * result in *result, while the inode holds it.  A read that returns the
+ * label, or the error fetching it gave, takes it. */
+static bool darwinfs_take_label(struct inode *inode, void *value, size_t size,
+				long *result)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+	char *taken = NULL;
+	bool held;
+
+	spin_lock(&inode->i_lock);
+	held = info->label_held;
+	if (held) {
+		long length = info->label_length;
+
+		if (length >= 0 && size == 0) {
+			*result = length;
+		} else if (length >= 0 && size < (size_t)length) {
+			*result = -ERANGE;
+		} else {
+			*result = length;
+			if (length > 0)
+				memcpy(value, info->label, length);
+			taken = info->label;
+			info->label = NULL;
+			info->label_held = false;
+		}
+	}
+	spin_unlock(&inode->i_lock);
+	kfree(taken);
+	return held;
+}
+
+/* A change of the inode's extended attributes drops a held label. */
+static void darwinfs_drop_label(struct inode *inode)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+	char *dropped;
+
+	spin_lock(&inode->i_lock);
+	dropped = info->label;
+	info->label = NULL;
+	info->label_held = false;
+	spin_unlock(&inode->i_lock);
+	kfree(dropped);
 }
 
 /* The inode's host handle, opened through `dentry` (or an alias) once. */
@@ -345,7 +719,7 @@ static int darwinfs_handle(struct inode *inode, struct dentry *dentry)
 		file = PTR_ERR(path);
 		goto out;
 	}
-	file = darwin_uml_hfs_open(DARWINFS_M(inode->i_sb)->share, path);
+	file = host_open(DARWINFS_M(inode->i_sb)->share, path);
 	darwinfs_put_path(buffer);
 	if (file >= 0)
 		WRITE_ONCE(info->file, file);
@@ -412,7 +786,7 @@ static int darwinfs_refresh(struct dentry *dentry)
 	if (IS_ERR(path))
 		return PTR_ERR(path);
 	darwinfs_check_begin(inode, &check);
-	error = darwin_uml_hfs_getattr(DARWINFS_M(inode->i_sb)->share, path, &a);
+	error = host_getattr(DARWINFS_M(inode->i_sb)->share, path, &a);
 	darwinfs_put_path(buffer);
 	if (error)
 		return error;
@@ -423,63 +797,285 @@ static int darwinfs_refresh(struct dentry *dentry)
 
 /* Data */
 
+static struct darwinfs_io *darwinfs_io_alloc(struct inode *inode,
+					     loff_t position, gfp_t gfp)
+{
+	struct darwinfs_io *io = kmalloc(sizeof(*io), gfp);
+
+	if (io) {
+		io->inode = inode;
+		io->position = position;
+		io->bytes = 0;
+		io->count = 0;
+		io->buffers = 0;
+	}
+	return io;
+}
+
+/* Adds `length` bytes of `folio` from `offset` to the end of the transfer. */
+static void darwinfs_io_add(struct darwinfs_io *io, struct folio *folio,
+			    size_t offset, size_t length)
+{
+	char *base = (char *)folio_address(folio) + offset;
+	struct os_iovec *last = io->buffers ? &io->vector[io->buffers - 1] :
+					      NULL;
+
+	if (last && (char *)last->base + last->length == base) {
+		last->length += length;
+	} else {
+		io->vector[io->buffers].base = base;
+		io->vector[io->buffers].length = length;
+		io->buffers++;
+	}
+	io->folios[io->count++] = folio;
+	io->bytes += length;
+}
+
+/* Ends the reads of `count` folios, of which the host filled `read` bytes
+ * before it stopped: at the end of the file, whose folios read as zeros past
+ * it, or at `error`, which fails the folios it left short. */
+static void darwinfs_end_reads(struct folio **folios, unsigned int count,
+			       long read, long error)
+{
+	unsigned int index;
+	size_t at = 0;
+
+	if (read < 0) {
+		error = read;
+		read = 0;
+	}
+	for (index = 0; index < count; index++) {
+		struct folio *folio = folios[index];
+		size_t size = folio_size(folio);
+		bool uptodate = true;
+
+		if ((size_t)read < at + size) {
+			if (error)
+				uptodate = false;
+			else
+				folio_zero_segment(folio, (size_t)read > at ?
+						   read - at : 0, size);
+		}
+		folio_end_read(folio, uptodate);
+		at += size;
+	}
+}
+
+static void darwinfs_read_done(struct os_host_call *call)
+{
+	struct darwinfs_io *io = container_of(call, struct darwinfs_io,
+					      call.call);
+
+	darwinfs_end_reads(io->folios, io->count, call->result,
+			   io->call.error);
+	kfree(io);
+}
+
+static void darwinfs_read_submit(struct darwinfs_io *io, int handle)
+{
+	io->call = (struct os_darwinfs_call){
+		.call = { .run = os_darwinfs_call_run,
+			  .done = darwinfs_read_done },
+		.op = OS_DARWINFS_READ, .handle = handle, .buffer = io->vector,
+		.length = io->buffers, .offset = io->position,
+	};
+	um_host_call_submit(&io->call.call);
+}
+
 static int darwinfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
-	loff_t start = folio_pos(folio);
-	size_t length = folio_size(folio);
-	char *buffer;
-	long count;
+	struct darwinfs_io *io;
+	long error;
+	long read;
 	int handle;
-	int error = 0;
 
 	handle = darwinfs_handle(inode, file ? file->f_path.dentry : NULL);
 	if (handle < 0) {
 		folio_end_read(folio, false);
 		return handle;
 	}
-	buffer = kmap_local_folio(folio, 0);
-	count = darwin_uml_hfs_read(handle, buffer, length, start);
-	if (count < 0)
-		error = count;
-	else
-		buffer = folio_zero_tail(folio, count, buffer + count);
-	kunmap_local(buffer);
-	folio_end_read(folio, error == 0);
-	return error;
+	io = darwinfs_io_alloc(inode, folio_pos(folio),
+			       GFP_NOFS | __GFP_NOWARN);
+	if (io) {
+		darwinfs_io_add(io, folio, 0, folio_size(folio));
+		darwinfs_read_submit(io, handle);
+		return 0;
+	}
+	read = host_transfer(OS_DARWINFS_READ, handle, folio_address(folio),
+			     folio_size(folio), folio_pos(folio), &error);
+	darwinfs_end_reads(&folio, 1, read, error);
+	return (size_t)read < folio_size(folio) ? error : 0;
 }
 
+/* Reads the folios in calls of up to DARWINFS_IO_FOLIOS, which end them as
+ * they complete.  Folios left for want of memory are read when needed. */
+static void darwinfs_readahead(struct readahead_control *ractl)
+{
+	struct inode *inode = ractl->mapping->host;
+	struct folio *folio;
+	int handle;
+
+	handle = darwinfs_handle(inode, ractl->file ?
+				 ractl->file->f_path.dentry : NULL);
+	if (handle < 0)
+		return;
+	while (readahead_count(ractl)) {
+		struct darwinfs_io *io = darwinfs_io_alloc(inode,
+			readahead_pos(ractl),
+			GFP_NOFS | __GFP_NORETRY | __GFP_NOWARN);
+
+		if (!io)
+			return;
+		while (io->count < DARWINFS_IO_FOLIOS &&
+		       (folio = readahead_folio(ractl)))
+			darwinfs_io_add(io, folio, 0, folio_size(folio));
+		if (!io->count) {
+			kfree(io);
+			return;
+		}
+		darwinfs_read_submit(io, handle);
+	}
+}
+
+static void darwinfs_write_done(struct os_host_call *call)
+{
+	struct darwinfs_io *io = container_of(call, struct darwinfs_io,
+					      call.call);
+	struct inode *inode = io->inode;
+	long written = call->result;
+	long error = io->call.error;
+	unsigned int index;
+
+	if (written < 0) {
+		error = written;
+		written = 0;
+	}
+	if (!error && (size_t)written < io->bytes)
+		error = -EIO;
+	if (error)
+		mapping_set_error(inode->i_mapping, error);
+	/* The inode lives while its folios are under writeback. */
+	darwinfs_change_ended(inode);
+	for (index = 0; index < io->count; index++)
+		folio_end_writeback(io->folios[index]);
+	kfree(io);
+}
+
+static void darwinfs_write_submit(struct darwinfs_io *io, int handle)
+{
+	darwinfs_change_begin(io->inode);
+	io->call = (struct os_darwinfs_call){
+		.call = { .run = os_darwinfs_call_run,
+			  .done = darwinfs_write_done },
+		.op = OS_DARWINFS_WRITE, .handle = handle, .buffer = io->vector,
+		.length = io->buffers, .offset = io->position,
+	};
+	um_host_call_submit(&io->call.call);
+}
+
+/* Writes a folio while it is locked, when there is no memory for more. */
+static int darwinfs_write_folio_now(struct inode *inode, int handle,
+				    struct folio *folio, size_t count)
+{
+	long written;
+	long error;
+
+	darwinfs_change_begin(inode);
+	written = host_transfer(OS_DARWINFS_WRITE, handle, folio_address(folio),
+				count, folio_pos(folio), &error);
+	darwinfs_change_end(inode);
+	if ((size_t)written < count)
+		return error ? error : -EIO;
+	return 0;
+}
+
+/* Writes dirty folios back in calls of up to DARWINFS_IO_FOLIOS folios that
+ * follow one another in the file; each call's completion ends their
+ * writeback. */
 static int darwinfs_writepages(struct address_space *mapping,
 			       struct writeback_control *wbc)
 {
 	struct inode *inode = mapping->host;
+	int handle = READ_ONCE(DARWINFS_I(inode)->file);
+	struct darwinfs_io *io = NULL;
 	struct folio *folio = NULL;
-	loff_t size = i_size_read(inode);
-	int handle = DARWINFS_I(inode)->file;
 	int error = 0;
 
 	while ((folio = writeback_iter(mapping, wbc, folio, &error))) {
+		loff_t size = i_size_read(inode);
 		loff_t position = folio_pos(folio);
 		size_t count = folio_size(folio);
-		char *buffer;
-		long written = -EBADF;
 
+		/* A folio past the end is one a truncation removes. */
+		if (position >= size) {
+			folio_unlock(folio);
+			continue;
+		}
 		if (count > size - position)
 			count = size - position;
-		buffer = kmap_local_folio(folio, 0);
-		darwinfs_change_begin(inode);
-		if (handle >= 0)
-			written = darwin_uml_hfs_write(handle, buffer, count,
-						       position);
-		darwinfs_change_end(inode);
-		kunmap_local(buffer);
-		folio_unlock(folio);
-		if (written != count) {
-			error = written < 0 ? written : -EIO;
+		if (handle < 0) {
+			error = -EBADF;
 			mapping_set_error(mapping, error);
+			folio_unlock(folio);
+			continue;
 		}
+		if (io && (io->count == DARWINFS_IO_FOLIOS ||
+			   io->position + io->bytes != position)) {
+			darwinfs_write_submit(io, handle);
+			io = NULL;
+		}
+		if (!io)
+			io = darwinfs_io_alloc(inode, position,
+					       GFP_NOFS | __GFP_NOWARN);
+		if (!io) {
+			error = darwinfs_write_folio_now(inode, handle, folio,
+							 count);
+			if (error)
+				mapping_set_error(mapping, error);
+			folio_unlock(folio);
+			continue;
+		}
+		folio_start_writeback(folio);
+		folio_unlock(folio);
+		darwinfs_io_add(io, folio, 0, count);
 	}
+	if (io)
+		darwinfs_write_submit(io, handle);
 	return error;
+}
+
+/* Gives the host the bytes the write holds, and lets their folios go.  After
+ * a failure the write gives nothing more. */
+static void darwinfs_write_flush(struct darwinfs_write *write)
+{
+	struct darwinfs_io *io = &write->io;
+	unsigned int index;
+
+	if (!io->count)
+		return;
+	if (!write->error) {
+		struct os_darwinfs_call call = {
+			.op = OS_DARWINFS_WRITE, .handle = write->handle,
+			.buffer = io->vector, .length = io->buffers,
+			.offset = io->position,
+		};
+		long written = darwinfs_call(&call);
+
+		if (written < 0) {
+			write->error = written;
+			written = 0;
+		} else if ((size_t)written < io->bytes) {
+			write->error = call.error ? call.error : -EIO;
+		}
+		write->done = io->position + written;
+	}
+	for (index = 0; index < io->count; index++)
+		folio_put(io->folios[index]);
+	io->position += io->bytes;
+	io->bytes = 0;
+	io->count = 0;
+	io->buffers = 0;
 }
 
 static int darwinfs_write_begin(const struct kiocb *iocb,
@@ -487,9 +1083,24 @@ static int darwinfs_write_begin(const struct kiocb *iocb,
 				unsigned int length, struct folio **foliop,
 				void **fsdata)
 {
-	*foliop = __filemap_get_folio(mapping, position >> PAGE_SHIFT,
-				      FGP_WRITEBEGIN, mapping_gfp_mask(mapping));
-	return IS_ERR(*foliop) ? PTR_ERR(*foliop) : 0;
+	struct inode *inode = mapping->host;
+	struct darwinfs_write *write = DARWINFS_I(inode)->write;
+	struct folio *folio;
+
+	if (write && write->error)
+		return write->error;
+	folio = __filemap_get_folio(mapping, position >> PAGE_SHIFT,
+				    FGP_WRITEBEGIN, mapping_gfp_mask(mapping));
+	if (IS_ERR(folio))
+		return PTR_ERR(folio);
+	/* Past the end of the file every byte is zero or this write's. */
+	if (!folio_test_uptodate(folio) &&
+	    folio_pos(folio) >= i_size_read(inode)) {
+		folio_zero_range(folio, 0, folio_size(folio));
+		folio_mark_uptodate(folio);
+	}
+	*foliop = folio;
+	return 0;
 }
 
 static int darwinfs_write_end(const struct kiocb *iocb,
@@ -498,36 +1109,120 @@ static int darwinfs_write_end(const struct kiocb *iocb,
 			      struct folio *folio, void *fsdata)
 {
 	struct inode *inode = mapping->host;
+	struct darwinfs_write *write = DARWINFS_I(inode)->write;
 	size_t from = offset_in_folio(folio, position);
-	int handle = DARWINFS_I(inode)->file;
-	long written = -EBADF;
-	char *buffer;
+	long written = copied;
+	long error;
 
-	buffer = kmap_local_folio(folio, from);
-	darwinfs_change_begin(inode);
-	if (handle >= 0)
-		written = darwin_uml_hfs_write(handle, buffer, copied, position);
-	kunmap_local(buffer);
-	if (written > 0) {
-		if (!folio_test_uptodate(folio) && written == folio_size(folio))
-			folio_mark_uptodate(folio);
-		if (position + written > inode->i_size)
-			i_size_write(inode, position + written);
+	if (!copied) {
+		folio_unlock(folio);
+		folio_put(folio);
+		return 0;
 	}
-	darwinfs_change_end(inode);
+	if (!folio_test_uptodate(folio) && from == 0 &&
+	    copied == folio_size(folio))
+		folio_mark_uptodate(folio);
+	if (!write) {
+		/* Not darwinfs_write_iter()'s: the bytes go through now. */
+		written = host_transfer(OS_DARWINFS_WRITE,
+					READ_ONCE(DARWINFS_I(inode)->file),
+					(char *)folio_address(folio) + from,
+					copied, position, &error);
+		if (!written && error)
+			written = error;
+		if (written > 0 && position + written > i_size_read(inode))
+			i_size_write(inode, position + written);
+		folio_unlock(folio);
+		folio_put(folio);
+		return written;
+	}
+	if (position + copied > i_size_read(inode))
+		i_size_write(inode, position + copied);
+	/* The write keeps the folio's reference until the host has its
+	 * bytes. */
+	darwinfs_io_add(&write->io, folio, from, copied);
+	/*
+	 * A reader of a folio that is not up to date reads it from the host,
+	 * over the bytes just copied, once the folio is unlocked: the host has
+	 * them first.
+	 */
+	if (!folio_test_uptodate(folio) ||
+	    write->io.count == DARWINFS_IO_FOLIOS)
+		darwinfs_write_flush(write);
 	folio_unlock(folio);
-	folio_put(folio);
-	return written;
+	return copied;
 }
 
 static const struct address_space_operations darwinfs_aops = {
 	.read_folio = darwinfs_read_folio,
+	.readahead = darwinfs_readahead,
 	.writepages = darwinfs_writepages,
 	.dirty_folio = filemap_dirty_folio,
 	.write_begin = darwinfs_write_begin,
 	.write_end = darwinfs_write_end,
 	.migrate_folio = filemap_migrate_folio,
 };
+
+/*
+ * write(): the bytes go into the page cache and, before write() returns, to
+ * the host, in calls of up to DARWINFS_IO_FOLIOS folios.  What the host
+ * refuses is not the file's: its bytes leave the cache, the size they gave
+ * the file goes back, and write() reports the bytes before them.
+ */
+static ssize_t darwinfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
+{
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	struct darwinfs_write *write;
+	loff_t start;
+	loff_t size;
+	ssize_t result;
+	int handle;
+
+	handle = darwinfs_handle(inode, file->f_path.dentry);
+	if (handle < 0)
+		return handle;
+	write = kzalloc(sizeof(*write), GFP_KERNEL);
+	if (!write)
+		return -ENOMEM;
+	inode_lock(inode);
+	result = generic_write_checks(iocb, from);
+	if (result <= 0)
+		goto out;
+	result = file_modified(file);
+	if (result)
+		goto out;
+	start = iocb->ki_pos;
+	size = i_size_read(inode);
+	write->io.inode = inode;
+	write->io.position = start;
+	write->handle = handle;
+	write->done = start;
+	darwinfs_change_begin(inode);
+	DARWINFS_I(inode)->write = write;
+	result = generic_perform_write(iocb, from);
+	darwinfs_write_flush(write);
+	DARWINFS_I(inode)->write = NULL;
+	if (result > 0 && write->done < start + result) {
+		loff_t kept = max(size, write->done);
+
+		if (i_size_read(inode) > kept)
+			i_size_write(inode, kept);
+		invalidate_inode_pages2_range(inode->i_mapping,
+			write->done >> PAGE_SHIFT,
+			(start + result - 1) >> PAGE_SHIFT);
+		iocb->ki_pos = write->done;
+		result = write->done > start ? write->done - start :
+					       write->error;
+	}
+	darwinfs_change_end(inode);
+out:
+	inode_unlock(inode);
+	kfree(write);
+	if (result > 0)
+		result = generic_write_sync(iocb, result);
+	return result;
+}
 
 static int darwinfs_open(struct inode *inode, struct file *file)
 {
@@ -545,12 +1240,14 @@ static int darwinfs_fsync(struct file *file, loff_t start, loff_t end,
 {
 	struct inode *inode = file_inode(file);
 	int error = file_write_and_wait_range(file, start, end);
+	int handle;
 
 	if (error)
 		return error;
-	if (DARWINFS_I(inode)->file < 0)
+	handle = READ_ONCE(DARWINFS_I(inode)->file);
+	if (handle < 0)
 		return 0;
-	return darwin_uml_hfs_sync(DARWINFS_I(inode)->file);
+	return host_sync(handle);
 }
 
 static long darwinfs_fallocate(struct file *file, int mode, loff_t offset,
@@ -579,7 +1276,7 @@ static long darwinfs_fallocate(struct file *file, int mode, loff_t offset,
 		truncate_pagecache_range(inode, offset, offset + length - 1);
 	if (!error) {
 		darwinfs_change_begin(inode);
-		error = darwin_uml_hfs_allocate(handle, host, offset, length);
+		error = host_allocate(handle, host, offset, length);
 		if (!error && !(mode & FALLOC_FL_KEEP_SIZE) &&
 		    offset + length > i_size_read(inode))
 			i_size_write(inode, offset + length);
@@ -592,7 +1289,7 @@ static long darwinfs_fallocate(struct file *file, int mode, loff_t offset,
 static const struct file_operations darwinfs_file_fops = {
 	.llseek = generic_file_llseek,
 	.read_iter = generic_file_read_iter,
-	.write_iter = generic_file_write_iter,
+	.write_iter = darwinfs_write_iter,
 	.splice_read = filemap_splice_read,
 	.splice_write = iter_file_splice_write,
 	.mmap_prepare = generic_file_mmap_prepare,
@@ -617,8 +1314,7 @@ static int darwinfs_dir_open(struct inode *inode, struct file *file)
 		kfree(directory);
 		return PTR_ERR(path);
 	}
-	directory->handle = darwin_uml_hfs_opendir(DARWINFS_M(inode->i_sb)->share,
-						   path);
+	directory->handle = host_opendir(DARWINFS_M(inode->i_sb)->share, path);
 	darwinfs_put_path(buffer);
 	if (directory->handle < 0) {
 		int error = directory->handle;
@@ -630,6 +1326,8 @@ static int darwinfs_dir_open(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/* A directory handle is a snapshot the host took: reading and closing it
+ * copy and free memory, and no call waits for the host's file system. */
 static int darwinfs_dir_release(struct inode *inode, struct file *file)
 {
 	struct darwinfs_directory *directory = file->private_data;
@@ -655,8 +1353,7 @@ static int darwinfs_readdir(struct file *file, struct dir_context *context)
 
 		if (IS_ERR(path))
 			return PTR_ERR(path);
-		handle = darwin_uml_hfs_opendir(DARWINFS_M(inode->i_sb)->share,
-						path);
+		handle = host_opendir(DARWINFS_M(inode->i_sb)->share, path);
 		darwinfs_put_path(path_buffer);
 		if (handle < 0)
 			return handle;
@@ -713,21 +1410,24 @@ static int darwinfs_set_xattr(struct inode *inode, struct dentry *dentry,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
+	darwinfs_drop_label(inode);
 	darwinfs_change_begin(inode);
 	if (value)
-		error = darwin_uml_hfs_setxattr(DARWINFS_M(inode->i_sb)->share,
+		error = host_setxattr(DARWINFS_M(inode->i_sb)->share,
 			path, name, value, size,
 			(flags & XATTR_CREATE ? DARWIN_UML_HFS_XATTR_CREATE : 0) |
 			(flags & XATTR_REPLACE ? DARWIN_UML_HFS_XATTR_REPLACE : 0));
 	else
-		error = darwin_uml_hfs_removexattr(DARWINFS_M(inode->i_sb)->share,
-						   path, name);
+		error = host_removexattr(DARWINFS_M(inode->i_sb)->share, path,
+					 name);
 	darwinfs_put_path(buffer);
 	if (!error)
 		inode_set_ctime_current(inode);
 	darwinfs_change_end(inode);
 	return error;
 }
+
+static const struct xattr_handler darwinfs_security_xattr;
 
 static int darwinfs_xattr_get(const struct xattr_handler *handler,
 			      struct dentry *dentry, struct inode *inode,
@@ -740,12 +1440,16 @@ static int darwinfs_xattr_get(const struct xattr_handler *handler,
 
 	if (!dentry)
 		return -ECHILD;
+	if (handler == &darwinfs_security_xattr &&
+	    !strcmp(name, XATTR_SELINUX_SUFFIX) &&
+	    darwinfs_take_label(inode, value, size, &result))
+		return result;
 	full = xattr_full_name(handler, name);
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
-	result = darwin_uml_hfs_getxattr(DARWINFS_M(inode->i_sb)->share, path,
-					 full, value, size);
+	result = host_getxattr(DARWINFS_M(inode->i_sb)->share, path, full,
+			       value, size);
 	darwinfs_put_path(buffer);
 	return result;
 }
@@ -805,8 +1509,7 @@ static ssize_t darwinfs_listxattr(struct dentry *dentry, char *list,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
-	length = darwin_uml_hfs_listxattr(DARWINFS_M(inode->i_sb)->share, path,
-					  NULL, 0);
+	length = host_listxattr(DARWINFS_M(inode->i_sb)->share, path, NULL, 0);
 	if (length <= 0) {
 		darwinfs_put_path(buffer);
 		return length;
@@ -816,8 +1519,8 @@ static ssize_t darwinfs_listxattr(struct dentry *dentry, char *list,
 		darwinfs_put_path(buffer);
 		return -ENOMEM;
 	}
-	length = darwin_uml_hfs_listxattr(DARWINFS_M(inode->i_sb)->share, path,
-					  names, length);
+	length = host_listxattr(DARWINFS_M(inode->i_sb)->share, path, names,
+				length);
 	darwinfs_put_path(buffer);
 	for (at = 0; length > 0 && at < length;) {
 		size_t name_length = strnlen(names + at, length - at) + 1;
@@ -841,15 +1544,19 @@ static ssize_t darwinfs_listxattr(struct dentry *dentry, char *list,
 	return length < 0 ? length : total;
 }
 
+/* An ACL as large as this is read in one call. */
+#define DARWINFS_ACL_GUESS 256
+
 static struct posix_acl *darwinfs_get_inode_acl(struct inode *inode, int type,
 						bool rcu)
 {
 	const char *name = posix_acl_xattr_name(type);
+	int share = DARWINFS_M(inode->i_sb)->share;
 	struct posix_acl *acl;
 	struct dentry *dentry;
 	char *buffer;
 	char *path;
-	void *value = NULL;
+	void *value;
 	long size;
 
 	if (rcu)
@@ -862,13 +1569,18 @@ static struct posix_acl *darwinfs_get_inode_acl(struct inode *inode, int type,
 		dput(dentry);
 		return ERR_CAST(path);
 	}
-	size = darwin_uml_hfs_getxattr(DARWINFS_M(inode->i_sb)->share, path,
-				       name, NULL, 0);
-	if (size > 0) {
-		value = kmalloc(size, GFP_KERNEL);
-		size = value ? darwin_uml_hfs_getxattr(
-				DARWINFS_M(inode->i_sb)->share, path, name,
-				value, size) : -ENOMEM;
+	value = kmalloc(DARWINFS_ACL_GUESS, GFP_KERNEL);
+	size = value ? host_getxattr(share, path, name, value,
+				     DARWINFS_ACL_GUESS) : -ENOMEM;
+	if (size == -ERANGE) {
+		kfree(value);
+		value = NULL;
+		size = host_getxattr(share, path, name, NULL, 0);
+		if (size > 0) {
+			value = kmalloc(size, GFP_KERNEL);
+			size = value ? host_getxattr(share, path, name, value,
+						     size) : -ENOMEM;
+		}
 	}
 	darwinfs_put_path(buffer);
 	dput(dentry);
@@ -915,8 +1627,7 @@ static int darwinfs_change(struct dentry *dentry,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
-	error = darwin_uml_hfs_setattr(DARWINFS_M(dentry->d_sb)->share, path,
-				       change);
+	error = host_setattr(DARWINFS_M(dentry->d_sb)->share, path, change);
 	darwinfs_put_path(buffer);
 	return error;
 }
@@ -993,7 +1704,7 @@ static int darwinfs_read_fileattr(struct dentry *dentry, u32 *flags,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
-	size = darwin_uml_hfs_getxattr(DARWINFS_M(dentry->d_sb)->share, path,
+	size = host_getxattr(DARWINFS_M(dentry->d_sb)->share, path,
 			     DARWINFS_FILEATTR, &stored, sizeof(stored));
 	darwinfs_put_path(buffer);
 	if (size == -ENODATA)
@@ -1101,7 +1812,9 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	struct inode *inode = d_inode(dentry);
 	struct darwin_uml_hfs_change change = {};
 	unsigned int valid = attr->ia_valid;
-	int handle = DARWINFS_I(inode)->file;
+	int handle = READ_ONCE(DARWINFS_I(inode)->file);
+	loff_t size = i_size_read(inode);
+	bool shrunk = false;
 	int error;
 
 	error = setattr_prepare(idmap, dentry, attr);
@@ -1125,9 +1838,22 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	darwinfs_change_begin(inode);
 	if (valid & ATTR_SIZE) {
 		if (handle >= 0) {
-			error = darwin_uml_hfs_truncate(handle, attr->ia_size);
-			if (error)
+			/*
+			 * The cache ends at the new size first: the writeback
+			 * of folios past it has ended then, and none starts
+			 * again, so nothing extends the host's file after it
+			 * is cut.
+			 */
+			if (attr->ia_size < size) {
+				truncate_setsize(inode, attr->ia_size);
+				shrunk = true;
+			}
+			error = host_truncate(handle, attr->ia_size);
+			if (error) {
+				if (shrunk)
+					i_size_write(inode, size);
 				goto out;
+			}
 		} else {
 			change.valid |= DARWIN_UML_HFS_CHANGE_SIZE;
 			change.size = attr->ia_size;
@@ -1216,15 +1942,14 @@ static int darwinfs_make(struct inode *dir, struct dentry *dentry,
 		goto out;
 	}
 	darwinfs_change_begin(dir);
-	error = darwin_uml_hfs_create(DARWINFS_M(dir->i_sb)->share, path, mode,
-				      from_kuid(&init_user_ns, uid),
-				      from_kgid(&init_user_ns, gid),
-				      new_encode_dev(rdev), target,
-				      target ? strlen(target) : 0, &a);
+	error = host_create(DARWINFS_M(dir->i_sb)->share, path, mode,
+			    from_kuid(&init_user_ns, uid),
+			    from_kgid(&init_user_ns, gid),
+			    new_encode_dev(rdev), target, &a);
 	darwinfs_put_path(buffer);
 	if (error)
 		goto end;
-	inode = darwinfs_iget(dir->i_sb, &a);
+	inode = darwinfs_iget(dir->i_sb, &a, NULL, 0);
 	if (IS_ERR(inode)) {
 		error = PTR_ERR(inode);
 		goto end;
@@ -1283,6 +2008,8 @@ static struct dentry *darwinfs_lookup(struct inode *dir, struct dentry *dentry,
 {
 	struct darwin_uml_hfs_attributes a;
 	struct inode *inode = NULL;
+	long label_length = 0;
+	char *label = NULL;
 	char *buffer;
 	char *path;
 	int error;
@@ -1292,12 +2019,17 @@ static struct dentry *darwinfs_lookup(struct inode *dir, struct dentry *dentry,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return ERR_CAST(path);
-	error = darwin_uml_hfs_getattr(DARWINFS_M(dir->i_sb)->share, path, &a);
+	/* SELinux reads a new inode's label as the dentry is spliced. */
+	if (security_ismaclabel(XATTR_SELINUX_SUFFIX))
+		label = kmalloc(DARWINFS_LABEL_GUESS, GFP_KERNEL);
+	error = host_lookup(DARWINFS_M(dir->i_sb)->share, path, &a, label,
+			    &label_length);
 	darwinfs_put_path(buffer);
 	if (error == 0)
-		inode = darwinfs_iget(dir->i_sb, &a);
+		inode = darwinfs_iget(dir->i_sb, &a, &label, label_length);
 	else if (error != -ENOENT)
 		inode = ERR_PTR(error);
+	kfree(label);
 	dentry->d_time = jiffies;
 	return d_splice_alias(inode, dentry);
 }
@@ -1326,7 +2058,7 @@ static int darwinfs_d_revalidate(struct inode *dir, const struct qstr *name,
 	inode = d_inode(dentry);
 	if (inode)
 		darwinfs_check_begin(inode, &check);
-	error = darwin_uml_hfs_getattr(m->share, path, &a);
+	error = host_getattr(m->share, path, &a);
 	darwinfs_put_path(buffer);
 	if (!inode) {
 		if (error != -ENOENT)
@@ -1364,7 +2096,7 @@ static int darwinfs_link(struct dentry *existing, struct inode *dir,
 	}
 	darwinfs_change_begin(dir);
 	darwinfs_change_begin(inode);
-	error = darwin_uml_hfs_link(DARWINFS_M(dir->i_sb)->share, from, to);
+	error = host_link(DARWINFS_M(dir->i_sb)->share, from, to);
 	darwinfs_put_path(from_buffer);
 	darwinfs_put_path(to_buffer);
 	if (!error) {
@@ -1392,8 +2124,7 @@ static int darwinfs_remove(struct inode *dir, struct dentry *dentry,
 		return PTR_ERR(path);
 	darwinfs_change_begin(dir);
 	darwinfs_change_begin(inode);
-	error = darwin_uml_hfs_unlink(DARWINFS_M(dir->i_sb)->share, path,
-				      directory);
+	error = host_unlink(DARWINFS_M(dir->i_sb)->share, path, directory);
 	darwinfs_put_path(buffer);
 	if (!error) {
 		if (directory)
@@ -1450,8 +2181,7 @@ static int darwinfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 	for (index = 0; index < ARRAY_SIZE(changed); index++)
 		if (changed[index])
 			darwinfs_change_begin(changed[index]);
-	error = darwin_uml_hfs_rename(DARWINFS_M(old_dir->i_sb)->share, from, to,
-				      host);
+	error = host_rename(DARWINFS_M(old_dir->i_sb)->share, from, to, host);
 	darwinfs_put_path(from_buffer);
 	darwinfs_put_path(to_buffer);
 	if (!error) {
@@ -1534,12 +2264,16 @@ static struct inode *darwinfs_alloc_inode(struct super_block *sb)
 	info->changes = 0;
 	info->checked = 0;
 	info->checked_at = jiffies;
+	info->write = NULL;
 	info->fileattr_known = false;
+	info->label_held = false;
+	info->label = NULL;
 	return &info->vfs;
 }
 
 static void darwinfs_free_inode(struct inode *inode)
 {
+	kfree(DARWINFS_I(inode)->label);
 	kmem_cache_free(darwinfs_inode_cache, DARWINFS_I(inode));
 }
 
@@ -1548,7 +2282,7 @@ static void darwinfs_evict_inode(struct inode *inode)
 	truncate_inode_pages_final(&inode->i_data);
 	clear_inode(inode);
 	if (DARWINFS_I(inode)->file >= 0) {
-		darwin_uml_hfs_close(DARWINFS_I(inode)->file);
+		host_close(DARWINFS_I(inode)->file);
 		DARWINFS_I(inode)->file = -1;
 	}
 }
@@ -1558,7 +2292,7 @@ static int darwinfs_statfs(struct dentry *dentry, struct kstatfs *statfs)
 	struct darwin_uml_hfs_volume volume;
 	int error;
 
-	error = darwin_uml_hfs_statfs(DARWINFS_M(dentry->d_sb)->share, &volume);
+	error = host_statfs(DARWINFS_M(dentry->d_sb)->share, &volume);
 	if (error)
 		return error;
 	statfs->f_type = DARWINFS_MAGIC;
@@ -1603,7 +2337,7 @@ static int darwinfs_fill_super(struct super_block *sb, struct fs_context *fc)
 
 	if (!fc->source)
 		return invalfc(fc, "darwinfs needs the tag of a host directory");
-	m->share = darwin_uml_hfs_mount(fc->source, &flags);
+	m->share = host_mount(fc->source, &flags);
 	if (m->share < 0)
 		return invalfc(fc, "the host shares no directory tagged %s",
 			       fc->source);
@@ -1622,12 +2356,12 @@ static int darwinfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	error = super_setup_bdi(sb);
 	if (error)
 		return error;
-	error = darwin_uml_hfs_getattr(m->share, "", &a);
+	error = host_getattr(m->share, "", &a);
 	if (error)
 		return error;
 	if (!S_ISDIR(a.mode))
 		return -ENOTDIR;
-	root = darwinfs_iget(sb, &a);
+	root = darwinfs_iget(sb, &a, NULL, 0);
 	if (IS_ERR(root))
 		return PTR_ERR(root);
 	sb->s_root = d_make_root(root);
@@ -1725,7 +2459,7 @@ static void darwinfs_kill_sb(struct super_block *sb)
 	kill_anon_super(sb);
 	if (m) {
 		if (m->share >= 0)
-			darwin_uml_hfs_unmount(m->share);
+			host_unmount(m->share);
 		kfree(m);
 	}
 }
