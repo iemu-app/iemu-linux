@@ -62,7 +62,7 @@ struct io_desc {
 /*
  * On Darwin an io_thread_req is the data blk-mq allocates with each request
  * (the tag set's cmd_size) and holds no descriptors: its work item runs the
- * request's segments one at a time.
+ * request's segments one at a time, while other requests' items run theirs.
  */
 struct io_thread_req {
 	struct request *req;
@@ -173,6 +173,10 @@ struct ubd {
 	struct gendisk *disk;
 	struct blk_mq_tag_set tag_set;
 	spinlock_t lock;
+#ifdef UML_HOST_DARWIN
+	/* Held by the work item of a COW disk's request (darwin_ubd_work()). */
+	struct mutex cow_lock;
+#endif
 };
 
 #define DEFAULT_COW { \
@@ -947,6 +951,9 @@ static int ubd_add(int n, char **error_out)
 		goto out_cleanup_tags;
 	}
 
+#ifdef UML_HOST_DARWIN
+	mutex_init(&ubd_dev->cow_lock);
+#endif
 	disk->major = UBD_MAJOR;
 	disk->first_minor = n << UBD_SHIFT;
 	disk->minors = 1 << UBD_SHIFT;
@@ -1179,12 +1186,17 @@ static int __init ubd_driver_init(void)
 
 #ifdef UML_HOST_DARWIN
 	/*
-	 * queue_rq() must return before blk_mq_end_request().  An ordered
-	 * workqueue also preserves the single helper's request ordering without
-	 * creating a second Darwin process.
+	 * queue_rq() must return before blk_mq_end_request(), so a work item
+	 * runs each request.  The items run concurrently, one per CPU at most,
+	 * as a disk with a queue serves its requests: the block layer orders no
+	 * request behind another that has not completed, and a file system
+	 * waits for the completions it depends on.  Each runs on whichever CPU
+	 * is free, ahead of ordinary tasks, as an interrupt handler would, and
+	 * not behind the task that submitted it.
 	 */
-	darwin_ubd_wq = alloc_ordered_workqueue("ubd-darwin",
-						WQ_MEM_RECLAIM);
+	darwin_ubd_wq = alloc_workqueue("ubd-darwin",
+					WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI,
+					num_online_cpus());
 	if (!darwin_ubd_wq)
 		return -ENOMEM;
 	return 0;
@@ -1318,10 +1330,12 @@ static void darwin_ubd_do_segment(struct ubd *dev, struct io_thread_req *io_req,
  * stops the guest.  While the guest runs, hold the unit that failed with
  * ENOSPC (28 on the host, as in Linux) and redo it until the host has room, as
  * a thin-provisioned array queues its writes while its pool is full.  The file
- * system does not see the failure.  The ordered workqueue keeps every later
- * request, on every disk, behind the held one, and whatever needs a held write
- * waits with it: a guest's own power-off or restart ends only when the host
- * has room again.
+ * system does not see the failure.  A held request keeps its work item, and
+ * the other requests run in theirs, each held in turn if the host refuses it,
+ * until every item is holding one and the rest wait for an item.  Whatever
+ * needs a held write waits with it, since the request completes only once the
+ * host has taken the write: a guest's own power-off or restart ends only when
+ * the host has room again.
  *
  * A redo writes the same bytes at the same place, or syncs again, and the host
  * keeps what a write did not refuse.  Three cases are not held.  A discard is a
@@ -1395,6 +1409,13 @@ static void darwin_ubd_work(struct work_struct *work)
 	struct req_iterator iter;
 	struct bio_vec bvec;
 
+	/*
+	 * A COW disk's requests run one at a time: each updates the disk's
+	 * bitmap, in memory and in its file, a word at a time from what it
+	 * found there.  A direct disk's requests share nothing on the host.
+	 */
+	if (!io_req->direct)
+		mutex_lock(&dev->cow_lock);
 	switch (req_op(req)) {
 	case REQ_OP_FLUSH:
 		darwin_ubd_run(dev, io_req, NULL, 0, 0);
@@ -1423,6 +1444,8 @@ static void darwin_ubd_work(struct work_struct *work)
 		}
 	}
 out:
+	if (!io_req->direct)
+		mutex_unlock(&dev->cow_lock);
 	ubd_end_request(io_req);
 }
 
