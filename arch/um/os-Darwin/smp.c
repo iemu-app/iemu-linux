@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 
 #include <errno.h>
-#include <poll.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -47,6 +46,13 @@ static unsigned char ipi_idle_waiting[CONFIG_NR_CPUS];
 static int ipi_wake_pipes[CONFIG_NR_CPUS][2] = {
 	[0 ... CONFIG_NR_CPUS - 1] = { -1, -1 },
 };
+/*
+ * The bytes written to each CPU's wake pipe, each counted once its write has
+ * returned, and the bytes that CPU, the pipe's only reader, has read from it.
+ * See darwin_ipi_idle_drain().
+ */
+static unsigned int ipi_wake_written[CONFIG_NR_CPUS];
+static unsigned int ipi_wake_read[CONFIG_NR_CPUS];
 static pthread_mutex_t futex_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t futex_condition = PTHREAD_COND_INITIALIZER;
 static pthread_t carrier_threads[CONFIG_NR_CPUS];
@@ -419,6 +425,21 @@ void darwin_ipi_idle_end(void)
 }
 
 /*
+ * Write one byte to the wake pipe of `cpu', and count it once it is there, so
+ * that the CPU's drain knows it is owed (see darwin_ipi_idle_drain()).
+ * Returns what write() returns, with its errno.
+ */
+static ssize_t ipi_wake(int cpu)
+{
+	char wake = 1;
+	ssize_t written = write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake));
+
+	if (written == 1)
+		__atomic_fetch_add(&ipi_wake_written[cpu], 1, __ATOMIC_RELEASE);
+	return written;
+}
+
+/*
  * Wake one secondary CPU that is in its idle wait, through the pipe that wait
  * already reads, so that its idle exit can dispatch host descriptor events
  * for a CPU0 that is late (see darwin_irq_dispatch()).  No vector is raised
@@ -429,7 +450,6 @@ void darwin_ipi_idle_end(void)
 int darwin_wake_idle_secondary(void)
 {
 	static unsigned int cursor;
-	char wake = 1;
 	int ncpus = uml_ncpus;
 	int step;
 
@@ -444,8 +464,7 @@ int darwin_wake_idle_secondary(void)
 			continue;
 		cursor = (unsigned int)cpu;
 		/* A full pipe already holds a wake for it. */
-		if (write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake)) == 1 ||
-		    errno == EAGAIN)
+		if (ipi_wake(cpu) == 1 || errno == EAGAIN)
 			return 1;
 	}
 	return 0;
@@ -482,7 +501,6 @@ static int host_call_cpu(int preferred)
 
 void os_send_host_call_ipi(int preferred, int vector)
 {
-	char wake = 1;
 	unsigned int previous;
 	int cpu;
 
@@ -498,7 +516,7 @@ void os_send_host_call_ipi(int preferred, int vector)
 	if (previous == 0 &&
 	    !__atomic_load_n(&guest_executing[cpu], __ATOMIC_ACQUIRE) &&
 	    ipi_wake_pipes[cpu][1] >= 0)
-		(void)write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake));
+		(void)ipi_wake(cpu);
 }
 
 unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence)
@@ -521,7 +539,6 @@ void darwin_ipi_guest_end(void)
 
 void darwin_wake_cpu_threads_for_shutdown(void)
 {
-	char wake = 1;
 	int current = uml_curr_cpu();
 	int cpu;
 
@@ -534,8 +551,7 @@ void darwin_wake_cpu_threads_for_shutdown(void)
 		if (cpu == current)
 			continue;
 		__atomic_fetch_add(&guest_ipi_sequences[cpu], 1, __ATOMIC_RELEASE);
-		if (ipi_wake_pipes[cpu][1] >= 0 &&
-		    write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake)) < 0 &&
+		if (ipi_wake_pipes[cpu][1] >= 0 && ipi_wake(cpu) < 0 &&
 		    errno != EAGAIN)
 			os_warn("Darwin: unable to wake CPU%d for shutdown: %d\n",
 				cpu, errno);
@@ -547,20 +563,22 @@ void darwin_wake_cpu_threads_for_shutdown(void)
 }
 
 /*
- * Take the bytes an idle wait reported in the wake pipe.  This CPU is the
- * pipe's only reader and the wait saw `bytes' of them, so a read returns at
- * once whatever the descriptor's status flags are.  The first read asks for
- * more than was counted, which takes a byte that landed since the wait looked
- * as well and so leaves none behind to end the next wait; the reads that may
- * follow take no more than what is still known to be there.  Unlike
- * darwin_ipi_idle_drain(), which does not know whether anything is there, it
- * needs no poll() before each read.
+ * Take the bytes an idle wait reported in the wake pipe, or a drain found
+ * owed.  This CPU is the pipe's only reader and `bytes' of them are there, so
+ * a read returns at once whatever the descriptor's status flags are.  The
+ * first read asks for more than was counted, which takes a byte that landed
+ * since the wait looked as well and so leaves none behind to end the next
+ * wait; the reads that may follow take no more than what is still known to be
+ * there.  Every byte read is counted, so one a writer has yet to count leaves
+ * the read count ahead of the written one for a moment.
  */
 void darwin_ipi_idle_consume(long bytes)
 {
 	char buffer[64];
 	size_t size = sizeof(buffer);
-	int fd = darwin_ipi_idle_fd();
+	int cpu = uml_curr_cpu();
+	int fd = ipi_wake_pipes[cpu][0];
+	unsigned int taken = 0;
 	int saved_errno = errno;
 
 	if (fd < 0)
@@ -570,31 +588,36 @@ void darwin_ipi_idle_consume(long bytes)
 
 		if (count <= 0)
 			break;
+		taken += (unsigned int)count;
 		bytes -= count;
 		if (bytes > 0 && bytes < (long)sizeof(buffer))
 			size = (size_t)bytes;
 	}
+	if (taken != 0)
+		__atomic_store_n(&ipi_wake_read[cpu], ipi_wake_read[cpu] + taken,
+				 __ATOMIC_RELAXED);
 	errno = saved_errno;
 }
 
+/*
+ * Take the bytes the wake pipe owes: those counted written and not yet read.
+ * A drain usually owes none, for a sender writes a byte only when it makes the
+ * pending mask non-zero for a CPU that is not running guest code, and a local
+ * vector has none, so it costs no host call then.  A byte whose write has not
+ * been counted yet is left like one written after the drain: a later drain
+ * takes it, or it ends the next idle wait at once, whose exit takes it.  The
+ * sender set its vector before it wrote, so whatever the drain takes, the
+ * pending mask the caller reads next holds the vectors behind it.
+ */
 void darwin_ipi_idle_drain(void)
 {
-	char bytes[64];
-	int fd = darwin_ipi_idle_fd();
-	int saved_errno = errno;
-	struct pollfd ready = { .fd = fd, .events = POLLIN };
+	int cpu = uml_curr_cpu();
+	int owed = (int)(__atomic_load_n(&ipi_wake_written[cpu],
+					 __ATOMIC_ACQUIRE) -
+			 __atomic_load_n(&ipi_wake_read[cpu], __ATOMIC_RELAXED));
 
-	if (fd < 0)
-		return;
-	/* Poll before every bounded read, so the drain never waits whatever
-	 * the descriptor's status flags are.
-	 */
-	while (poll(&ready, 1, 0) > 0 && (ready.revents & POLLIN)) {
-		if (read(fd, bytes, sizeof(bytes)) <= 0)
-			break;
-		ready.revents = 0;
-	}
-	errno = saved_errno;
+	if (owed > 0)
+		darwin_ipi_idle_consume(owed);
 }
 
 static void ipi_signal_handler(int signal)
@@ -623,7 +646,6 @@ void os_local_ipi_disable(void)
 int os_send_ipi(int cpu, int vector)
 {
 	unsigned int previous_pending;
-	char wake = 1;
 	int target_in_guest;
 	int pipe_error = 0;
 	int sender;
@@ -650,8 +672,7 @@ int os_send_ipi(int cpu, int vector)
 	 * consume the pending mask directly.
 	 */
 	if (previous_pending == 0 && !target_in_guest &&
-	    ipi_wake_pipes[cpu][1] >= 0 &&
-	    write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake)) < 0 &&
+	    ipi_wake_pipes[cpu][1] >= 0 && ipi_wake(cpu) < 0 &&
 	    errno != EAGAIN)
 		pipe_error = -errno;
 	/* An idle target is waiting on the pipe above.  Avoid a Darwin signal for
