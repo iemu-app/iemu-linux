@@ -108,10 +108,26 @@ static const struct tty_operations ssl_ops = {
  */
 static int ssl_init_done;
 
-static void ssl_console_write(struct console *c, const char *string,
-			      unsigned len)
+static void ssl_console_write_atomic(struct console *c,
+				     struct nbcon_write_context *wctxt)
 {
-	line_console_write(&serial_lines[c->index], string, len);
+	line_console_write_atomic(&serial_lines[c->index], wctxt);
+}
+
+static void ssl_console_write_thread(struct console *c,
+				     struct nbcon_write_context *wctxt)
+{
+	line_console_write_thread(c, &serial_lines[c->index], wctxt);
+}
+
+static void ssl_console_device_lock(struct console *c, unsigned long *flags)
+{
+	line_console_device_lock(&serial_lines[c->index]);
+}
+
+static void ssl_console_device_unlock(struct console *c, unsigned long flags)
+{
+	line_console_device_unlock(&serial_lines[c->index]);
 }
 
 static struct tty_driver *ssl_console_device(struct console *c, int *index)
@@ -130,10 +146,13 @@ static int ssl_console_setup(struct console *co, char *options)
 /* No locking for register_console call - relies on single-threaded initcalls */
 static struct console ssl_cons = {
 	.name		= "ttyS",
-	.write		= ssl_console_write,
+	.write_atomic	= ssl_console_write_atomic,
+	.write_thread	= ssl_console_write_thread,
+	.device_lock	= ssl_console_device_lock,
+	.device_unlock	= ssl_console_device_unlock,
 	.device		= ssl_console_device,
 	.setup		= ssl_console_setup,
-	.flags		= CON_PRINTBUFFER|CON_ANYTIME,
+	.flags		= CON_PRINTBUFFER|CON_ANYTIME|CON_NBCON,
 	.index		= -1,
 };
 

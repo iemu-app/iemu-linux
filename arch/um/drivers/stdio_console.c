@@ -109,10 +109,28 @@ static const struct tty_operations console_ops = {
 	.hangup			= line_hangup,
 };
 
-static void uml_console_write(struct console *console, const char *string,
-			      unsigned len)
+static void uml_console_write_atomic(struct console *console,
+				     struct nbcon_write_context *wctxt)
 {
-	line_console_write(&vts[console->index], string, len);
+	line_console_write_atomic(&vts[console->index], wctxt);
+}
+
+static void uml_console_write_thread(struct console *console,
+				     struct nbcon_write_context *wctxt)
+{
+	line_console_write_thread(console, &vts[console->index], wctxt);
+}
+
+static void uml_console_device_lock(struct console *console,
+				    unsigned long *flags)
+{
+	line_console_device_lock(&vts[console->index]);
+}
+
+static void uml_console_device_unlock(struct console *console,
+				      unsigned long flags)
+{
+	line_console_device_unlock(&vts[console->index]);
 }
 
 static struct tty_driver *uml_console_device(struct console *c, int *index)
@@ -131,10 +149,13 @@ static int uml_console_setup(struct console *co, char *options)
 /* No locking for register_console call - relies on single-threaded initcalls */
 static struct console stdiocons = {
 	.name		= "tty",
-	.write		= uml_console_write,
+	.write_atomic	= uml_console_write_atomic,
+	.write_thread	= uml_console_write_thread,
+	.device_lock	= uml_console_device_lock,
+	.device_unlock	= uml_console_device_unlock,
 	.device		= uml_console_device,
 	.setup		= uml_console_setup,
-	.flags		= CON_PRINTBUFFER|CON_ANYTIME,
+	.flags		= CON_PRINTBUFFER|CON_ANYTIME|CON_NBCON,
 	.index		= -1,
 };
 
