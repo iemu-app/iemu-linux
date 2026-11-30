@@ -348,6 +348,27 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 	um_tlb_mark_sync(mm, addr, addr + length);
 }
 
+#ifdef UML_HOST_DARWIN
+/*
+ * Both callers, ptep_set_access_flags() and a write fault on a PTE that
+ * already grants the write, leave the PTE present on its frame and at most
+ * add its young, dirty and write bits.  The host maps no page that is not
+ * young and writes none that is not dirty, so whatever it holds for the page
+ * is a subset of the PTE at the same bytes.  Leave the page to the replay
+ * before the next return to user mode, which publishes a gain without
+ * stopping the mm's vCPUs; flush_tlb_page() would take the page from the
+ * host at once, which stops every one of them.  A vCPU that touches the page
+ * first finds the access granted at its fault and replays the page itself.
+ */
+static inline void flush_tlb_fix_spurious_fault(struct vm_area_struct *vma,
+						unsigned long address,
+						pte_t *ptep)
+{
+	um_tlb_mark_sync(vma->vm_mm, address, address + PAGE_SIZE);
+}
+#define flush_tlb_fix_spurious_fault flush_tlb_fix_spurious_fault
+#endif
+
 #define __HAVE_ARCH_PTE_SAME
 static inline int pte_same(pte_t pte_a, pte_t pte_b)
 {
