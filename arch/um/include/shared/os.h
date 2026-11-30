@@ -155,6 +155,15 @@ extern int os_sync_file(int fd);
 extern int os_file_size(const char *file, unsigned long long *size_out);
 extern int os_pread_file(int fd, void *buf, int len, unsigned long long offset);
 extern int os_pwrite_file(int fd, const void *buf, int count, unsigned long long offset);
+/* One buffer of a vectored transfer, laid out as the host's struct iovec. */
+struct os_iovec {
+	void *base;
+	unsigned long length;
+};
+extern int os_preadv_file(int fd, const struct os_iovec *vector, int count,
+			  unsigned long long offset);
+extern int os_pwritev_file(int fd, const struct os_iovec *vector, int count,
+			   unsigned long long offset);
 extern int os_file_modtime(const char *file, long long *modtime);
 extern int os_pipe(int *fd, int stream, int close_on_exec);
 extern int os_set_fd_async(int fd);
@@ -420,6 +429,61 @@ extern void um_trace_signals_off(void);
 /* time-travel */
 extern void deliver_time_travel_irqs(void);
 
+/*
+ * host_call.c: a host call that a host worker makes for the kernel, so that
+ * the vCPU of the task that needs it runs other tasks while the call blocks
+ * (asm/host_call.h is the kernel's side).  ->run is host code, which calls
+ * no kernel function; ->done is kernel code, which the completion interrupt
+ * runs.  The workers own ->next from the queue to the interrupt.
+ *
+ * ->state is how the call ends.  A caller that spins sets OS_HOST_CALL_SPIN;
+ * a worker that finishes the call changes it to OS_HOST_CALL_FINISHED and
+ * touches the call no more, or, once the caller has changed it to
+ * OS_HOST_CALL_INTERRUPT, puts the call on the completion list.  The changes
+ * are compare-and-swaps, so exactly one side ends the call.
+ */
+enum {
+	OS_HOST_CALL_INTERRUPT,
+	OS_HOST_CALL_SPIN,
+	OS_HOST_CALL_FINISHED,
+};
+struct os_host_call {
+	struct os_host_call *next;
+	long (*run)(struct os_host_call *call);
+	void (*done)(struct os_host_call *call);
+	void *context;
+	long result;
+	int cpu;
+	int state;
+};
+int os_host_calls_start(int workers, int vector);
+void os_host_calls_stop(void);
+void os_host_calls_drain(void);
+void os_host_call_queue(struct os_host_call *call);
+struct os_host_call *os_host_calls_completed(void);
+
+/* A file call: struct os_host_file_call's run is os_host_file_call_run(). */
+enum os_host_file_op {
+	OS_HOST_FILE_PREAD,
+	OS_HOST_FILE_PWRITE,
+	OS_HOST_FILE_PREADV,
+	OS_HOST_FILE_PWRITEV,
+	OS_HOST_FILE_FSYNC,
+	OS_HOST_FILE_PUNCH,
+	OS_HOST_FILE_ZEROES,
+};
+struct os_host_file_call {
+	struct os_host_call call;
+	enum os_host_file_op op;
+	int fd;
+	/* A buffer for PREAD and PWRITE, a struct os_iovec array otherwise. */
+	void *buffer;
+	/* Bytes, or the vector's entries for PREADV and PWRITEV. */
+	unsigned long length;
+	unsigned long long offset;
+};
+long os_host_file_call_run(struct os_host_call *call);
+
 /* smp.c */
 #if IS_ENABLED(CONFIG_SMP)
 void os_init_smp(void);
@@ -431,6 +495,9 @@ void __attribute__((noreturn)) os_restart_secondary(void *stack,
 #endif
 int os_send_ipi(int cpu, int vector);
 void os_raise_local_ipi(int vector);
+#ifdef UML_HOST_DARWIN
+void os_send_host_call_ipi(int preferred, int vector);
+#endif
 void os_local_ipi_enable(void);
 void os_local_ipi_disable(void);
 #else

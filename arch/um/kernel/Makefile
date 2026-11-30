@@ -30,6 +30,9 @@ obj-$(CONFIG_OF) += dtb.o
 obj-$(CONFIG_EARLY_PRINTK) += early_printk.o
 obj-$(CONFIG_STACKTRACE) += stacktrace.o
 obj-$(CONFIG_SMP) += smp.o
+ifeq ($(UML_HOST_OS),Darwin)
+obj-y += host_call.o
+endif
 
 USER_OBJS := config.o
 

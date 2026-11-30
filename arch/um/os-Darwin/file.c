@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <os.h>
@@ -232,6 +234,29 @@ int os_pwrite_file(int fd, const void *buffer, int length,
 		   unsigned long long offset)
 {
 	ssize_t result = pwrite(fd, buffer, (size_t)length, (off_t)offset);
+	return result < 0 ? -errno : (int)result;
+}
+
+_Static_assert(sizeof(struct os_iovec) == sizeof(struct iovec) &&
+	       offsetof(struct os_iovec, base) ==
+		       offsetof(struct iovec, iov_base) &&
+	       offsetof(struct os_iovec, length) ==
+		       offsetof(struct iovec, iov_len),
+	       "struct os_iovec is the host's struct iovec");
+
+int os_preadv_file(int fd, const struct os_iovec *vector, int count,
+		   unsigned long long offset)
+{
+	ssize_t result = preadv(fd, (const struct iovec *)vector, count,
+				(off_t)offset);
+	return result < 0 ? -errno : (int)result;
+}
+
+int os_pwritev_file(int fd, const struct os_iovec *vector, int count,
+		    unsigned long long offset)
+{
+	ssize_t result = pwritev(fd, (const struct iovec *)vector, count,
+				 (off_t)offset);
 	return result < 0 ? -errno : (int)result;
 }
 
