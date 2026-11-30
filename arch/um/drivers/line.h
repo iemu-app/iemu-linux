@@ -12,6 +12,8 @@
 #include <linux/interrupt.h>
 #include <linux/spinlock.h>
 #include <linux/mutex.h>
+#include <linux/console.h>
+#include <linux/wait.h>
 #include "chan_user.h"
 #include "mconsole_kern.h"
 
@@ -56,6 +58,17 @@ struct line {
 	int sigio;
 	struct delayed_work task;
 	const struct line_driver *driver;
+
+	/* The console's device lock; see line_console_device_lock(). */
+	struct mutex console_mutex;
+	/*
+	 * Woken, and console_wakes advanced under lock, when the write
+	 * interrupt finds the channel taking output again.
+	 */
+	wait_queue_head_t console_wait;
+	unsigned long console_wakes;
+	/* Text printed at once waited for the channel in vain. */
+	bool console_stalled;
 };
 
 extern void line_close(struct tty_struct *tty, struct file * filp);
@@ -69,8 +82,12 @@ extern int line_setup(char **conf, unsigned nlines, char **def,
 extern ssize_t line_write(struct tty_struct *tty, const u8 *buf, size_t len);
 extern unsigned int line_chars_in_buffer(struct tty_struct *tty);
 extern void line_flush_buffer(struct tty_struct *tty);
-extern void line_console_write(struct line *line, const char *string,
-			       unsigned int len);
+extern void line_console_write_thread(struct console *con, struct line *line,
+				      struct nbcon_write_context *wctxt);
+extern void line_console_write_atomic(struct line *line,
+				      struct nbcon_write_context *wctxt);
+extern void line_console_device_lock(struct line *line);
+extern void line_console_device_unlock(struct line *line);
 extern void line_flush_chars(struct tty_struct *tty);
 extern unsigned int line_write_room(struct tty_struct *tty);
 extern void line_throttle(struct tty_struct *tty);

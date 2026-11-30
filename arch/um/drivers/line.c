@@ -3,10 +3,15 @@
  * Copyright (C) 2001 - 2007 Jeff Dike (jdike@{addtoit,linux.intel}.com)
  */
 
+#include <linux/console.h>
+#include <linux/cpumask.h>
 #include <linux/irqreturn.h>
 #include <linux/kd.h>
+#include <linux/kthread.h>
+#include <linux/panic.h>
 #include <linux/sched/signal.h>
 #include <linux/slab.h>
+#include <linux/wait.h>
 
 #include "chan.h"
 #include <irq_kern.h>
@@ -17,11 +22,17 @@
 #define LINE_BUFSIZE 4096
 
 /*
- * How long a console write waits for the output a line has queued to reach
- * the host, and how long the exitcalls wait for it before closing the lines.
+ * How long console text printed at once waits for a host channel that takes
+ * nothing, outside and in a panic, how long the exitcalls wait for the output
+ * a line has queued before closing the lines, how long text printed at once
+ * tries for the line's lock before it writes without it, and the longest a
+ * printer thread sleeps before it looks at a full channel again.
  */
 #define LINE_CONSOLE_DRAIN_MS 1000
+#define LINE_CONSOLE_PANIC_DRAIN_MS 10000
 #define LINE_EXIT_DRAIN_MS 2000
+#define LINE_CONSOLE_LOCK_NS (10 * NSEC_PER_MSEC)
+#define LINE_CONSOLE_RETRY_MS 100
 
 static irqreturn_t line_interrupt(int irq, void *data)
 {
@@ -185,18 +196,196 @@ static void drain_buffer(struct line *line, long long deadline)
 }
 
 /*
- * Console text goes out behind what the line has queued, rather than through
- * the middle of a write the host channel took only part of.
+ * A line's console is an nbcon console.  printk() leaves its records to the
+ * console's printer thread, which writes them with line_console_write_thread()
+ * and sleeps while the host channel is full, so no CPU waits for the host's
+ * reader with its interrupts off.  An emergency or a panic, and printing
+ * before the printer threads start or after they stop, write at once with
+ * line_console_write_atomic().  Either way console text goes out behind what
+ * the line has queued, rather than through the middle of a write the host
+ * channel took only part of.
  */
-void line_console_write(struct line *line, const char *string,
-			unsigned int len)
-{
-	unsigned long flags;
 
-	spin_lock_irqsave(&line->lock, flags);
-	drain_buffer(line, os_nsecs() + LINE_CONSOLE_DRAIN_MS * NSEC_PER_MSEC);
-	console_write_chan(line->chan_out, string, len);
-	spin_unlock_irqrestore(&line->lock, flags);
+/*
+ * Write what the line has queued, then as much of the text as the host
+ * channel takes now, without waiting.  With @queued false, for text printed
+ * at once without line->lock, the queued output is left alone.  Returns the
+ * bytes of text written or a negative error, and sets *@moved when anything
+ * went out.  A line with no open channel takes the whole text.
+ */
+static int line_console_push(struct line *line, bool queued, const char *text,
+			     unsigned int len, bool *moved)
+{
+	struct chan *chan = line->chan_out;
+	int n;
+
+	*moved = false;
+	if (chan == NULL || !chan->opened)
+		return len;
+	if (queued) {
+		u8 *head = line->head;
+		int empty = flush_buffer(line);
+
+		*moved = line->head != head;
+		if (empty == 0)
+			return 0;
+	}
+	n = console_write_chan(chan, text, len);
+	if (n > 0)
+		*moved = true;
+	return n;
+}
+
+/*
+ * Whether the printer thread may go on waiting for a full channel.  It waits
+ * holding the console's device lock and SRCU read lock, with migration
+ * disabled, so it gives up the rest of the text when it is being stopped,
+ * when its CPU is going offline, and when the console is being suspended or
+ * disabled, each of which waits for it.  Another caller, the legacy loop while
+ * a boot console is registered, gives up after LINE_CONSOLE_DRAIN_MS without
+ * progress.
+ */
+static bool line_console_may_wait(struct console *con, bool printer)
+{
+	short flags;
+
+	if (!printer)
+		return true;
+	flags = console_srcu_read_flags(con);
+	return !kthread_should_stop() &&
+	       cpu_active(raw_smp_processor_id()) &&
+	       (flags & CON_ENABLED) && !(flags & CON_SUSPENDED);
+}
+
+void line_console_write_thread(struct console *con, struct line *line,
+			       struct nbcon_write_context *wctxt)
+{
+	bool printer = current == con->kthread;
+	long long deadline = os_nsecs() + LINE_CONSOLE_DRAIN_MS * NSEC_PER_MSEC;
+	long delay = 1;
+	unsigned int done = 0;
+
+	for (;;) {
+		unsigned long flags;
+		unsigned long wakes;
+		unsigned int len;
+		bool moved;
+		int n;
+
+		if (!nbcon_enter_unsafe(wctxt))
+			return;
+		len = wctxt->len;
+		spin_lock_irqsave(&line->lock, flags);
+		wakes = line->console_wakes;
+		n = line_console_push(line, true, wctxt->outbuf + done,
+				      len - done, &moved);
+		if (moved)
+			WRITE_ONCE(line->console_stalled, false);
+		spin_unlock_irqrestore(&line->lock, flags);
+		if (!nbcon_exit_unsafe(wctxt) || n < 0)
+			return;
+		done += n;
+		if (done >= len)
+			return;
+		if (moved) {
+			deadline = os_nsecs() + LINE_CONSOLE_DRAIN_MS *
+				   NSEC_PER_MSEC;
+			delay = 1;
+		}
+		if (!line_console_may_wait(con, printer) ||
+		    (!printer && os_nsecs() >= deadline))
+			return;
+		/*
+		 * The line's write interrupt, which an open tty has, ends the
+		 * sleep when the channel takes output again; the timeout looks
+		 * again on a line without one.
+		 */
+		wait_event_interruptible_timeout(line->console_wait,
+			READ_ONCE(line->console_wakes) != wakes ||
+			!line_console_may_wait(con, printer), delay);
+		delay = min_t(long, delay * 2,
+			      msecs_to_jiffies(LINE_CONSOLE_RETRY_MS));
+	}
+}
+
+/*
+ * Write the text at once: an emergency, a panic, or printing while there is no
+ * printer thread.  This waits for the host channel, with the CPU's interrupts
+ * off, for as long as it takes something within LINE_CONSOLE_DRAIN_MS
+ * (LINE_CONSOLE_PANIC_DRAIN_MS in a panic), and once a wait ran out, not at
+ * all until the channel takes something again, so a reader that is gone
+ * costs one wait rather than one for each record.  The line's lock may be held
+ * by a CPU that a panic stopped, so this tries for it only briefly, and
+ * without it leaves the queued output alone.
+ */
+void line_console_write_atomic(struct line *line,
+			       struct nbcon_write_context *wctxt)
+{
+	long long drain = (panic_in_progress() ? LINE_CONSOLE_PANIC_DRAIN_MS :
+			   LINE_CONSOLE_DRAIN_MS) * NSEC_PER_MSEC;
+	long long deadline;
+	unsigned int done = 0;
+	unsigned long flags;
+	bool locked;
+
+	if (!nbcon_enter_unsafe(wctxt))
+		return;
+	local_irq_save(flags);
+	deadline = os_nsecs() + LINE_CONSOLE_LOCK_NS;
+	while (!(locked = spin_trylock(&line->lock)) && os_nsecs() < deadline)
+		cpu_relax();
+	deadline = os_nsecs() + drain;
+	for (;;) {
+		long long left;
+		bool moved;
+		int n;
+
+		n = line_console_push(line, locked, wctxt->outbuf + done,
+				      wctxt->len - done, &moved);
+		if (n < 0)
+			break;
+		done += n;
+		if (moved) {
+			WRITE_ONCE(line->console_stalled, false);
+			deadline = os_nsecs() + drain;
+		}
+		if (done >= wctxt->len)
+			break;
+		left = deadline - os_nsecs();
+		if (READ_ONCE(line->console_stalled) || left <= 0) {
+			WRITE_ONCE(line->console_stalled, true);
+			break;
+		}
+		/* A higher priority context may take the console over here. */
+		if (!nbcon_exit_unsafe(wctxt))
+			goto out;
+		if (wait_chan_writable(line->chan_out,
+				       (left + NSEC_PER_MSEC - 1) /
+				       NSEC_PER_MSEC) < 0 ||
+		    !nbcon_enter_unsafe(wctxt))
+			goto out;
+	}
+	nbcon_exit_unsafe(wctxt);
+out:
+	if (locked)
+		spin_unlock(&line->lock);
+	local_irq_restore(flags);
+}
+
+/*
+ * The console's device lock: a mutex, since the printer thread sleeps holding
+ * it, and no migration, as nbcon requires of its owner.
+ */
+void line_console_device_lock(struct line *line)
+{
+	mutex_lock(&line->console_mutex);
+	migrate_disable();
+}
+
+void line_console_device_unlock(struct line *line)
+{
+	migrate_enable();
+	mutex_unlock(&line->console_mutex);
 }
 
 void line_flush_buffer(struct tty_struct *tty)
@@ -287,8 +476,10 @@ static irqreturn_t line_write_interrupt(int irq, void *data)
 		line->head = line->buffer;
 		line->tail = line->buffer;
 	}
+	WRITE_ONCE(line->console_wakes, line->console_wakes + 1);
 	spin_unlock(&line->lock);
 
+	wake_up(&line->console_wait);
 	tty_port_tty_wakeup(&line->port);
 
 	return IRQ_HANDLED;
@@ -646,6 +837,8 @@ int register_lines(struct line_driver *line_driver,
 		tty_port_init(&lines[i].port);
 		lines[i].port.ops = &line_port_ops;
 		spin_lock_init(&lines[i].lock);
+		mutex_init(&lines[i].console_mutex);
+		init_waitqueue_head(&lines[i].console_wait);
 		lines[i].driver = line_driver;
 		INIT_LIST_HEAD(&lines[i].chan_list);
 	}

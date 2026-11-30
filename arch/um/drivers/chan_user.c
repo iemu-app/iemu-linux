@@ -139,10 +139,13 @@ int generic_console_write(int fd, const char *buf, int n)
 		 * "Carriage Return", not only as "New Line". Otherwise, the new
 		 * line won't start at the first column.
 		 * Preserve unread input: console output may share its host tty
-		 * with the input channel. Only the output mode changes here.
+		 * with the input channel. Only the output mode changes here,
+		 * and at once: a terminal processes output as it is written,
+		 * so waiting for what it holds to drain would only wait for its
+		 * reader, as the console never may.
 		 */
 		new.c_oflag |= OPOST;
-		CATCH_EINTR(err = tcsetattr(fd, TCSADRAIN, &new));
+		CATCH_EINTR(err = tcsetattr(fd, TCSANOW, &new));
 		if (err)
 			goto error;
 	}
@@ -152,7 +155,7 @@ int generic_console_write(int fd, const char *buf, int n)
 	 * EINTR, except for debug.
 	 */
 	if (isatty(fd)) {
-		CATCH_EINTR(tcsetattr(fd, TCSADRAIN, &save));
+		CATCH_EINTR(tcsetattr(fd, TCSANOW, &save));
 		uml_thread_sigmask(SIG_SETMASK, &old, NULL);
 	}
 
