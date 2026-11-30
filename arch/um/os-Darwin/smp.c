@@ -451,6 +451,56 @@ int darwin_wake_idle_secondary(void)
 	return 0;
 }
 
+/*
+ * Raise `vector' for a host worker's finished call (host_call.c).  The
+ * worker is no carrier and has no hazard slot, so it never signals: it picks
+ * a CPU that reaches the vector without one.  That is `preferred' (the CPU the
+ * call was queued on) or another CPU in its idle wait, which wakes on its
+ * pipe, else one that runs translated guest code, which leaves at its next
+ * block, else `preferred', whose kernel code takes the vector at its next
+ * interrupt boundary.  The vector's handler takes every finished call, so a
+ * CPU that finds none left has lost nothing.
+ */
+static int host_call_cpu(int preferred)
+{
+	int ncpus = uml_ncpus;
+	int cpu = preferred >= 0 && preferred < ncpus ? preferred : 0;
+	int guest = -1;
+	int step;
+
+	for (step = 0; step < ncpus; step++) {
+		int other = (cpu + step) % ncpus;
+
+		if (__atomic_load_n(&ipi_idle_waiting[other], __ATOMIC_ACQUIRE))
+			return other;
+		if (guest < 0 &&
+		    __atomic_load_n(&guest_executing[other], __ATOMIC_ACQUIRE))
+			guest = other;
+	}
+	return guest >= 0 ? guest : cpu;
+}
+
+void os_send_host_call_ipi(int preferred, int vector)
+{
+	char wake = 1;
+	unsigned int previous;
+	int cpu;
+
+	if (vector < 0 || vector >= 32)
+		return;
+	cpu = host_call_cpu(preferred);
+	__atomic_fetch_add(&guest_ipi_sequences[cpu], 1, __ATOMIC_RELEASE);
+	previous = __atomic_fetch_or(&pending_ipis[cpu], 1U << vector,
+				     __ATOMIC_RELEASE);
+	/* As os_send_ipi(): a pipe byte for every transition to pending, unless
+	 * the CPU runs guest code, which polls the sequence instead.
+	 */
+	if (previous == 0 &&
+	    !__atomic_load_n(&guest_executing[cpu], __ATOMIC_ACQUIRE) &&
+	    ipi_wake_pipes[cpu][1] >= 0)
+		(void)write(ipi_wake_pipes[cpu][1], &wake, sizeof(wake));
+}
+
 unsigned int darwin_ipi_guest_snapshot(const unsigned int **sequence)
 {
 	int cpu = uml_curr_cpu();

@@ -23,17 +23,12 @@
 #include <linux/smp-internal.h>
 #include <init.h>
 #include <kern.h>
+#ifdef UML_HOST_DARWIN
+#include <asm/host_call.h>
+#endif
 #include <os.h>
 #include <skas.h>
 #include <smp.h>
-
-enum {
-	UML_IPI_RES = 0,
-	UML_IPI_CALL_SINGLE,
-	UML_IPI_CALL,
-	UML_IPI_STOP,
-	UML_IPI_IRQ_WORK,
-};
 
 #ifdef CONFIG_IRQ_WORK
 /*
@@ -118,6 +113,12 @@ static void ipi_handler(int vector, struct uml_pt_regs *regs)
 	case UML_IPI_IRQ_WORK:
 		irq_work_run();
 		break;
+
+#ifdef UML_HOST_DARWIN
+	case UML_IPI_HOST_CALL:
+		um_host_call_interrupt();
+		break;
+#endif
 
 	default:
 		pr_err("CPU#%d received unknown IPI (vector=%d)!\n", cpu, vector);
