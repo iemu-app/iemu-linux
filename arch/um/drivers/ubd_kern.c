@@ -1191,12 +1191,14 @@ static int __init ubd_driver_init(void)
 #ifdef UML_HOST_DARWIN
 	/*
 	 * queue_rq() must return before blk_mq_end_request(), so a work item
-	 * runs each request.  The items run concurrently, one per CPU at most,
-	 * as a disk with a queue serves its requests: the block layer orders no
-	 * request behind another that has not completed, and a file system
-	 * waits for the completions it depends on.  Each runs on whichever CPU
-	 * is free, ahead of ordinary tasks, as an interrupt handler would, and
-	 * not behind the task that submitted it.
+	 * runs each request.  The items run concurrently, as a disk with a
+	 * queue serves its requests: the block layer orders no request behind
+	 * another that has not completed, and a file system waits for the
+	 * completions it depends on.  Each runs on whichever CPU is free, ahead
+	 * of ordinary tasks, as an interrupt handler would, and not behind the
+	 * task that submitted it, and it sleeps while a host worker makes its
+	 * host calls.  One item per CPU at most leaves host workers to their
+	 * other callers.
 	 */
 	darwin_ubd_wq = alloc_workqueue("ubd-darwin",
 					WQ_UNBOUND | WQ_MEM_RECLAIM | WQ_HIGHPRI,
@@ -1812,14 +1814,31 @@ static int map_error(int error_code)
  *
  * Do not add printks, locks, kernel memory operations, etc - it
  * will result in unpredictable behaviour and/or crashes.
+ *
+ * On Darwin they are kernel code instead, which a request's work item runs,
+ * and each host call they make is made by a host worker while the item
+ * sleeps (asm/host_call.h).
  */
+#ifdef UML_HOST_DARWIN
+#define ubd_os_pread um_host_pread
+#define ubd_os_pwrite um_host_pwrite
+#define ubd_os_sync um_host_fsync
+#define ubd_os_punch um_host_falloc_punch
+#define ubd_os_zeroes um_host_falloc_zeroes
+#else
+#define ubd_os_pread os_pread_file
+#define ubd_os_pwrite os_pwrite_file
+#define ubd_os_sync os_sync_file
+#define ubd_os_punch os_falloc_punch
+#define ubd_os_zeroes os_falloc_zeroes
+#endif
 
 static int ubd_pread_full(int fd, void *buffer, int length, __u64 offset)
 {
 	int completed = 0;
 
 	while (completed < length) {
-		int count = os_pread_file(fd, (char *)buffer + completed,
+		int count = ubd_os_pread(fd, (char *)buffer + completed,
 					 length - completed, offset + completed);
 
 		if (count == -EINTR)
@@ -1842,7 +1861,7 @@ static int ubd_pwrite_full(int fd, const void *buffer, int length,
 	int completed = 0;
 
 	while (completed < length) {
-		int count = os_pwrite_file(fd, (const char *)buffer + completed,
+		int count = ubd_os_pwrite(fd, (const char *)buffer + completed,
 					  length - completed, offset + completed);
 
 		if (count == -EINTR)
@@ -1882,13 +1901,13 @@ static void do_io(struct io_thread_req *req, struct io_desc *desc)
 
 	if (req_op(req->req) == REQ_OP_FLUSH) {
 		/* fds[0] is always either the rw image or our cow file */
-		req->error = map_error(-os_sync_file(req->fds[0]));
+		req->error = map_error(-ubd_os_sync(req->fds[0]));
 		return;
 	}
 
 	/* A direct discard has no COW sector mask and is one host operation. */
 	if (req_op(req->req) == REQ_OP_DISCARD && req->direct) {
-		n = os_falloc_punch(req->fds[0], req->offset, desc->length);
+		n = ubd_os_punch(req->fds[0], req->offset, desc->length);
 		if (n)
 			req->error = map_error(-n);
 		else
@@ -1927,14 +1946,14 @@ static void do_io(struct io_thread_req *req, struct io_desc *desc)
 			}
 			break;
 		case REQ_OP_DISCARD:
-			n = os_falloc_punch(req->fds[bit], off, len);
+			n = ubd_os_punch(req->fds[bit], off, len);
 			if (n) {
 				req->error = map_error(-n);
 				return;
 			}
 			break;
 		case REQ_OP_WRITE_ZEROES:
-			n = os_falloc_zeroes(req->fds[bit], off, len);
+			n = ubd_os_zeroes(req->fds[bit], off, len);
 			if (n) {
 				req->error = map_error(-n);
 				return;
