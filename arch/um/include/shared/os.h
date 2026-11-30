@@ -490,6 +490,68 @@ struct os_host_file_call {
 };
 long os_host_file_call_run(struct os_host_call *call);
 
+/*
+ * A call of darwinfs (drivers/darwin_fs_kern.c) to the bridge's host
+ * directories: struct os_darwinfs_call's run is os_darwinfs_call_run()
+ * (os-Darwin/darwinfs.c), which makes one darwin_uml_hfs_* call, for READ
+ * and WRITE one per buffer of a vector, and for LOOKUP a GETATTR and then,
+ * for a file that is there and a buffer, a GETXATTR of `other`.  Results are
+ * the bridge's: a count or a negated Linux errno.
+ */
+enum os_darwinfs_op {
+	OS_DARWINFS_MOUNT,
+	OS_DARWINFS_UNMOUNT,
+	OS_DARWINFS_STATFS,
+	OS_DARWINFS_GETATTR,
+	OS_DARWINFS_LOOKUP,
+	OS_DARWINFS_CREATE,
+	OS_DARWINFS_SETATTR,
+	OS_DARWINFS_UNLINK,
+	OS_DARWINFS_LINK,
+	OS_DARWINFS_RENAME,
+	OS_DARWINFS_OPEN,
+	OS_DARWINFS_CLOSE,
+	OS_DARWINFS_READ,
+	OS_DARWINFS_WRITE,
+	OS_DARWINFS_TRUNCATE,
+	OS_DARWINFS_SYNC,
+	OS_DARWINFS_ALLOCATE,
+	OS_DARWINFS_OPENDIR,
+	OS_DARWINFS_GETXATTR,
+	OS_DARWINFS_SETXATTR,
+	OS_DARWINFS_LISTXATTR,
+	OS_DARWINFS_REMOVEXATTR,
+};
+struct os_darwinfs_call {
+	struct os_host_call call;
+	enum os_darwinfs_op op;
+	/* The share, the file or the directory. */
+	int handle;
+	/* A path beneath the share; a second path (LINK, RENAME) or an
+	 * extended attribute's name; the share's tag (MOUNT). */
+	const char *path;
+	const char *other;
+	/* An extended attribute's value or list, a symbolic link's target
+	 * (CREATE), or a struct os_iovec array (READ, WRITE). */
+	void *buffer;
+	/* The buffer's bytes, or the vector's entries. */
+	unsigned long length;
+	/* The file position (READ, WRITE, ALLOCATE) or size (TRUNCATE). */
+	unsigned long long offset;
+	/* The attributes, change or volume the call reads or fills. */
+	void *record;
+	/* The call's flags (MOUNT's in and out), or UNLINK's directory. */
+	unsigned int flags;
+	unsigned int mode;
+	unsigned int uid;
+	unsigned int gid;
+	unsigned int rdev;
+	/* READ and WRITE: the bytes moved are the result, and this the error
+	 * that stopped them early, or 0.  LOOKUP: GETXATTR's result. */
+	long error;
+};
+long os_darwinfs_call_run(struct os_host_call *call);
+
 /* smp.c */
 #if IS_ENABLED(CONFIG_SMP)
 void os_init_smp(void);
