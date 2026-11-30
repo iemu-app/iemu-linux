@@ -260,6 +260,54 @@ int os_pwritev_file(int fd, const struct os_iovec *vector, int count,
 	return result < 0 ? -errno : (int)result;
 }
 
+/*
+ * A read-only mapping of a file that no one touches, which tells whether the
+ * host caches a range of it (os_file_range_resident()), or NULL.
+ */
+void *os_map_file_residency(int fd, unsigned long long size)
+{
+	void *map;
+
+	if (size == 0 || size > SIZE_MAX)
+		return NULL;
+	map = mmap(NULL, (size_t)size, PROT_READ, MAP_SHARED, fd, 0);
+	return map == MAP_FAILED ? NULL : map;
+}
+
+void os_unmap_file_residency(void *map, unsigned long long size)
+{
+	if (map != NULL)
+		munmap(map, (size_t)size);
+}
+
+/*
+ * Whether every host page of a file's range is in the host's cache, so that a
+ * read of it copies and never waits for storage.  A range of more than 64
+ * host pages, or one the host cannot say about, is not.
+ */
+int os_file_range_resident(const void *map, unsigned long long size,
+			   unsigned long long offset, unsigned long length)
+{
+	unsigned long page = (unsigned long)getpagesize();
+	unsigned long long first = offset & ~(unsigned long long)(page - 1);
+	unsigned long long end = offset + length;
+	char pages[64];
+	size_t count;
+	size_t index;
+
+	if (map == NULL || length == 0 || end > size || end < offset)
+		return 0;
+	count = (size_t)((end - first + page - 1) / page);
+	if (count > sizeof(pages))
+		return 0;
+	if (mincore((caddr_t)map + first, (size_t)(end - first), pages) != 0)
+		return 0;
+	for (index = 0; index < count; index++)
+		if (!(pages[index] & MINCORE_INCORE))
+			return 0;
+	return 1;
+}
+
 int os_sync_file(int fd)
 {
 	return fsync(fd) < 0 ? -errno : 0;

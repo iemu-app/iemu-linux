@@ -180,6 +180,8 @@ struct ubd {
 #ifdef UML_HOST_DARWIN
 	/* Held by the work item of a COW disk's request (darwin_ubd_work()). */
 	struct mutex cow_lock;
+	/* A read-only direct disk's residency map (darwin_ubd_preadv()). */
+	void *residency;
 #endif
 };
 
@@ -769,6 +771,10 @@ static int create_cow_file(char *cow_file, char *backing_file,
 
 static void ubd_close_dev(struct ubd *ubd_dev)
 {
+#ifdef UML_HOST_DARWIN
+	os_unmap_file_residency(ubd_dev->residency, ubd_dev->size);
+	ubd_dev->residency = NULL;
+#endif
 	os_close_file(ubd_dev->fd);
 	if(ubd_dev->cow.file == NULL)
 		return;
@@ -934,6 +940,11 @@ static int ubd_add(int n, char **error_out)
 		goto out;
 	}
 
+#ifdef UML_HOST_DARWIN
+	if (!ubd_dev->cow.file && !ubd_dev->openflags.w)
+		ubd_dev->residency = os_map_file_residency(ubd_dev->fd,
+							   ubd_dev->size);
+#endif
 	ubd_dev->size = ROUND_BLOCK(ubd_dev->size);
 
 	ubd_dev->tag_set.ops = &ubd_mq_ops;
@@ -1405,11 +1416,24 @@ static void darwin_ubd_run(struct ubd *dev, struct io_thread_req *io_req,
 			jiffies_to_msecs(jiffies - since));
 }
 
-/* A host worker reads or writes a direct disk while the work item sleeps. */
+/*
+ * A host worker reads or writes a direct disk while the work item sleeps.  A
+ * read of a read-only disk whose pages the host caches is a copy, which the
+ * item makes itself: it waits for no storage, and is over before a worker
+ * would have woken.
+ */
 static long darwin_ubd_preadv(struct io_thread_req *io_req,
 			      const struct os_iovec *vector, int count,
 			      u64 offset)
 {
+	struct ubd *dev = io_req->req->q->queuedata;
+	unsigned long length = 0;
+	int i;
+
+	for (i = 0; i < count; i++)
+		length += vector[i].length;
+	if (os_file_range_resident(dev->residency, dev->size, offset, length))
+		return os_preadv_file(io_req->fds[0], vector, count, offset);
 	return um_host_preadv(io_req->fds[0], vector, count, offset);
 }
 

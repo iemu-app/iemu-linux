@@ -164,6 +164,12 @@ extern int os_preadv_file(int fd, const struct os_iovec *vector, int count,
 			  unsigned long long offset);
 extern int os_pwritev_file(int fd, const struct os_iovec *vector, int count,
 			   unsigned long long offset);
+#ifdef UML_HOST_DARWIN
+void *os_map_file_residency(int fd, unsigned long long size);
+void os_unmap_file_residency(void *map, unsigned long long size);
+int os_file_range_resident(const void *map, unsigned long long size,
+			   unsigned long long offset, unsigned long length);
+#endif
 extern int os_file_modtime(const char *file, long long *modtime);
 extern int os_pipe(int *fd, int stream, int close_on_exec);
 extern int os_set_fd_async(int fd);
