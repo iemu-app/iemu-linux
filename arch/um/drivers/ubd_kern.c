@@ -44,6 +44,9 @@
 #include "ubd.h"
 #include <os.h>
 #include "cow.h"
+#ifdef UML_HOST_DARWIN
+#include <asm/host_call.h>
+#endif
 
 /* Max data request size is determined by the sector mask - 32K. */
 #define UBD_MAX_REQUEST (8 * sizeof(long))
@@ -62,7 +65,7 @@ struct io_desc {
 /*
  * On Darwin an io_thread_req is the data blk-mq allocates with each request
  * (the tag set's cmd_size) and holds no descriptors: its work item runs the
- * request's segments one at a time, while other requests' items run theirs.
+ * request's segments, while other requests' items run theirs.
  */
 struct io_thread_req {
 	struct request *req;
@@ -82,6 +85,7 @@ struct io_thread_req {
 };
 
 static void do_io(struct io_thread_req *req, struct io_desc *desc);
+static int map_error(int error_code);
 
 
 static struct io_thread_req * (*irq_req_buffer)[];
@@ -1399,6 +1403,149 @@ static void darwin_ubd_run(struct ubd *dev, struct io_thread_req *io_req,
 			jiffies_to_msecs(jiffies - since));
 }
 
+/* A host worker reads or writes a direct disk while the work item sleeps. */
+static long darwin_ubd_preadv(struct io_thread_req *io_req,
+			      const struct os_iovec *vector, int count,
+			      u64 offset)
+{
+	return um_host_preadv(io_req->fds[0], vector, count, offset);
+}
+
+static long darwin_ubd_pwritev(struct io_thread_req *io_req,
+			       const struct os_iovec *vector, int count,
+			       u64 offset)
+{
+	return um_host_pwritev(io_req->fds[0], vector, count, offset);
+}
+
+/* The most buffers one host call of a direct disk's request names. */
+#define DARWIN_UBD_VECTOR 16
+
+/* Buffers of a direct disk's request that follow one another on the disk. */
+struct darwin_ubd_vector {
+	struct os_iovec iov[DARWIN_UBD_VECTOR];
+	int count;
+	unsigned long length;
+	u64 offset;
+};
+
+/*
+ * Read or write a vector with one host call, or more when the host transfers
+ * less.  A read past the end of the file reads zeroes, as ubd_pread_full()
+ * does.  Returns 0 or a negated host errno.
+ */
+static int darwin_ubd_vector_transfer(struct io_thread_req *io_req,
+				      const struct darwin_ubd_vector *vector)
+{
+	bool read = req_op(io_req->req) == REQ_OP_READ;
+	struct os_iovec iov[DARWIN_UBD_VECTOR];
+	struct os_iovec *next = iov;
+	int count = vector->count;
+	u64 offset = vector->offset;
+
+	memcpy(iov, vector->iov, count * sizeof(iov[0]));
+	while (count) {
+		long n = read ?
+			darwin_ubd_preadv(io_req, next, count, offset) :
+			darwin_ubd_pwritev(io_req, next, count, offset);
+
+		if (n == -EINTR)
+			continue;
+		if (n < 0)
+			return (int)n;
+		if (n == 0) {
+			if (!read)
+				return -EIO;
+			for (; count; next++, count--)
+				memset(next->base, 0, next->length);
+			return 0;
+		}
+		offset += n;
+		while (count && (unsigned long)n >= next->length) {
+			n -= next->length;
+			next++;
+			count--;
+		}
+		if (count) {
+			next->base = (char *)next->base + n;
+			next->length -= n;
+		}
+	}
+	return 0;
+}
+
+/*
+ * Run a vector of a direct disk's request.  A write that the host refuses for
+ * want of space is redone a buffer at a time, each held as darwin_ubd_run()
+ * holds a unit: the buffers before the refused one are written again with the
+ * same bytes.  Returns false once the request has failed.
+ */
+static bool darwin_ubd_vector_run(struct ubd *dev, struct io_thread_req *io_req,
+				  const struct darwin_ubd_vector *vector)
+{
+	int error = darwin_ubd_vector_transfer(io_req, vector);
+	u64 offset = vector->offset;
+	int i;
+
+	if (!error)
+		return true;
+	io_req->error = map_error(-error);
+	if (io_req->error != BLK_STS_NOSPC ||
+	    req_op(io_req->req) != REQ_OP_WRITE)
+		return false;
+	for (i = 0; i < vector->count; i++) {
+		io_req->offset = offset;
+		darwin_ubd_run(dev, io_req, vector->iov[i].base,
+			       vector->iov[i].length, offset);
+		if (io_req->error)
+			return false;
+		offset += vector->iov[i].length;
+	}
+	return true;
+}
+
+/*
+ * Read or write a direct disk's request with a host call per
+ * DARWIN_UBD_VECTOR buffers, a buffer being a run of the request's pages that
+ * follow one another in the kernel's map, rather than one per page.
+ */
+static void darwin_ubd_vectors(struct ubd *dev, struct io_thread_req *io_req)
+{
+	struct request *req = io_req->req;
+	struct darwin_ubd_vector vector = { .offset = io_req->offset };
+	struct req_iterator iter;
+	struct bio_vec bvec;
+
+	rq_for_each_bvec(bvec, req, iter) {
+		char *buffer = bvec_virt(&bvec);
+		struct os_iovec *last = vector.count ?
+			&vector.iov[vector.count - 1] : NULL;
+
+		if (last && (char *)last->base + last->length == buffer) {
+			last->length += bvec.bv_len;
+		} else {
+			if (vector.count == DARWIN_UBD_VECTOR) {
+				if (!darwin_ubd_vector_run(dev, io_req, &vector))
+					return;
+				vector.offset += vector.length;
+				vector.length = 0;
+				vector.count = 0;
+			}
+			vector.iov[vector.count++] = (struct os_iovec) {
+				.base = buffer,
+				.length = bvec.bv_len,
+			};
+		}
+		vector.length += bvec.bv_len;
+	}
+	if (vector.count && !darwin_ubd_vector_run(dev, io_req, &vector))
+		return;
+	/* As darwin_ubd_work() ends the pages of a COW disk's read. */
+	if (req_op(req) == REQ_OP_READ)
+		rq_for_each_segment(bvec, req, iter)
+			flush_dcache_page(bvec.bv_page);
+}
+
 static void darwin_ubd_work(struct work_struct *work)
 {
 	struct io_thread_req *io_req =
@@ -1426,6 +1573,10 @@ static void darwin_ubd_work(struct work_struct *work)
 			       byte_offset);
 		break;
 	default:
+		if (io_req->direct) {
+			darwin_ubd_vectors(dev, io_req);
+			break;
+		}
 		rq_for_each_segment(bvec, req, iter) {
 			darwin_ubd_run(dev, io_req, bvec_virt(&bvec),
 				       bvec.bv_len, byte_offset);
