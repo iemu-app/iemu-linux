@@ -21,6 +21,14 @@
  * Data goes through the page cache: write() writes through to the host, and
  * mapped pages are written back.  An inode keeps one host handle from its
  * first open until it is evicted, so it outlives renames and an unlink.
+ *
+ * An inode's attributes are the host's as of the last time the guest asked,
+ * with the guest's own changes since.  A change of the guest's makes the
+ * host's times, size and blocks differ from the inode's, since the host keeps
+ * its own clock and allocation, so the next getattr after it asks the host
+ * again.  The guest asks nothing else of a share only it changes; on a share
+ * the host also changes (revalidate=MS), names and attributes older than MS
+ * are asked again, and opening a file always asks.
  */
 
 #include <linux/dcache.h>
@@ -64,9 +72,9 @@ struct darwinfs_mount {
 	kgid_t gid;
 	umode_t file_mode;
 	umode_t dir_mode;
-	/* How long a name and a file's data are trusted, in jiffies, on a
-	 * share the host also changes (revalidate=MS); 0 trusts them until
-	 * the guest itself changes them. */
+	/* How long a name and an inode's attributes are trusted, in jiffies,
+	 * on a share the host also changes (revalidate=MS); 0 trusts them
+	 * until the guest itself changes them. */
 	unsigned long revalidate;
 	/* Names that are not UTF-8, which APFS refuses, are kept under escaped
 	 * host names (escape_names), for a share only the guest changes; a
@@ -85,6 +93,18 @@ struct darwinfs_inode {
 	 * belong to, on a share the host also changes. */
 	struct timespec64 data_mtime;
 	loff_t data_size;
+	/* The guest's changes to the host's file under way; those begun, and
+	 * as many as had begun when the host's attributes were last taken, at
+	 * checked_at (darwinfs_check_end()).  changes and checked are under
+	 * i_lock. */
+	atomic_t changing;
+	unsigned int changes;
+	unsigned int checked;
+	unsigned long checked_at;
+	/* DARWINFS_FILEATTR once read, under i_lock. */
+	bool fileattr_known;
+	u32 fileattr_flags;
+	u32 fileattr_project;
 };
 
 struct darwinfs_directory {
@@ -134,6 +154,68 @@ static void darwinfs_put_path(char *buffer)
 {
 	if (buffer)
 		__putname(buffer);
+}
+
+/* Attributes */
+
+/*
+ * The guest begins to change the host's file of `inode`, its data, its
+ * metadata or, for a directory, its names.  Until the change ends no
+ * attributes the host reports replace the inode's, and after it the host's
+ * times, size and blocks may differ from what the inode holds, so the next
+ * getattr asks the host again.
+ */
+static void darwinfs_change_begin(struct inode *inode)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+
+	spin_lock(&inode->i_lock);
+	atomic_inc(&info->changing);
+	info->changes++;
+	spin_unlock(&inode->i_lock);
+}
+
+/* The change has ended, and the inode holds what it made of it. */
+static void darwinfs_change_end(struct inode *inode)
+{
+	spin_lock(&inode->i_lock);
+	atomic_dec(&DARWINFS_I(inode)->changing);
+	spin_unlock(&inode->i_lock);
+}
+
+/* What darwinfs_check_end() needs to know that the host's attributes are not
+ * older than a change of the guest's. */
+struct darwinfs_check {
+	unsigned int changes;
+	bool quiet;
+};
+
+static void darwinfs_check_begin(struct inode *inode,
+				 struct darwinfs_check *check)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+
+	spin_lock(&inode->i_lock);
+	check->changes = info->changes;
+	check->quiet = !atomic_read(&info->changing);
+	spin_unlock(&inode->i_lock);
+}
+
+/* Whether the attributes need asking for again before getattr reports them:
+ * a change of the guest's has ended since they were taken, or, on a share
+ * the host also changes, they are older than the share's interval.  While a
+ * change is under way the inode's own attributes are the answer. */
+static bool darwinfs_attributes_stale(struct inode *inode)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+	unsigned long interval = DARWINFS_M(inode->i_sb)->revalidate;
+
+	if (atomic_read(&info->changing))
+		return false;
+	if (READ_ONCE(info->changes) != READ_ONCE(info->checked))
+		return true;
+	return interval &&
+	       time_after(jiffies, READ_ONCE(info->checked_at) + interval);
 }
 
 static void darwinfs_update(struct inode *inode,
@@ -215,6 +297,9 @@ static int darwinfs_set(struct inode *inode, void *data)
 	return 0;
 }
 
+/* The inode of the host file `a` describes.  A new inode takes the
+ * attributes; one the guest already has keeps its own, which getattr checks
+ * when they are stale. */
 static struct inode *darwinfs_iget(struct super_block *sb,
 				   struct darwin_uml_hfs_attributes *a)
 {
@@ -223,9 +308,11 @@ static struct inode *darwinfs_iget(struct super_block *sb,
 	inode = iget5_locked(sb, a->inode, darwinfs_test, darwinfs_set, a);
 	if (!inode)
 		return ERR_PTR(-ENOMEM);
-	darwinfs_update(inode, a);
-	if (inode->i_state & I_NEW)
+	if (inode->i_state & I_NEW) {
+		darwinfs_update(inode, a);
+		DARWINFS_I(inode)->checked_at = jiffies;
 		unlock_new_inode(inode);
+	}
 	return inode;
 }
 
@@ -288,10 +375,35 @@ static void darwinfs_check_data(struct inode *inode,
 	invalidate_inode_pages2(inode->i_mapping);
 }
 
+/* Takes the attributes `a` the host reported for the inode's file since
+ * `check` began, unless a change of the guest's began meanwhile or was under
+ * way then: the host's may be older than that change, and the inode holds
+ * its result. */
+static void darwinfs_check_end(struct inode *inode,
+			       const struct darwinfs_check *check,
+			       const struct darwin_uml_hfs_attributes *a)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+	bool taken = false;
+
+	spin_lock(&inode->i_lock);
+	if (check->quiet && !atomic_read(&info->changing) &&
+	    info->changes == check->changes) {
+		darwinfs_update(inode, a);
+		info->checked = check->changes;
+		info->checked_at = jiffies;
+		taken = true;
+	}
+	spin_unlock(&inode->i_lock);
+	if (taken)
+		darwinfs_check_data(inode, a);
+}
+
 static int darwinfs_refresh(struct dentry *dentry)
 {
 	struct darwin_uml_hfs_attributes a;
 	struct inode *inode = d_inode(dentry);
+	struct darwinfs_check check;
 	char *buffer;
 	char *path;
 	int error;
@@ -299,14 +411,13 @@ static int darwinfs_refresh(struct dentry *dentry)
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
+	darwinfs_check_begin(inode, &check);
 	error = darwin_uml_hfs_getattr(DARWINFS_M(inode->i_sb)->share, path, &a);
 	darwinfs_put_path(buffer);
 	if (error)
 		return error;
-	spin_lock(&inode->i_lock);
-	darwinfs_update(inode, &a);
-	spin_unlock(&inode->i_lock);
-	darwinfs_check_data(inode, &a);
+	if (darwinfs_test(inode, &a))
+		darwinfs_check_end(inode, &check, &a);
 	return 0;
 }
 
@@ -356,9 +467,11 @@ static int darwinfs_writepages(struct address_space *mapping,
 		if (count > size - position)
 			count = size - position;
 		buffer = kmap_local_folio(folio, 0);
+		darwinfs_change_begin(inode);
 		if (handle >= 0)
 			written = darwin_uml_hfs_write(handle, buffer, count,
 						       position);
+		darwinfs_change_end(inode);
 		kunmap_local(buffer);
 		folio_unlock(folio);
 		if (written != count) {
@@ -391,6 +504,7 @@ static int darwinfs_write_end(const struct kiocb *iocb,
 	char *buffer;
 
 	buffer = kmap_local_folio(folio, from);
+	darwinfs_change_begin(inode);
 	if (handle >= 0)
 		written = darwin_uml_hfs_write(handle, buffer, copied, position);
 	kunmap_local(buffer);
@@ -400,6 +514,7 @@ static int darwinfs_write_end(const struct kiocb *iocb,
 		if (position + written > inode->i_size)
 			i_size_write(inode, position + written);
 	}
+	darwinfs_change_end(inode);
 	folio_unlock(folio);
 	folio_put(folio);
 	return written;
@@ -462,11 +577,14 @@ static long darwinfs_fallocate(struct file *file, int mode, loff_t offset,
 					     offset + length - 1);
 	if (!error && (mode & FALLOC_FL_PUNCH_HOLE))
 		truncate_pagecache_range(inode, offset, offset + length - 1);
-	if (!error)
+	if (!error) {
+		darwinfs_change_begin(inode);
 		error = darwin_uml_hfs_allocate(handle, host, offset, length);
-	if (!error && !(mode & FALLOC_FL_KEEP_SIZE) &&
-	    offset + length > i_size_read(inode))
-		i_size_write(inode, offset + length);
+		if (!error && !(mode & FALLOC_FL_KEEP_SIZE) &&
+		    offset + length > i_size_read(inode))
+			i_size_write(inode, offset + length);
+		darwinfs_change_end(inode);
+	}
 	inode_unlock(inode);
 	return error;
 }
@@ -595,6 +713,7 @@ static int darwinfs_set_xattr(struct inode *inode, struct dentry *dentry,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
+	darwinfs_change_begin(inode);
 	if (value)
 		error = darwin_uml_hfs_setxattr(DARWINFS_M(inode->i_sb)->share,
 			path, name, value, size,
@@ -606,6 +725,7 @@ static int darwinfs_set_xattr(struct inode *inode, struct dentry *dentry,
 	darwinfs_put_path(buffer);
 	if (!error)
 		inode_set_ctime_current(inode);
+	darwinfs_change_end(inode);
 	return error;
 }
 
@@ -818,12 +938,13 @@ static int darwinfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 {
 	struct inode *inode = d_inode(dentry);
 	umode_t mode = inode->i_mode;
-	int error;
+	int error = 0;
 
+	darwinfs_change_begin(inode);
 	if (type == ACL_TYPE_ACCESS && acl) {
 		error = posix_acl_update_mode(idmap, inode, &mode, &acl);
 		if (error)
-			return error;
+			goto out;
 		if (mode != inode->i_mode) {
 			struct darwin_uml_hfs_change change = {};
 
@@ -831,13 +952,15 @@ static int darwinfs_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
 					   inode->i_gid);
 			error = darwinfs_change(dentry, &change);
 			if (error)
-				return error;
+				goto out;
 			inode->i_mode = mode;
 		}
 	}
 	error = darwinfs_store_acl(inode, dentry, acl, type);
 	if (!error)
 		set_cached_acl(inode, type, acl);
+out:
+	darwinfs_change_end(inode);
 	return error;
 }
 
@@ -851,40 +974,71 @@ struct darwinfs_fileattr {
 static int darwinfs_read_fileattr(struct dentry *dentry, u32 *flags,
 				  u32 *project)
 {
+	struct darwinfs_inode *info = DARWINFS_I(d_inode(dentry));
 	struct darwinfs_fileattr stored;
 	char *buffer;
 	char *path;
 	long size;
 
+	spin_lock(&info->vfs.i_lock);
+	if (info->fileattr_known) {
+		*flags = info->fileattr_flags;
+		*project = info->fileattr_project;
+		spin_unlock(&info->vfs.i_lock);
+		return 0;
+	}
+	spin_unlock(&info->vfs.i_lock);
 	*flags = 0;
 	*project = 0;
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
 	size = darwin_uml_hfs_getxattr(DARWINFS_M(dentry->d_sb)->share, path,
-				       DARWINFS_FILEATTR, &stored, sizeof(stored));
+			     DARWINFS_FILEATTR, &stored, sizeof(stored));
 	darwinfs_put_path(buffer);
 	if (size == -ENODATA)
-		return 0;
-	if (size < 0)
+		size = 0;
+	else if (size < 0)
 		return size;
-	if (size != sizeof(stored))
+	else if (size != sizeof(stored))
 		return -EIO;
-	*flags = le32_to_cpu(stored.flags);
-	*project = le32_to_cpu(stored.project);
+	if (size) {
+		*flags = le32_to_cpu(stored.flags);
+		*project = le32_to_cpu(stored.project);
+	}
+	spin_lock(&info->vfs.i_lock);
+	if (!info->fileattr_known) {
+		info->fileattr_flags = *flags;
+		info->fileattr_project = *project;
+		info->fileattr_known = true;
+	}
+	spin_unlock(&info->vfs.i_lock);
 	return 0;
 }
 
 static int darwinfs_write_fileattr(struct dentry *dentry, u32 flags,
 				   u32 project)
 {
+	struct darwinfs_inode *info = DARWINFS_I(d_inode(dentry));
 	struct darwinfs_fileattr stored = {
 		.flags = cpu_to_le32(flags),
 		.project = cpu_to_le32(project),
 	};
+	int error;
 
-	return darwinfs_set_xattr(d_inode(dentry), dentry, DARWINFS_FILEATTR,
-				  &stored, sizeof(stored), 0);
+	spin_lock(&info->vfs.i_lock);
+	info->fileattr_known = false;
+	spin_unlock(&info->vfs.i_lock);
+	error = darwinfs_set_xattr(d_inode(dentry), dentry, DARWINFS_FILEATTR,
+				   &stored, sizeof(stored), 0);
+	if (!error) {
+		spin_lock(&info->vfs.i_lock);
+		info->fileattr_flags = flags;
+		info->fileattr_project = project;
+		info->fileattr_known = true;
+		spin_unlock(&info->vfs.i_lock);
+	}
+	return error;
 }
 
 static int darwinfs_fileattr_get(struct dentry *dentry, struct file_kattr *fa)
@@ -968,11 +1122,12 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		change.mtime_sec = attr->ia_mtime.tv_sec;
 		change.mtime_nsec = attr->ia_mtime.tv_nsec;
 	}
+	darwinfs_change_begin(inode);
 	if (valid & ATTR_SIZE) {
 		if (handle >= 0) {
 			error = darwin_uml_hfs_truncate(handle, attr->ia_size);
 			if (error)
-				return error;
+				goto out;
 		} else {
 			change.valid |= DARWIN_UML_HFS_CHANGE_SIZE;
 			change.size = attr->ia_size;
@@ -981,13 +1136,15 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 	if (change.valid) {
 		error = darwinfs_change(dentry, &change);
 		if (error)
-			return error;
+			goto out;
 	}
 	if ((valid & ATTR_SIZE) && attr->ia_size != i_size_read(inode))
 		truncate_setsize(inode, attr->ia_size);
 	setattr_copy(idmap, inode, attr);
 	if (valid & ATTR_MODE)
 		error = posix_acl_chmod(idmap, dentry, inode->i_mode);
+out:
+	darwinfs_change_end(inode);
 	return error;
 }
 
@@ -996,8 +1153,10 @@ static int darwinfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 			    unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
+	unsigned int sync = flags & AT_STATX_SYNC_TYPE;
 
-	if (!(flags & AT_STATX_DONT_SYNC))
+	if (sync == AT_STATX_FORCE_SYNC ||
+	    (sync != AT_STATX_DONT_SYNC && darwinfs_attributes_stale(inode)))
 		darwinfs_refresh(path->dentry);
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->result_mask |= STATX_BTIME;
@@ -1056,6 +1215,7 @@ static int darwinfs_make(struct inode *dir, struct dentry *dentry,
 		error = PTR_ERR(path);
 		goto out;
 	}
+	darwinfs_change_begin(dir);
 	error = darwin_uml_hfs_create(DARWINFS_M(dir->i_sb)->share, path, mode,
 				      from_kuid(&init_user_ns, uid),
 				      from_kgid(&init_user_ns, gid),
@@ -1063,11 +1223,11 @@ static int darwinfs_make(struct inode *dir, struct dentry *dentry,
 				      target ? strlen(target) : 0, &a);
 	darwinfs_put_path(buffer);
 	if (error)
-		goto out;
+		goto end;
 	inode = darwinfs_iget(dir->i_sb, &a);
 	if (IS_ERR(inode)) {
 		error = PTR_ERR(inode);
-		goto out;
+		goto end;
 	}
 	d_instantiate(dentry, inode);
 	if (default_acl)
@@ -1083,6 +1243,8 @@ static int darwinfs_make(struct inode *dir, struct dentry *dentry,
 	if (error == -EOPNOTSUPP)
 		error = 0;
 	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+end:
+	darwinfs_change_end(dir);
 out:
 	posix_acl_release(default_acl);
 	posix_acl_release(acl);
@@ -1148,6 +1310,7 @@ static int darwinfs_d_revalidate(struct inode *dir, const struct qstr *name,
 {
 	struct darwinfs_mount *m = DARWINFS_M(dentry->d_sb);
 	struct darwin_uml_hfs_attributes a;
+	struct darwinfs_check check;
 	struct inode *inode;
 	char *buffer;
 	char *path;
@@ -1160,19 +1323,18 @@ static int darwinfs_d_revalidate(struct inode *dir, const struct qstr *name,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return 0;
+	inode = d_inode(dentry);
+	if (inode)
+		darwinfs_check_begin(inode, &check);
 	error = darwin_uml_hfs_getattr(m->share, path, &a);
 	darwinfs_put_path(buffer);
-	inode = d_inode(dentry);
 	if (!inode) {
 		if (error != -ENOENT)
 			return 0;
 	} else {
 		if (error || !darwinfs_test(inode, &a))
 			return 0;
-		spin_lock(&inode->i_lock);
-		darwinfs_update(inode, &a);
-		spin_unlock(&inode->i_lock);
-		darwinfs_check_data(inode, &a);
+		darwinfs_check_end(inode, &check, &a);
 	}
 	dentry->d_time = jiffies;
 	return 1;
@@ -1200,16 +1362,21 @@ static int darwinfs_link(struct dentry *existing, struct inode *dir,
 		darwinfs_put_path(from_buffer);
 		return PTR_ERR(to);
 	}
+	darwinfs_change_begin(dir);
+	darwinfs_change_begin(inode);
 	error = darwin_uml_hfs_link(DARWINFS_M(dir->i_sb)->share, from, to);
 	darwinfs_put_path(from_buffer);
 	darwinfs_put_path(to_buffer);
-	if (error)
-		return error;
-	inc_nlink(inode);
-	inode_set_ctime_current(inode);
-	ihold(inode);
-	d_instantiate(dentry, inode);
-	return 0;
+	if (!error) {
+		inc_nlink(inode);
+		inode_set_ctime_current(inode);
+		inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+		ihold(inode);
+		d_instantiate(dentry, inode);
+	}
+	darwinfs_change_end(inode);
+	darwinfs_change_end(dir);
+	return error;
 }
 
 static int darwinfs_remove(struct inode *dir, struct dentry *dentry,
@@ -1223,18 +1390,22 @@ static int darwinfs_remove(struct inode *dir, struct dentry *dentry,
 	path = darwinfs_path(dentry, &buffer);
 	if (IS_ERR(path))
 		return PTR_ERR(path);
+	darwinfs_change_begin(dir);
+	darwinfs_change_begin(inode);
 	error = darwin_uml_hfs_unlink(DARWINFS_M(dir->i_sb)->share, path,
 				      directory);
 	darwinfs_put_path(buffer);
-	if (error)
-		return error;
-	if (directory)
-		clear_nlink(inode);
-	else
-		drop_nlink(inode);
-	inode_set_ctime_current(inode);
-	inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
-	return 0;
+	if (!error) {
+		if (directory)
+			clear_nlink(inode);
+		else
+			drop_nlink(inode);
+		inode_set_ctime_current(inode);
+		inode_set_mtime_to_ts(dir, inode_set_ctime_current(dir));
+	}
+	darwinfs_change_end(inode);
+	darwinfs_change_end(dir);
+	return error;
 }
 
 static int darwinfs_unlink(struct inode *dir, struct dentry *dentry)
@@ -1251,12 +1422,16 @@ static int darwinfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 			   struct dentry *old_dentry, struct inode *new_dir,
 			   struct dentry *new_dentry, unsigned int flags)
 {
+	struct inode *changed[4] = {
+		old_dir, new_dir, d_inode(old_dentry), d_inode(new_dentry),
+	};
 	unsigned int host = 0;
 	char *from_buffer;
 	char *to_buffer;
 	char *from;
 	char *to;
 	int error;
+	int index;
 
 	if (flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE))
 		return -EINVAL;
@@ -1272,23 +1447,32 @@ static int darwinfs_rename(struct mnt_idmap *idmap, struct inode *old_dir,
 		darwinfs_put_path(from_buffer);
 		return PTR_ERR(to);
 	}
+	for (index = 0; index < ARRAY_SIZE(changed); index++)
+		if (changed[index])
+			darwinfs_change_begin(changed[index]);
 	error = darwin_uml_hfs_rename(DARWINFS_M(old_dir->i_sb)->share, from, to,
 				      host);
 	darwinfs_put_path(from_buffer);
 	darwinfs_put_path(to_buffer);
-	if (error)
-		return error;
-	if (!(flags & RENAME_EXCHANGE) && d_really_is_positive(new_dentry)) {
-		struct inode *replaced = d_inode(new_dentry);
+	if (!error) {
+		if (!(flags & RENAME_EXCHANGE) &&
+		    d_really_is_positive(new_dentry)) {
+			struct inode *replaced = d_inode(new_dentry);
 
-		if (d_is_dir(new_dentry))
-			clear_nlink(replaced);
-		else
-			drop_nlink(replaced);
+			if (d_is_dir(new_dentry))
+				clear_nlink(replaced);
+			else
+				drop_nlink(replaced);
+		}
+		inode_set_mtime_to_ts(old_dir,
+				      inode_set_ctime_current(old_dir));
+		inode_set_mtime_to_ts(new_dir,
+				      inode_set_ctime_current(new_dir));
 	}
-	inode_set_mtime_to_ts(old_dir, inode_set_ctime_current(old_dir));
-	inode_set_mtime_to_ts(new_dir, inode_set_ctime_current(new_dir));
-	return 0;
+	for (index = 0; index < ARRAY_SIZE(changed); index++)
+		if (changed[index])
+			darwinfs_change_end(changed[index]);
+	return error;
 }
 
 static const char *darwinfs_get_link(struct dentry *dentry,
@@ -1346,6 +1530,11 @@ static struct inode *darwinfs_alloc_inode(struct super_block *sb)
 		return NULL;
 	info->file = -1;
 	mutex_init(&info->lock);
+	atomic_set(&info->changing, 0);
+	info->changes = 0;
+	info->checked = 0;
+	info->checked_at = jiffies;
+	info->fileattr_known = false;
 	return &info->vfs;
 }
 
