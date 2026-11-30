@@ -27,6 +27,9 @@
 #include <asm/sections.h>
 #include <asm/setup.h>
 #include <asm/text-patching.h>
+#ifdef UML_HOST_DARWIN
+#include <asm/host_call.h>
+#endif
 #include <as-layout.h>
 #include <arch.h>
 #include <init.h>
@@ -771,6 +774,10 @@ static int um_suspend_enter(suspend_state_t state)
 	if (WARN_ON(state != PM_SUSPEND_MEM))
 		return -EINVAL;
 
+#ifdef UML_HOST_DARWIN
+	/* No host worker writes the guest's memory once it says it sleeps. */
+	um_host_calls_drain();
+#endif
 	um_suspend_notify_entered();
 	/*
 	 * This is identical to the idle sleep, but we've just

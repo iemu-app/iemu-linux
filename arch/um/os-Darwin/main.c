@@ -50,6 +50,10 @@ int main(int argc, char **argv, char **envp)
 		 */
 		_exit(2);
 	}
+	/* No carrier queues a host call any more; the host workers run this
+	 * image's code too.
+	 */
+	os_host_calls_stop();
 	/* A host stop skips Linux exitcalls, including the one which stops the
 	 * RTC alarm helper.  Stop it here, before the loader unmaps its code.
 	 */

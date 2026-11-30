@@ -3,12 +3,12 @@
 # The Darwin backend is deliberately separate from os-Linux: no ptrace,
 # clone, eventfd, epoll, signalfd, timerfd, or Linux raw syscall may leak into
 # the single-process runtime.
-obj-y := compat.o file.o helper.o irq.o main.o mem.o process.o signal.o sigio.o \
-	start_up.o time.o tty.o umid.o util.o skas/
+obj-y := compat.o file.o helper.o host_call.o irq.o main.o mem.o process.o signal.o \
+	sigio.o start_up.o time.o tty.o umid.o util.o skas/
 obj-$(CONFIG_SMP) += smp.o
 
-USER_OBJS := compat.o file.o helper.o irq.o main.o mem.o process.o signal.o sigio.o \
-	start_up.o time.o tty.o umid.o util.o smp.o
+USER_OBJS := compat.o file.o helper.o host_call.o irq.o main.o mem.o process.o \
+	signal.o sigio.o start_up.o time.o tty.o umid.o util.o smp.o
 
 CFLAGS_main.o += -Wno-frame-larger-than
 

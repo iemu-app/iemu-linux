@@ -4,6 +4,17 @@
 
 #if IS_ENABLED(CONFIG_SMP)
 
+/* The IPI vectors.  A host worker raises UML_IPI_HOST_CALL for the calls it
+ * has finished (asm/host_call.h). */
+enum {
+	UML_IPI_RES = 0,
+	UML_IPI_CALL_SINGLE,
+	UML_IPI_CALL,
+	UML_IPI_STOP,
+	UML_IPI_IRQ_WORK,
+	UML_IPI_HOST_CALL,
+};
+
 extern int uml_ncpus;
 
 int uml_curr_cpu(void);
