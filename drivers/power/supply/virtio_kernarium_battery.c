@@ -4,6 +4,22 @@
  *
  * This is a local experimental Virtio protocol. Device ID 65535 is the
  * backwards-growing experimental ID reserved by the Virtio specification.
+ * The device has no configuration space and one queue, status, on which the
+ * driver sends a request and the device answers with the host battery's
+ * state {le32 version; u8 percentage; u8 status; u8 present;
+ * u8 external_power}:
+ *
+ *   version 1, {le32 version}: the device answers at once, and the driver
+ *     asks again every five seconds;
+ *   version 2, {le32 version; u8 percentage; u8 status; u8 present;
+ *     u8 external_power}, with feature bit 0 (KERNARIUM_BATTERY_F_WATCH): the
+ *     request carries the state the driver has, and the device answers once
+ *     its own state differs, so the driver keeps one request with the device
+ *     and sends the next when the answer comes. The first request carries no
+ *     state (percentage 255) and is answered at once.
+ *
+ * A suspend disables the queue: the request waits in the ring and the device
+ * answers it after the resume. The driver is not a wake source.
  */
 
 #include <linux/types.h>
@@ -23,6 +39,9 @@
 
 #define VIRTIO_ID_KERNARIUM_BATTERY	65535
 #define KERNARIUM_BATTERY_VERSION	1
+#define KERNARIUM_BATTERY_WATCH_VERSION	2
+#define KERNARIUM_BATTERY_F_WATCH	0
+#define KERNARIUM_BATTERY_NO_STATE	255
 #define KERNARIUM_BATTERY_POLL_MS	5000
 
 enum kernarium_battery_status {
@@ -35,6 +54,14 @@ enum kernarium_battery_status {
 
 struct kernarium_battery_request {
 	__le32 version;
+} __packed;
+
+struct kernarium_battery_watch {
+	__le32 version;
+	u8 percentage;
+	u8 status;
+	u8 present;
+	u8 external_power;
 } __packed;
 
 struct kernarium_battery_state {
@@ -51,8 +78,15 @@ struct kernarium_battery {
 	struct delayed_work poll_work;
 	/* Serializes cached state and virtqueue access against its callback. */
 	spinlock_t lock;
+	/* The device answers a request only when its state has changed. */
+	bool watch;
+	/* The cached state came from the device. */
+	bool known;
 	bool request_pending;
-	struct kernarium_battery_request request;
+	union {
+		struct kernarium_battery_request poll;
+		struct kernarium_battery_watch watch;
+	} request;
 	struct kernarium_battery_state response;
 	u8 percentage;
 	u8 status;
@@ -153,9 +187,13 @@ static const struct power_supply_desc kernarium_mains_desc = {
 	.get_property = kernarium_mains_get_property,
 };
 
-static bool kernarium_battery_valid(const struct kernarium_battery_state *state)
+static bool kernarium_battery_valid(const struct kernarium_battery *battery,
+				    const struct kernarium_battery_state *state)
 {
-	return le32_to_cpu(state->version) == KERNARIUM_BATTERY_VERSION &&
+	u32 version = battery->watch ? KERNARIUM_BATTERY_WATCH_VERSION :
+		KERNARIUM_BATTERY_VERSION;
+
+	return le32_to_cpu(state->version) == version &&
 		state->percentage <= 100 &&
 		state->status <= KERNARIUM_BATTERY_STATUS_FULL &&
 		state->present <= 1 && state->external_power <= 1;
@@ -168,6 +206,8 @@ static void kernarium_battery_done(struct virtqueue *vq)
 	unsigned long flags;
 	unsigned int length;
 	bool changed = false;
+	bool answered = false;
+	bool received = false;
 
 	for (;;) {
 		spin_lock_irqsave(&battery->lock, flags);
@@ -184,8 +224,11 @@ static void kernarium_battery_done(struct virtqueue *vq)
 		}
 
 		battery->request_pending = false;
+		received = true;
 		if (length == sizeof(battery->response) &&
-		    kernarium_battery_valid(&battery->response)) {
+		    kernarium_battery_valid(battery, &battery->response)) {
+			answered = true;
+			battery->known = true;
 			changed = battery->percentage != battery->response.percentage ||
 				battery->status != battery->response.status ||
 				battery->present != battery->response.present ||
@@ -203,6 +246,15 @@ static void kernarium_battery_done(struct virtqueue *vq)
 		power_supply_changed(battery->battery);
 		power_supply_changed(battery->mains);
 	}
+
+	/*
+	 * A watched request is sent again as soon as it is answered. One the
+	 * device returned without a state, as a reset of the device does, is
+	 * sent again after the poll interval rather than at once.
+	 */
+	if (battery->watch && received)
+		schedule_delayed_work(&battery->poll_work, answered ? 0 :
+				      msecs_to_jiffies(KERNARIUM_BATTERY_POLL_MS));
 }
 
 static void kernarium_battery_poll(struct work_struct *work)
@@ -211,6 +263,7 @@ static void kernarium_battery_poll(struct work_struct *work)
 	struct scatterlist request_sg;
 	struct scatterlist response_sg;
 	struct scatterlist *sgs[] = { &request_sg, &response_sg };
+	size_t request_size;
 	unsigned long flags;
 	int error;
 
@@ -223,9 +276,23 @@ static void kernarium_battery_poll(struct work_struct *work)
 		goto reschedule;
 	}
 
-	battery->request.version = cpu_to_le32(KERNARIUM_BATTERY_VERSION);
+	if (battery->watch) {
+		struct kernarium_battery_watch *watch = &battery->request.watch;
+
+		watch->version = cpu_to_le32(KERNARIUM_BATTERY_WATCH_VERSION);
+		watch->percentage = battery->known ? battery->percentage :
+			KERNARIUM_BATTERY_NO_STATE;
+		watch->status = battery->status;
+		watch->present = battery->present;
+		watch->external_power = battery->external_power;
+		request_size = sizeof(*watch);
+	} else {
+		battery->request.poll.version =
+			cpu_to_le32(KERNARIUM_BATTERY_VERSION);
+		request_size = sizeof(battery->request.poll);
+	}
 	memset(&battery->response, 0, sizeof(battery->response));
-	sg_init_one(&request_sg, &battery->request, sizeof(battery->request));
+	sg_init_one(&request_sg, &battery->request, request_size);
 	sg_init_one(&response_sg, &battery->response, sizeof(battery->response));
 	error = virtqueue_add_sgs(battery->vq, sgs, 1, 1, battery, GFP_ATOMIC);
 	if (!error)
@@ -241,9 +308,13 @@ static void kernarium_battery_poll(struct work_struct *work)
 				     "could not notify the host battery device\n");
 	}
 
+	/* A watched request that is with the device needs no timer. */
+	if (battery->watch && !error)
+		return;
 reschedule:
-	schedule_delayed_work(&battery->poll_work,
-			      msecs_to_jiffies(KERNARIUM_BATTERY_POLL_MS));
+	if (!battery->watch || !battery->request_pending)
+		schedule_delayed_work(&battery->poll_work,
+				      msecs_to_jiffies(KERNARIUM_BATTERY_POLL_MS));
 }
 
 static int kernarium_battery_probe(struct virtio_device *vdev)
@@ -260,6 +331,7 @@ static int kernarium_battery_probe(struct virtio_device *vdev)
 	battery->status = KERNARIUM_BATTERY_STATUS_FULL;
 	battery->present = true;
 	battery->external_power = true;
+	battery->watch = virtio_has_feature(vdev, KERNARIUM_BATTERY_F_WATCH);
 	spin_lock_init(&battery->lock);
 	INIT_DELAYED_WORK(&battery->poll_work, kernarium_battery_poll);
 	vdev->priv = battery;
@@ -298,8 +370,12 @@ static void kernarium_battery_remove(struct virtio_device *vdev)
 {
 	struct kernarium_battery *battery = vdev->priv;
 
-	cancel_delayed_work_sync(&battery->poll_work);
+	/*
+	 * The reset ends the callbacks, which queue the work again in watch
+	 * mode, before the work is cancelled.
+	 */
 	virtio_reset_device(vdev);
+	cancel_delayed_work_sync(&battery->poll_work);
 	vdev->config->del_vqs(vdev);
 }
 
@@ -309,9 +385,15 @@ static const struct virtio_device_id kernarium_battery_id_table[] = {
 };
 MODULE_DEVICE_TABLE(virtio, kernarium_battery_id_table);
 
+static const unsigned int kernarium_battery_features[] = {
+	KERNARIUM_BATTERY_F_WATCH,
+};
+
 static struct virtio_driver kernarium_battery_driver = {
 	.driver.name = KBUILD_MODNAME,
 	.driver.owner = THIS_MODULE,
+	.feature_table = kernarium_battery_features,
+	.feature_table_size = ARRAY_SIZE(kernarium_battery_features),
 	.id_table = kernarium_battery_id_table,
 	.probe = kernarium_battery_probe,
 	.remove = kernarium_battery_remove,
