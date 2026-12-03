@@ -338,6 +338,38 @@ static void fatal_userspace(struct uml_pt_regs *registers,
 	fatal_sigsegv();
 }
 
+/*
+ * Make the task's address space the one this carrier thread has active.  The
+ * host keeps the active generation per thread, and a call that names no
+ * generation resolves its addresses in it: darwin_uml_vm_retry_fault() does,
+ * and so may what the entered guest does without naming one.  A call that
+ * can sleep or migrate the task lets another task run on the thread, which
+ * activates its own address space, or resumes this one on another thread.
+ * Activate after the last such call and directly before the one that depends
+ * on it, never once at the top of the loop.  Inline, as the activation at the
+ * top of the loop was: it runs once for every system call.
+ */
+static inline __attribute__((always_inline)) void
+activate_generation(struct uml_pt_regs *registers, struct mm_id *mm_id)
+{
+	int result = darwin_uml_vm_activate(mm_id == NULL ? 0 :
+					    mm_id->darwin_generation);
+
+	if (result < 0)
+		fatal_userspace(registers, "VM activation", result);
+}
+
+/* The retry reads the active generation, and what runs before it in the fault
+ * path may have slept: Linux resolving the fault, or replaying its PTEs.
+ */
+static int retry_guest_fault(struct uml_pt_regs *registers,
+			     struct mm_id *mm_id, unsigned long address,
+			     int execute, int write)
+{
+	activate_generation(registers, mm_id);
+	return darwin_uml_vm_retry_fault(address, execute, write);
+}
+
 static int floating_point_signal_code(unsigned int syndrome)
 {
 	if (!(syndrome & DARWIN_UML_FLOATING_POINT_TFV))
@@ -385,17 +417,12 @@ void userspace(struct uml_pt_regs *registers)
 		 */
 		darwin_unblock_signals_trace();
 
-		int result = darwin_uml_vm_activate(mm_id == NULL ? 0 :
-						    mm_id->darwin_generation);
-
-		if (result < 0)
-			fatal_userspace(registers, "VM activation", result);
 		current_mm_sync();
 		/* The active mapping generation is the process's live address space. Linux
 		 * copy_{to,from}_user accesses these same host addresses, and mapping
 		 * changes enter the runtime through current_mm_sync().  Rebuilding and
 		 * writing every mapped page at each syscall is therefore redundant.
-		 * darwin_uml_vm_activate() provides the coherence boundary when the
+		 * activate_generation() provides the coherence boundary when the
 		 * scheduler changes mm; map/protect/unmap rebuild affected slots.
 		 */
 		registers->is_user = 1;
@@ -416,6 +443,7 @@ void userspace(struct uml_pt_regs *registers)
 		if (darwin_uml_static_guest_interrupt_sequence(
 			guest_ipi_sequence, guest_ipi_snapshot) < 0)
 			fatal_userspace(registers, "interrupt registration", -1);
+		activate_generation(registers, mm_id);
 		stepping = begin_guest_step(registers);
 		dispatch = begin_guest_dispatch(registers, mm_id);
 		darwin_ipi_guest_begin();
@@ -488,7 +516,7 @@ void userspace(struct uml_pt_regs *registers)
 			    current_mm_access_granted(fault,
 					FAULT_WRITE(registers->faultinfo))) {
 				current_mm_force_sync(fault);
-				retry = darwin_uml_vm_retry_fault(fault,
+				retry = retry_guest_fault(registers, mm_id, fault,
 					FAULT_EXECUTE(registers->faultinfo),
 					FAULT_WRITE(registers->faultinfo));
 				if (retry < 0)
@@ -510,7 +538,8 @@ void userspace(struct uml_pt_regs *registers)
 				 * the instruction.
 				 */
 				if (write) {
-					retry = darwin_uml_vm_retry_fault(fault, 0, 1);
+					retry = retry_guest_fault(registers, mm_id,
+								  fault, 0, 1);
 					if (retry < 0)
 						fatal_userspace(registers,
 							"resolved write retry", retry);
