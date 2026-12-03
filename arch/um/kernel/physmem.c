@@ -372,12 +372,12 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
  * Releases and commits cover whole chunks of 2^UML_PHYSMEM_CHUNK_ORDER pages,
  * the minimum reporting order, so one bit per chunk records what the host
  * holds. The order is deliberately well below pageblock_order. A pageblock
- * is 4 MiB, and a busy guest rarely has a whole one free; 128 KiB still
- * amortizes one host call over 32 pages. A larger
- * page_reporting.page_reporting_order= still works. A smaller one reports
- * ranges this code leaves committed.
+ * is 4 MiB, and a busy guest rarely has a whole one free; 32 KiB, two host
+ * pages, keeps more of the free memory out of the footprint for one host
+ * call per 8 pages. A larger page_reporting.page_reporting_order= still
+ * works. A smaller one reports ranges this code leaves committed.
  */
-#define UML_PAGE_REPORTING_ORDER 5
+#define UML_PAGE_REPORTING_ORDER 3
 #define UML_PHYSMEM_CHUNK_ORDER UML_PAGE_REPORTING_ORDER
 #define UML_PHYSMEM_CHUNK_PAGES (1UL << UML_PHYSMEM_CHUNK_ORDER)
 
