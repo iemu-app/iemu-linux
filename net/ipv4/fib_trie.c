@@ -70,6 +70,7 @@
 #include <net/sock.h>
 #include <net/ip_fib.h>
 #include <net/fib_notifier.h>
+#include <net/darwin_hostnet.h>
 #include <trace/events/fib.h>
 #include "fib_lookup.h"
 
@@ -1189,6 +1190,23 @@ static void fib_remove_alias(struct trie *t, struct key_vector *tp,
 			     struct key_vector *l, struct fib_alias *old);
 
 /* Caller must hold RTNL. */
+/* Whether a route leads through a mirror of a Darwin host's interface,
+ * whose routes are the host's. */
+static bool fib_info_darwin_mirror(struct fib_info *fi)
+{
+	int i;
+
+	if (!IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK) || fi->nh)
+		return false;
+	for (i = 0; i < fib_info_num_path(fi); i++) {
+		const struct net_device *dev = fib_info_nh(fi, i)->fib_nh_dev;
+
+		if (dev && darwin_hostnet_mirror(dev))
+			return true;
+	}
+	return false;
+}
+
 int fib_table_insert(struct net *net, struct fib_table *tb,
 		     struct fib_config *cfg, struct netlink_ext_ack *extack)
 {
@@ -1211,6 +1229,12 @@ int fib_table_insert(struct net *net, struct fib_table *tb,
 	if (IS_ERR(fi)) {
 		err = PTR_ERR(fi);
 		goto err;
+	}
+	/* A request succeeds on a mirror's read-only routes and changes
+	 * nothing; the driver's own changes come with no request. */
+	if (cfg->fc_nlinfo.nlh && fib_info_darwin_mirror(fi)) {
+		err = 0;
+		goto out;
 	}
 
 	dscp = cfg->fc_dscp;
@@ -1733,6 +1757,8 @@ int fib_table_delete(struct net *net, struct fib_table *tb,
 
 	if (!fa_to_delete)
 		return -ESRCH;
+	if (cfg->fc_nlinfo.nlh && fib_info_darwin_mirror(fa_to_delete->fa_info))
+		return 0;
 
 	fib_notify_alias_delete(net, key, &l->leaf, fa_to_delete, extack);
 	rtmsg_fib(RTM_DELROUTE, htonl(key), fa_to_delete, plen, tb->tb_id,

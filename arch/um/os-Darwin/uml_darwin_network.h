@@ -114,14 +114,16 @@ struct darwin_uml_hsock_error {
 };
 
 /*
- * The host's network, which a guest mirrors instead of joining a user
- * network: a run offers one or the other, never both, and its host sockets
- * then carry the guest's traffic to every address.
+ * The host's network, which a guest mirrors or reaches through a proxy
+ * instead of joining a user network: a run offers one or the other, never
+ * both, and its host sockets then carry the guest's traffic to every
+ * address.
  *
- * A snapshot lists the host's interfaces and their addresses. `primary` is
- * the interface the system's path uses, its first physical one (Wi-Fi,
- * Ethernet or cellular) when a tunnel leads; 0 for none. The notification
- * descriptor is readable while a snapshot newer than the last read exists.
+ * A snapshot lists the host's interfaces, their addresses and its routes.
+ * `primary` is the interface the system's path uses, its first physical one
+ * (Wi-Fi, Ethernet or cellular) when a tunnel leads; 0 for none. The
+ * notification descriptor is readable while a snapshot newer than the last
+ * read exists.
  */
 #define DARWIN_UML_HNET_NAME_SIZE 16
 
@@ -149,6 +151,10 @@ struct darwin_uml_hsock_error {
 /* Address flags. */
 #define DARWIN_UML_HNET_ADDRESS_TEMPORARY 0x01u
 #define DARWIN_UML_HNET_ADDRESS_DEPRECATED 0x02u
+
+/* Route flags: `gateway` holds the next hop; without, the destination is on
+ * the interface's link. */
+#define DARWIN_UML_HNET_ROUTE_GATEWAY 0x01u
 
 struct darwin_uml_hnet_interface {
 	uint32_t index;
@@ -182,6 +188,20 @@ struct darwin_uml_hnet_state {
 	 * zero for none. */
 	uint8_t name_server[4];
 	uint8_t name_server6[16];
+	uint32_t routes;
+};
+
+/* A route of the host's own table: not one scoped to an interface, cloned
+ * for a single destination, or a neighbour's. `family` is
+ * DARWIN_UML_HSOCK_INET or _INET6; an IPv4 address fills the first four
+ * bytes, and the destination has no bits beyond `prefix`. */
+struct darwin_uml_hnet_route {
+	uint32_t interface;
+	uint16_t family;
+	uint8_t prefix;
+	uint8_t flags;
+	uint8_t destination[16];
+	uint8_t gateway[16];
 };
 
 #ifdef __cplusplus
@@ -197,13 +217,15 @@ int darwin_uml_net_write(const void *buffer, unsigned long length);
  * network. */
 int darwin_uml_hnet_irq_fd(void);
 /* Fills `state` and up to the capacities of the newest snapshot's
- * interfaces and addresses, and makes the notification descriptor
+ * interfaces, addresses and routes, and makes the notification descriptor
  * unreadable until a newer one exists. Returns 0 or a negated errno. */
 int darwin_uml_hnet_read(struct darwin_uml_hnet_state *state,
 			 struct darwin_uml_hnet_interface *interfaces,
 			 unsigned int interface_capacity,
 			 struct darwin_uml_hnet_address *addresses,
-			 unsigned int address_capacity);
+			 unsigned int address_capacity,
+			 struct darwin_uml_hnet_route *routes,
+			 unsigned int route_capacity);
 
 /* The notification descriptor, or a negated errno when the run has no host
  * sockets. */

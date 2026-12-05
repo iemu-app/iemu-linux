@@ -1,865 +1,1010 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Darwin host network: a guest that mirrors the host's network instead of
- * joining a user network.  Its host sockets carry every TCP, UDP and ping
- * socket to the host, so no frame needs to leave the guest; what the guest
- * needs is a network device whose addresses are the host's own, for the
- * framework that manages it and for the programs that list the guest's
- * addresses and bind them.
+ * Darwin host network: the guest's view of the host's interfaces.
  *
- * hostlink0 is that device's carrier: an Ethernet device a virt_wifi
- * station stacks on (Android's wlan0).  Nothing it is given leaves it.  It
- * answers the station's DHCP with the IPv4 address of the host's primary
- * interface, a router on that subnet and the name server the host's
- * sockets answer, so the station's address is the host's; it answers ARP
- * for every address but the station's own, so the guest's neighbours are
- * always reachable; it drops the rest.  When the host's lease changes, the
- * carrier drops for a while, the station is disconnected, and it connects
- * and asks again.
+ * The bridge reports the host's interfaces, their addresses, its routes and
+ * the interface its primary path uses (darwin_uml_hnet_*).  This file reads
+ * each snapshot and hands it on: to the host's mirrors in host mode, and to
+ * the proxy's hostnet0 in tproxy mode (darwin_hostnet_proxy.c).
  *
- * The host's other interfaces that are up and have an address beyond
- * link-local (a VPN's tunnel, cellular beside Wi-Fi) are mirrored under
- * their own names, for the programs that list the guest's interfaces: the
- * driver gives each the host's addresses, and a request that would change
- * them succeeds and changes nothing (net/darwin_hostnet.h).  They send
- * nothing either.
+ * In host mode the guest's TCP, UDP and ping sockets are the host's
+ * (darwin_hostsock_kern.c), so no frame needs to leave the guest; what it
+ * needs are network devices that show the host's interfaces.  A hostmirror
+ * device shows one: the host interface it was created for, found by its
+ * host index so that the guest may rename the device, or whichever
+ * interface the host's primary path uses ("primary"), which on an iPhone
+ * moves between Wi-Fi and cellular.  When the shown interface changes, the
+ * mirror's carrier drops for a while and its addresses switch.
  *
- * Without a primary IPv4 address the lease is 192.0.0.2/29, the address
- * block of RFC 7335, so the station stays connected while the host has
- * only IPv6; while the host has no network at all, the lease stays as it
- * was.
+ * A mirror's addresses and routes are the host's: the driver sets them, and
+ * a request that would change them succeeds and changes nothing
+ * (darwin_hostnet_mirror(), asked by devinet, addrconf and the FIB).  A
+ * mirror with fakedhcp on is an ordinary device instead, whose DHCP client
+ * leases the shown interface's IPv4 address from the mirror itself
+ * (darwin_hostnet_dhcp.c).  A mirror sends nothing.
+ *
+ * At boot, and whenever one appears, every host interface that is up, is
+ * not loopback and has an address beyond link-local (which the host's own
+ * service tunnels lack) gets an automatic mirror under its host name, unless
+ * the guest already uses the name.  While a primary mirror exists, the
+ * interface that is primary has no automatic mirror of its own, so the
+ * guest sees each host address once.  A name that begins "ipsec" is never
+ * mirrored: Linux's XFRM interfaces use the prefix, which Android's netd
+ * deletes at its start, and an iPhone's carrier IPsec tunnels carry it.  An
+ * automatic mirror goes away with its interface, unless the guest renamed
+ * it or turned fakedhcp on; a mirror the guest deleted is not made again
+ * until the guest adds one for that interface.  The rtnetlink kind is
+ * "hostmirror" (include/uapi/linux/if_link.h); /sys/class/net/NAME/host and
+ * fakedhcp read and set the same values.
+ *
+ * In host mode nothing can leave the guest, so a tun or WireGuard device,
+ * whose packets would have nowhere to go, cannot be created.
  */
 
 #include <linux/etherdevice.h>
 #include <linux/if_arp.h>
+#include <linux/inetdevice.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
-#include <linux/ip.h>
 #include <linux/netdevice.h>
 #include <linux/rtnetlink.h>
 #include <linux/skbuff.h>
 #include <linux/slab.h>
-#include <linux/spinlock.h>
-#include <linux/udp.h>
 #include <linux/workqueue.h>
-#include <net/checksum.h>
-#include <net/ip.h>
-#include <net/if_inet6.h>
 #include <net/addrconf.h>
 #include <net/darwin_hostnet.h>
-#include <darwin_hostnet.h>
+#include <net/if_inet6.h>
+#include <net/ip_fib.h>
+#include <net/ip6_fib.h>
+#include <net/ip6_route.h>
+#include <net/rtnetlink.h>
 #include <irq_kern.h>
+#include "darwin_hostnet_internal.h"
 
 static_assert(sizeof(struct darwin_uml_hnet_interface) == 32);
 static_assert(sizeof(struct darwin_uml_hnet_address) == 24);
-static_assert(sizeof(struct darwin_uml_hnet_state) == 44);
+static_assert(sizeof(struct darwin_uml_hnet_state) == 48);
+static_assert(sizeof(struct darwin_uml_hnet_route) == 40);
 
-/* Room for a snapshot; a host with more lists only these. */
-#define HOSTNET_INTERFACES 64
-#define HOSTNET_ADDRESSES 256
-
-/* How long the carrier stays off when the lease changes: longer than
- * linkwatch takes to report it, so the station sees the loss. */
-#define HOSTNET_CARRIER_HOLD (2 * HZ)
-
-#define DHCP_SERVER_PORT 67
-#define DHCP_CLIENT_PORT 68
-#define DHCP_FIXED_SIZE 236
-#define DHCP_MAGIC 0x63825363
-#define DHCP_MINIMUM_REPLY 300
-
-#define DHCP_DISCOVER 1
-#define DHCP_OFFER 2
-#define DHCP_REQUEST 3
-#define DHCP_ACK 5
-#define DHCP_NAK 6
-#define DHCP_INFORM 8
-
-#define DHCP_OPTION_PAD 0
-#define DHCP_OPTION_SUBNET_MASK 1
-#define DHCP_OPTION_ROUTER 3
-#define DHCP_OPTION_DNS 6
-#define DHCP_OPTION_MTU 26
-#define DHCP_OPTION_BROADCAST 28
-#define DHCP_OPTION_VENDOR 43
-#define DHCP_OPTION_REQUESTED_ADDRESS 50
-#define DHCP_OPTION_LEASE_TIME 51
-#define DHCP_OPTION_MESSAGE_TYPE 53
-#define DHCP_OPTION_SERVER 54
-#define DHCP_OPTION_END 255
-
-/* Android's hint that a network is metered (DhcpResults.hasMeteredHint). */
-static const char hostnet_metered_hint[] = "ANDROID_METERED";
-
-struct hostnet_lease {
-	__be32 address;
-	__be32 netmask;
-	__be32 router;
-	__be32 name_server;
-	unsigned int mtu;
-	bool metered;
-};
-
-struct hostnet {
-	struct net_device *device;
-	struct work_struct refresh;
-	struct delayed_work carrier;
-	int irq;
-	/* Guards lease and leased. */
-	spinlock_t lock;
-	struct hostnet_lease lease;
-	bool leased;
-	/* The router's hardware address: the BOOTP server and every
-	 * neighbour the guest resolves. */
-	u8 server_mac[ETH_ALEN];
-	/* The mirrors of the host's other interfaces; the refresh work owns
-	 * the list. */
-	struct list_head mirrors;
-	bool registered;
-};
+/* How long the carrier stays off when what a mirror shows changes: longer
+ * than linkwatch takes to report it, so a DHCP client sees the loss. */
+#define HOSTMIRROR_CARRIER_HOLD (2 * HZ)
 
 /* The most addresses of each family one mirror carries. */
-#define HOSTNET_MIRROR_ADDRESSES 16
+#define HOSTMIRROR_ADDRESSES 16
 
-struct hostnet_mirror {
+/* The host interfaces the guest deleted the mirror of. */
+#define HOSTMIRROR_UNMIRRORED 32
+
+DEFINE_MUTEX(hostnet_snapshot_lock);
+struct hostnet_snapshot *hostnet_latest;
+
+static struct work_struct hostnet_refresh_work;
+static struct work_struct hostnet_reapply_work;
+/* The driver itself is changing mirrors; RTNL. */
+static bool hostmirror_applying;
+static bool hostnet_mirrors_enabled __ro_after_init;
+static bool hostnet_proxy_enabled __ro_after_init;
+
+struct hostmirror {
+	struct net_device *dev;
+	/* hostmirror_list; RTNL. */
 	struct list_head node;
-	struct net_device *device;
+	/* The host interface it was made for, or 0 when it follows the
+	 * primary. */
 	u32 host_index;
+	char host_name[DARWIN_UML_HNET_NAME_SIZE];
+	bool primary;
+	bool automatic;
+	bool fakedhcp;
+	/* The guest deleted it. */
+	bool deleted;
+	/* What it shows now, and whether that interface is present. */
+	u32 shown;
+	bool shows_something;
+	/* Whether the shown interface runs, and whether the carrier is held
+	 * off; the carrier work reads both. */
+	bool running;
+	bool holding;
+	struct delayed_work carrier;
+	struct hostnet_fakedhcp dhcp;
+	/* Its routes are to be installed again. */
+	bool reinstall;
+	/* The host routes installed on it. */
+	unsigned int routes;
+	struct darwin_uml_hnet_route *route;
 };
 
+/* Every mirror; RTNL. */
+static LIST_HEAD(hostmirror_list);
+static u32 hostmirror_unmirrored[HOSTMIRROR_UNMIRRORED];
+static unsigned int hostmirror_unmirrored_count;
+
 /* One mirror's addresses, gathered from the snapshot. */
-struct hostnet_mirror_addresses {
-	__be32 inet[HOSTNET_MIRROR_ADDRESSES];
-	u8 inet_prefix[HOSTNET_MIRROR_ADDRESSES];
+struct hostmirror_addresses {
+	__be32 inet[HOSTMIRROR_ADDRESSES];
+	u8 inet_prefix[HOSTMIRROR_ADDRESSES];
 	unsigned int inets;
-	struct in6_addr inet6[HOSTNET_MIRROR_ADDRESSES];
-	u8 inet6_prefix[HOSTNET_MIRROR_ADDRESSES];
-	bool inet6_deprecated[HOSTNET_MIRROR_ADDRESSES];
+	struct in6_addr inet6[HOSTMIRROR_ADDRESSES];
+	u8 inet6_prefix[HOSTMIRROR_ADDRESSES];
+	bool inet6_deprecated[HOSTMIRROR_ADDRESSES];
 	unsigned int inet6s;
 };
 
-struct hostnet_bootp {
-	u8 op;
-	u8 htype;
-	u8 hlen;
-	u8 hops;
-	__be32 xid;
-	__be16 secs;
-	__be16 flags;
-	__be32 ciaddr;
-	__be32 yiaddr;
-	__be32 siaddr;
-	__be32 giaddr;
-	u8 chaddr[16];
-	u8 sname[64];
-	u8 file[128];
-	__be32 magic;
-} __packed;
+static const struct net_device_ops hostmirror_ops;
+static struct rtnl_link_ops hostmirror_link_ops;
 
-static_assert(sizeof(struct hostnet_bootp) == DHCP_FIXED_SIZE + 4);
-
-static struct hostnet *hostnet_of(struct net_device *device)
+static struct hostmirror *hostmirror_of(const struct net_device *dev)
 {
-	return *(struct hostnet **)netdev_priv(device);
+	return netdev_priv(dev);
 }
-
-static __be32 hostnet_mask(unsigned int prefix)
-{
-	return prefix == 0 ? 0 : htonl(~0u << (32 - prefix));
-}
-
-/* The lease the host's present snapshot gives. */
-static void hostnet_compute_lease(const struct darwin_uml_hnet_state *state,
-				  const struct darwin_uml_hnet_interface *ifs,
-				  unsigned int interfaces,
-				  const struct darwin_uml_hnet_address *addrs,
-				  unsigned int addresses,
-				  struct hostnet_lease *lease)
-{
-	const struct darwin_uml_hnet_address *chosen = NULL;
-	unsigned int prefix = 29;
-	__be32 network;
-	__be32 gateway;
-	unsigned int index;
-
-	memset(lease, 0, sizeof(*lease));
-	lease->address = htonl(0xc0000002); /* 192.0.0.2 */
-	lease->mtu = ETH_DATA_LEN;
-	for (index = 0; index < addresses; ++index) {
-		const struct darwin_uml_hnet_address *a = &addrs[index];
-
-		if (a->interface != state->primary ||
-		    a->family != DARWIN_UML_HNET_INET || a->prefix > 32)
-			continue;
-		if (!chosen || ((chosen->flags &
-				 DARWIN_UML_HNET_ADDRESS_DEPRECATED) &&
-				!(a->flags & DARWIN_UML_HNET_ADDRESS_DEPRECATED)))
-			chosen = a;
-	}
-	if (chosen && state->primary != 0) {
-		memcpy(&lease->address, chosen->address, 4);
-		prefix = chosen->prefix;
-		/* A point-to-point or host address leaves no room for a
-		 * router: the guest is told of a /24 around it. */
-		if (prefix > 30)
-			prefix = 24;
-	}
-	for (index = 0; index < interfaces; ++index)
-		if (ifs[index].index == state->primary && ifs[index].mtu >= 576)
-			lease->mtu = min_t(unsigned int, ifs[index].mtu,
-					   ETH_DATA_LEN);
-	lease->netmask = hostnet_mask(prefix);
-	network = lease->address & lease->netmask;
-	memcpy(&gateway, state->gateway, 4);
-	if (chosen && gateway != 0 && gateway != lease->address &&
-	    (gateway & lease->netmask) == network)
-		lease->router = gateway;
-	else if (htonl(ntohl(network) + 1) != lease->address)
-		lease->router = htonl(ntohl(network) + 1);
-	else
-		lease->router = htonl(ntohl(network) + 2);
-	memcpy(&lease->name_server, state->name_server, 4);
-	lease->metered = chosen &&
-		(state->path & (DARWIN_UML_HNET_PATH_EXPENSIVE |
-				DARWIN_UML_HNET_PATH_CONSTRAINED));
-}
-
-static netdev_tx_t hostnet_mirror_transmit(struct sk_buff *skb,
-					   struct net_device *device)
-{
-	device->stats.tx_dropped++;
-	dev_kfree_skb(skb);
-	return NETDEV_TX_OK;
-}
-
-static const struct net_device_ops hostnet_mirror_ops = {
-	.ndo_start_xmit = hostnet_mirror_transmit,
-};
 
 bool darwin_hostnet_mirror(const struct net_device *dev)
 {
-	return dev->netdev_ops == &hostnet_mirror_ops;
+	return dev->netdev_ops == &hostmirror_ops &&
+	       !READ_ONCE(hostmirror_of(dev)->fakedhcp);
 }
 
-static void hostnet_mirror_setup(struct net_device *device)
+static bool hostnet_link_local6(const u8 *address)
 {
-	device->netdev_ops = &hostnet_mirror_ops;
-	device->type = ARPHRD_NONE;
-	device->hard_header_len = 0;
-	device->addr_len = 0;
-	device->flags = IFF_NOARP;
-	device->priv_flags |= IFF_NO_QUEUE | IFF_NO_ADDRCONF;
-	device->min_mtu = 68;
-	device->max_mtu = 65535;
-	device->mtu = ETH_DATA_LEN;
-	device->needs_free_netdev = true;
+	return address[0] == 0xfe && (address[1] & 0xc0) == 0x80;
 }
 
-static bool hostnet_link_local(const struct darwin_uml_hnet_address *a)
+/* Whether a host interface gets an automatic mirror. */
+static bool hostmirror_eligible(const struct hostnet_snapshot *snapshot,
+				const struct darwin_uml_hnet_interface *i)
 {
-	if (a->family == DARWIN_UML_HNET_INET)
-		return a->address[0] == 169 && a->address[1] == 254;
-	return a->address[0] == 0xfe && (a->address[1] & 0xc0) == 0x80;
+	return (i->flags & DARWIN_UML_HNET_UP) &&
+	       i->kind != DARWIN_UML_HNET_KIND_LOOPBACK && i->index != 0 &&
+	       strnlen(i->name, sizeof(i->name)) < sizeof(i->name) &&
+	       dev_valid_name(i->name) && strncmp(i->name, "ipsec", 5) &&
+	       hostnet_routable(snapshot, i->index);
 }
 
-/* Whether the host's interface is mirrored: up, not loopback, not the
- * primary (whose address the station leases), with an address beyond
- * link-local, which the host's own service tunnels have not. A name that
- * begins "ipsec" is never mirrored: Android's netd owns the prefix for its
- * XFRM interfaces and deletes each one at its start, which a mirror refuses,
- * and an iPhone's carrier IPsec tunnels carry such names. */
-static bool hostnet_mirrored(const struct darwin_uml_hnet_state *state,
-			     const struct darwin_uml_hnet_interface *i,
-			     const struct darwin_uml_hnet_address *addresses,
-			     unsigned int count)
+static bool hostmirror_unmirrored_has(u32 index)
 {
-	unsigned int index;
+	unsigned int i;
 
-	if (!(i->flags & DARWIN_UML_HNET_UP) ||
-	    i->kind == DARWIN_UML_HNET_KIND_LOOPBACK || i->index == 0 ||
-	    i->index == state->primary ||
-	    strnlen(i->name, sizeof(i->name)) == sizeof(i->name) ||
-	    !dev_valid_name(i->name) || !strncmp(i->name, "ipsec", 5))
-		return false;
-	for (index = 0; index < count; index++)
-		if (addresses[index].interface == i->index &&
-		    !hostnet_link_local(&addresses[index]))
+	for (i = 0; i < hostmirror_unmirrored_count; i++)
+		if (hostmirror_unmirrored[i] == index)
 			return true;
 	return false;
 }
 
-static void hostnet_mirror_apply(struct net_device *device,
-				 const struct darwin_uml_hnet_interface *i,
-				 const struct darwin_uml_hnet_address *addresses,
-				 unsigned int count,
-				 struct hostnet_mirror_addresses *wanted)
+static void hostmirror_unmirrored_drop(u32 index)
 {
-	unsigned int mtu = clamp_t(unsigned int, i->mtu, 68, 65535);
-	unsigned int index;
+	unsigned int i;
 
-	memset(wanted, 0, sizeof(*wanted));
-	for (index = 0; index < count; index++) {
-		const struct darwin_uml_hnet_address *a = &addresses[index];
+	for (i = 0; i < hostmirror_unmirrored_count; i++)
+		if (hostmirror_unmirrored[i] == index) {
+			hostmirror_unmirrored[i] =
+				hostmirror_unmirrored[--hostmirror_unmirrored_count];
+			return;
+		}
+}
 
-		if (a->interface != i->index)
+static bool hostmirror_maps(u32 index)
+{
+	struct hostmirror *m;
+
+	list_for_each_entry(m, &hostmirror_list, node)
+		if (!m->primary && m->host_index == index)
+			return true;
+	return false;
+}
+
+static void hostmirror_carrier_work(struct work_struct *work)
+{
+	struct hostmirror *m = container_of(work, struct hostmirror,
+					    carrier.work);
+
+	WRITE_ONCE(m->holding, false);
+	if (READ_ONCE(m->running))
+		netif_carrier_on(m->dev);
+}
+
+static void hostmirror_hold_carrier(struct hostmirror *m)
+{
+	WRITE_ONCE(m->holding, true);
+	netif_carrier_off(m->dev);
+	mod_delayed_work(system_wq, &m->carrier, HOSTMIRROR_CARRIER_HOLD);
+}
+
+static bool hostmirror_route_usable(const struct darwin_uml_hnet_route *r)
+{
+	if (r->family == DARWIN_UML_HNET_INET)
+		return r->prefix <= 32 && r->destination[0] < 224 &&
+		       !(r->destination[0] == 169 && r->destination[1] == 254 &&
+			 r->prefix >= 16) &&
+		       r->destination[0] != 127;
+	return r->family == DARWIN_UML_HNET_INET6 && r->prefix <= 128 &&
+	       r->destination[0] != 0xff &&
+	       !(hostnet_link_local6(r->destination) && r->prefix >= 10) &&
+	       !(r->prefix == 128 &&
+		 ipv6_addr_loopback((const struct in6_addr *)r->destination));
+}
+
+static int hostmirror_route4(struct net_device *dev,
+			     const struct darwin_uml_hnet_route *r, bool add)
+{
+	struct net *net = dev_net(dev);
+	struct fib_config cfg = {
+		.fc_dst_len = r->prefix,
+		.fc_protocol = RTPROT_KERNEL,
+		.fc_type = RTN_UNICAST,
+		.fc_table = RT_TABLE_MAIN,
+		.fc_oif = dev->ifindex,
+		.fc_nlinfo.nl_net = net,
+	};
+	struct fib_table *table;
+
+	memcpy(&cfg.fc_dst, r->destination, 4);
+	cfg.fc_dst &= inet_make_mask(r->prefix);
+	if (r->flags & DARWIN_UML_HNET_ROUTE_GATEWAY) {
+		memcpy(&cfg.fc_gw4, r->gateway, 4);
+		cfg.fc_gw_family = AF_INET;
+		cfg.fc_flags = RTNH_F_ONLINK;
+		cfg.fc_scope = RT_SCOPE_UNIVERSE;
+	} else {
+		cfg.fc_scope = RT_SCOPE_LINK;
+	}
+	if (add) {
+		cfg.fc_nlflags = NLM_F_CREATE | NLM_F_APPEND;
+		table = fib_new_table(net, RT_TABLE_MAIN);
+		return table ? fib_table_insert(net, table, &cfg, NULL) :
+			-ENOBUFS;
+	}
+	cfg.fc_scope = RT_SCOPE_NOWHERE;
+	table = fib_get_table(net, RT_TABLE_MAIN);
+	return table ? fib_table_delete(net, table, &cfg, NULL) : -ESRCH;
+}
+
+static int hostmirror_route6(struct net_device *dev,
+			     const struct darwin_uml_hnet_route *r, bool add)
+{
+#if IS_ENABLED(CONFIG_IPV6)
+	struct fib6_config cfg = {
+		.fc_table = RT6_TABLE_MAIN,
+		.fc_metric = IP6_RT_PRIO_USER,
+		.fc_ifindex = dev->ifindex,
+		.fc_dst_len = r->prefix,
+		.fc_flags = RTF_UP,
+		.fc_protocol = RTPROT_KERNEL,
+		.fc_type = RTN_UNICAST,
+		.fc_nlinfo.nl_net = dev_net(dev),
+	};
+
+	memcpy(&cfg.fc_dst, r->destination, 16);
+	ipv6_addr_prefix(&cfg.fc_dst, &cfg.fc_dst, r->prefix);
+	if (r->flags & DARWIN_UML_HNET_ROUTE_GATEWAY) {
+		memcpy(&cfg.fc_gateway, r->gateway, 16);
+		cfg.fc_flags |= RTF_GATEWAY | RTNH_F_ONLINK;
+	}
+	return add ? ip6_route_add(&cfg, GFP_KERNEL, NULL) :
+		darwin_hostnet_route6_del(&cfg);
+#else
+	return -EAFNOSUPPORT;
+#endif
+}
+
+static int hostmirror_route(struct net_device *dev,
+			    const struct darwin_uml_hnet_route *r, bool add)
+{
+	return r->family == DARWIN_UML_HNET_INET ?
+		hostmirror_route4(dev, r, add) : hostmirror_route6(dev, r, add);
+}
+
+static bool hostmirror_same_route(const struct darwin_uml_hnet_route *a,
+				  const struct darwin_uml_hnet_route *b)
+{
+	return a->family == b->family && a->prefix == b->prefix &&
+	       a->flags == b->flags &&
+	       !memcmp(a->destination, b->destination, 16) &&
+	       !memcmp(a->gateway, b->gateway, 16);
+}
+
+/* Makes the mirror's routes those of the host interface it shows; none
+ * with `index` 0.  `again` installs every one again. */
+static void hostmirror_set_routes(struct hostmirror *m,
+				  const struct hostnet_snapshot *snapshot,
+				  u32 index, bool again)
+{
+	struct darwin_uml_hnet_route *wanted;
+	unsigned int count = 0;
+	unsigned int installed = 0;
+	unsigned int i, k;
+
+	wanted = kcalloc(HOSTNET_ROUTES, sizeof(*wanted), GFP_KERNEL);
+	if (!wanted)
+		return;
+	for (i = 0; index && snapshot && i < snapshot->routes; i++) {
+		const struct darwin_uml_hnet_route *r = &snapshot->route[i];
+		bool known = false;
+
+		if (r->interface != index || !hostmirror_route_usable(r))
+			continue;
+		for (k = 0; k < count; k++)
+			known |= hostmirror_same_route(&wanted[k], r);
+		if (!known)
+			wanted[count++] = *r;
+	}
+	for (i = 0; i < m->routes; i++) {
+		bool kept = false;
+
+		for (k = 0; k < count; k++)
+			kept |= hostmirror_same_route(&m->route[i], &wanted[k]);
+		if (!kept)
+			hostmirror_route(m->dev, &m->route[i], false);
+	}
+	/* `wanted` becomes the list of routes in place. */
+	for (k = 0; k < count; k++) {
+		bool present = false;
+		int error = 0;
+
+		for (i = 0; !again && i < m->routes; i++)
+			present |= hostmirror_same_route(&m->route[i], &wanted[k]);
+		if (!present)
+			error = hostmirror_route(m->dev, &wanted[k], true);
+		if (error && error != -EEXIST) {
+			netdev_dbg(m->dev, "cannot mirror a host route (%d)\n",
+				   error);
+			continue;
+		}
+		wanted[installed++] = wanted[k];
+	}
+	kfree(m->route);
+	m->route = installed ? kmemdup(wanted, installed * sizeof(*wanted),
+				       GFP_KERNEL) : NULL;
+	m->routes = m->route ? installed : 0;
+	kfree(wanted);
+}
+
+/* Makes the mirror's addresses those of the host interface it shows. */
+static void hostmirror_set_addresses(struct hostmirror *m,
+				     const struct hostnet_snapshot *snapshot,
+				     u32 index)
+{
+	struct hostmirror_addresses *wanted;
+	unsigned int i;
+
+	wanted = kzalloc(sizeof(*wanted), GFP_KERNEL);
+	if (!wanted)
+		return;
+	for (i = 0; index && snapshot && i < snapshot->addresses; i++) {
+		const struct darwin_uml_hnet_address *a = &snapshot->address[i];
+
+		if (a->interface != index)
 			continue;
 		if (a->family == DARWIN_UML_HNET_INET &&
-		    wanted->inets < HOSTNET_MIRROR_ADDRESSES) {
+		    wanted->inets < HOSTMIRROR_ADDRESSES) {
 			memcpy(&wanted->inet[wanted->inets], a->address, 4);
 			wanted->inet_prefix[wanted->inets++] = a->prefix;
 		} else if (a->family == DARWIN_UML_HNET_INET6 &&
-			   wanted->inet6s < HOSTNET_MIRROR_ADDRESSES) {
+			   wanted->inet6s < HOSTMIRROR_ADDRESSES) {
 			memcpy(&wanted->inet6[wanted->inet6s], a->address, 16);
 			wanted->inet6_prefix[wanted->inet6s] = a->prefix;
 			wanted->inet6_deprecated[wanted->inet6s++] =
 				a->flags & DARWIN_UML_HNET_ADDRESS_DEPRECATED;
 		}
 	}
-	if (i->mtu && device->mtu != mtu)
-		dev_set_mtu(device, mtu);
-	if (!(device->flags & IFF_UP))
-		dev_change_flags(device, device->flags | IFF_UP, NULL);
-	if (i->flags & DARWIN_UML_HNET_RUNNING)
-		netif_carrier_on(device);
-	else
-		netif_carrier_off(device);
-	devinet_mirror_set(device, wanted->inet, wanted->inet_prefix,
+	devinet_mirror_set(m->dev, wanted->inet, wanted->inet_prefix,
 			   wanted->inets);
 #if IS_ENABLED(CONFIG_IPV6)
-	addrconf_mirror_set(device, wanted->inet6, wanted->inet6_prefix,
+	addrconf_mirror_set(m->dev, wanted->inet6, wanted->inet6_prefix,
 			    wanted->inet6_deprecated, wanted->inet6s);
 #endif
-}
-
-static struct net_device *
-hostnet_mirror_create(const struct darwin_uml_hnet_interface *i)
-{
-	struct net_device *device;
-
-	/* A name the guest already uses stays the guest's. */
-	if (__dev_get_by_name(&init_net, i->name))
-		return NULL;
-	device = alloc_netdev(0, i->name, NET_NAME_PREDICTABLE,
-			      hostnet_mirror_setup);
-	if (!device)
-		return NULL;
-	if (i->flags & DARWIN_UML_HNET_POINTOPOINT)
-		device->flags |= IFF_POINTOPOINT;
-	if (i->flags & DARWIN_UML_HNET_MULTICAST)
-		device->flags |= IFF_MULTICAST;
-	if (i->flags & DARWIN_UML_HNET_BROADCAST)
-		device->flags |= IFF_BROADCAST;
-	if (register_netdevice(device)) {
-		free_netdev(device);
-		return NULL;
-	}
-#if IS_ENABLED(CONFIG_IPV6)
-	{
-		struct inet6_dev *idev = __in6_dev_get(device);
-
-		/* The host decides the mirror's IPv6, not the guest's
-		 * default. */
-		if (idev)
-			WRITE_ONCE(idev->cnf.disable_ipv6, 0);
-	}
-#endif
-	return device;
-}
-
-/* Makes the mirrors those of the snapshot's interfaces. */
-static void hostnet_sync_mirrors(struct hostnet *hn,
-				 const struct darwin_uml_hnet_state *state,
-				 const struct darwin_uml_hnet_interface *ifs,
-				 unsigned int interfaces,
-				 const struct darwin_uml_hnet_address *addrs,
-				 unsigned int addresses)
-{
-	struct hostnet_mirror_addresses *wanted;
-	struct hostnet_mirror *mirror, *next;
-	unsigned int index;
-
-	wanted = kmalloc(sizeof(*wanted), GFP_KERNEL);
-	if (!wanted)
-		return;
-	rtnl_lock();
-	list_for_each_entry_safe(mirror, next, &hn->mirrors, node) {
-		bool kept = false;
-
-		for (index = 0; index < interfaces; index++)
-			kept |= ifs[index].index == mirror->host_index &&
-				!strcmp(ifs[index].name, mirror->device->name) &&
-				hostnet_mirrored(state, &ifs[index], addrs,
-						 addresses);
-		if (kept)
-			continue;
-		unregister_netdevice(mirror->device);
-		list_del(&mirror->node);
-		kfree(mirror);
-	}
-	for (index = 0; index < interfaces; index++) {
-		const struct darwin_uml_hnet_interface *i = &ifs[index];
-		struct net_device *device = NULL;
-
-		if (!hostnet_mirrored(state, i, addrs, addresses))
-			continue;
-		list_for_each_entry(mirror, &hn->mirrors, node)
-			if (mirror->host_index == i->index)
-				device = mirror->device;
-		if (!device) {
-			mirror = kzalloc(sizeof(*mirror), GFP_KERNEL);
-			if (!mirror)
-				continue;
-			device = hostnet_mirror_create(i);
-			if (!device) {
-				kfree(mirror);
-				continue;
-			}
-			mirror->device = device;
-			mirror->host_index = i->index;
-			list_add_tail(&mirror->node, &hn->mirrors);
-		}
-		hostnet_mirror_apply(device, i, addrs, addresses, wanted);
-	}
-	rtnl_unlock();
 	kfree(wanted);
 }
 
-static void hostnet_carrier_on(struct work_struct *work)
+/* Lets the guest's own stack own the device's IPv6, or gives it back to
+ * the host. */
+static void hostmirror_set_ipv6(struct hostmirror *m)
 {
-	struct hostnet *hn = container_of(work, struct hostnet, carrier.work);
+#if IS_ENABLED(CONFIG_IPV6)
+	struct inet6_dev *idev = __in6_dev_get(m->dev);
 
-	netif_carrier_on(hn->device);
-}
-
-static void hostnet_refresh(struct work_struct *work)
-{
-	struct hostnet *hn = container_of(work, struct hostnet, refresh);
-	struct darwin_uml_hnet_interface *interfaces;
-	struct darwin_uml_hnet_address *addresses;
-	struct darwin_uml_hnet_state state;
-	struct hostnet_lease lease;
-	bool changed;
-	int result;
-
-	interfaces = kcalloc(HOSTNET_INTERFACES, sizeof(*interfaces),
-			     GFP_KERNEL);
-	addresses = kcalloc(HOSTNET_ADDRESSES, sizeof(*addresses), GFP_KERNEL);
-	if (!interfaces || !addresses)
-		goto out;
-	result = darwin_uml_hnet_read(&state, interfaces, HOSTNET_INTERFACES,
-				      addresses, HOSTNET_ADDRESSES);
-	if (result < 0) {
-		netdev_warn(hn->device, "cannot read the host network (%d)\n",
-			    result);
-		goto out;
-	}
-	if (hn->registered)
-		hostnet_sync_mirrors(hn, &state, interfaces,
-				     min_t(u32, state.interfaces,
-					   HOSTNET_INTERFACES),
-				     addresses,
-				     min_t(u32, state.addresses,
-					   HOSTNET_ADDRESSES));
-	/* While the host has no network the station keeps its lease, so a
-	 * path that drops and comes back as it was costs no reconnect. */
-	if (hn->leased && !(state.path & DARWIN_UML_HNET_PATH_SATISFIED))
-		goto out;
-	hostnet_compute_lease(&state, interfaces,
-			      min_t(u32, state.interfaces, HOSTNET_INTERFACES),
-			      addresses,
-			      min_t(u32, state.addresses, HOSTNET_ADDRESSES),
-			      &lease);
-	spin_lock_bh(&hn->lock);
-	changed = hn->leased && memcmp(&hn->lease, &lease, sizeof(lease));
-	hn->lease = lease;
-	hn->leased = true;
-	spin_unlock_bh(&hn->lock);
-	if (changed) {
-		netdev_info(hn->device, "the host's lease is now %pI4/%pI4\n",
-			    &lease.address, &lease.netmask);
-		netif_carrier_off(hn->device);
-		mod_delayed_work(system_wq, &hn->carrier, HOSTNET_CARRIER_HOLD);
-	}
-out:
-	kfree(addresses);
-	kfree(interfaces);
-}
-
-static irqreturn_t hostnet_interrupt(int irq, void *data)
-{
-	struct hostnet *hn = data;
-	struct darwin_uml_hnet_state state;
-
-	(void)irq;
-	/* The descriptor is level triggered: reading the state with no room
-	 * for the lists quiets it, and the work reads the whole snapshot. */
-	darwin_uml_hnet_read(&state, NULL, 0, NULL, 0);
-	schedule_work(&hn->refresh);
-	return IRQ_HANDLED;
-}
-
-/* The frame's own EtherType: a packet socket may leave skb->protocol 0. */
-static __be16 hostnet_ethertype(const struct sk_buff *skb)
-{
-	return skb->len < ETH_HLEN ? 0 :
-		((const struct ethhdr *)skb->data)->h_proto;
-}
-
-static void hostnet_deliver(struct net_device *device, struct sk_buff *skb)
-{
-	skb->protocol = eth_type_trans(skb, device);
-	device->stats.rx_packets++;
-	device->stats.rx_bytes += skb->len + ETH_HLEN;
-	netif_rx(skb);
-}
-
-static u8 *hostnet_option(u8 *cursor, u8 code, const void *value, u8 length)
-{
-	*cursor++ = code;
-	*cursor++ = length;
-	memcpy(cursor, value, length);
-	return cursor + length;
-}
-
-/* `grant` gives the lease; an INFORM gets the network's parameters only. */
-static void hostnet_dhcp_reply(struct net_device *device,
-			       const struct hostnet_bootp *request, u8 type,
-			       bool grant, const struct hostnet_lease *lease)
-{
-	struct hostnet *hn = hostnet_of(device);
-	struct hostnet_bootp *reply;
-	unsigned int length;
-	struct sk_buff *skb;
-	struct udphdr *udp;
-	struct iphdr *ip;
-	struct ethhdr *eth;
-	u8 *cursor;
-	u8 *options;
-	__be32 value;
-
-	/* Fixed part, cookie and at most 80 bytes of options. */
-	length = max_t(unsigned int, sizeof(*reply) + 80, DHCP_MINIMUM_REPLY);
-	skb = netdev_alloc_skb_ip_align(device, ETH_HLEN + sizeof(*ip) +
-					sizeof(*udp) + length);
-	if (!skb)
+	if (m->fakedhcp) {
+		m->dev->priv_flags &= ~IFF_NO_ADDRCONF;
 		return;
-	eth = skb_put_zero(skb, ETH_HLEN);
-	ip = skb_put_zero(skb, sizeof(*ip));
-	udp = skb_put_zero(skb, sizeof(*udp));
-	reply = skb_put_zero(skb, length);
-
-	reply->op = 2;
-	reply->htype = request->htype;
-	reply->hlen = request->hlen;
-	reply->xid = request->xid;
-	reply->flags = request->flags;
-	reply->ciaddr = type == DHCP_NAK ? 0 : request->ciaddr;
-	if (grant)
-		reply->yiaddr = lease->address;
-	memcpy(reply->chaddr, request->chaddr, sizeof(reply->chaddr));
-	reply->magic = htonl(DHCP_MAGIC);
-	options = cursor = (u8 *)(reply + 1);
-	cursor = hostnet_option(cursor, DHCP_OPTION_MESSAGE_TYPE, &type, 1);
-	cursor = hostnet_option(cursor, DHCP_OPTION_SERVER, &lease->router, 4);
-	if (type != DHCP_NAK) {
-		if (grant) {
-			value = htonl(0xffffffff);
-			cursor = hostnet_option(cursor, DHCP_OPTION_LEASE_TIME,
-						&value, 4);
-		}
-		cursor = hostnet_option(cursor, DHCP_OPTION_SUBNET_MASK,
-					&lease->netmask, 4);
-		cursor = hostnet_option(cursor, DHCP_OPTION_ROUTER,
-					&lease->router, 4);
-		value = lease->address | ~lease->netmask;
-		cursor = hostnet_option(cursor, DHCP_OPTION_BROADCAST, &value, 4);
-		if (lease->name_server)
-			cursor = hostnet_option(cursor, DHCP_OPTION_DNS,
-						&lease->name_server, 4);
-		{
-			__be16 mtu = htons(lease->mtu);
-
-			cursor = hostnet_option(cursor, DHCP_OPTION_MTU, &mtu, 2);
-		}
-		if (lease->metered)
-			cursor = hostnet_option(cursor, DHCP_OPTION_VENDOR,
-						hostnet_metered_hint,
-						sizeof(hostnet_metered_hint) - 1);
 	}
-	*cursor++ = DHCP_OPTION_END;
-	WARN_ON_ONCE(cursor - options > 80);
-
-	udp->source = htons(DHCP_SERVER_PORT);
-	udp->dest = htons(DHCP_CLIENT_PORT);
-	udp->len = htons(sizeof(*udp) + length);
-	udp->check = 0;
-
-	ip->version = 4;
-	ip->ihl = 5;
-	ip->tot_len = htons(sizeof(*ip) + sizeof(*udp) + length);
-	ip->ttl = 64;
-	ip->protocol = IPPROTO_UDP;
-	ip->saddr = lease->router;
-	ip->daddr = htonl(INADDR_BROADCAST);
-	ip->check = ip_fast_csum((u8 *)ip, ip->ihl);
-	udp->check = csum_tcpudp_magic(ip->saddr, ip->daddr,
-				       sizeof(*udp) + length, IPPROTO_UDP,
-				       csum_partial(udp, sizeof(*udp) + length,
-						    0));
-	if (udp->check == 0)
-		udp->check = CSUM_MANGLED_0;
-
-	memcpy(eth->h_dest, request->chaddr, ETH_ALEN);
-	memcpy(eth->h_source, hn->server_mac, ETH_ALEN);
-	eth->h_proto = htons(ETH_P_IP);
-	hostnet_deliver(device, skb);
+	m->dev->priv_flags |= IFF_NO_ADDRCONF;
+	/* The host decides a read-only mirror's IPv6, not the guest's
+	 * default. */
+	if (idev)
+		WRITE_ONCE(idev->cnf.disable_ipv6, 0);
+#endif
 }
 
-/* Answers a station's DHCP request; false when the frame is not one. */
-static bool hostnet_dhcp(struct net_device *device, struct sk_buff *skb)
+/* Shows the snapshot on one mirror; `again` reinstalls its routes. RTNL. */
+static void hostmirror_apply(struct hostmirror *m,
+			     const struct hostnet_snapshot *snapshot,
+			     bool again)
 {
-	struct hostnet *hn = hostnet_of(device);
-	const struct hostnet_bootp *request;
-	struct hostnet_lease lease;
-	const struct udphdr *udp;
-	const struct iphdr *ip;
-	__be32 requested = 0;
-	__be32 server = 0;
-	unsigned int offset;
-	unsigned int end;
-	u8 type = 0;
-	u8 *data;
+	const struct darwin_uml_hnet_interface *i = NULL;
+	u32 shown = 0;
+	bool hold = false;
+	unsigned int mtu;
 
-	if (hostnet_ethertype(skb) != htons(ETH_P_IP) ||
-	    skb_linearize(skb) != 0 ||
-	    skb->len < ETH_HLEN + sizeof(*ip) + sizeof(*udp) + sizeof(*request))
-		return false;
-	data = skb->data + ETH_HLEN;
-	ip = (const struct iphdr *)data;
-	if (ip->version != 4 || ip->ihl < 5 || ip->protocol != IPPROTO_UDP ||
-	    ip_is_fragment(ip))
-		return false;
-	offset = ETH_HLEN + ip->ihl * 4;
-	if (skb->len < offset + sizeof(*udp) + sizeof(*request))
-		return false;
-	udp = (const struct udphdr *)(skb->data + offset);
-	if (udp->dest != htons(DHCP_SERVER_PORT))
-		return false;
-	offset += sizeof(*udp);
-	request = (const struct hostnet_bootp *)(skb->data + offset);
-	if (request->op != 1 || request->htype != ARPHRD_ETHER ||
-	    request->hlen != ETH_ALEN || request->magic != htonl(DHCP_MAGIC))
-		return true;
-	end = min_t(unsigned int, skb->len,
-		    offset + ntohs(udp->len) - sizeof(*udp));
-	offset += sizeof(*request);
-	while (offset < end) {
-		const u8 code = skb->data[offset];
-		u8 length;
+	hostmirror_applying = true;
+	again |= m->reinstall;
+	m->reinstall = false;
+	if (snapshot) {
+		shown = m->primary ? snapshot->state.primary : m->host_index;
+		i = shown ? hostnet_interface(snapshot, shown) : NULL;
+	}
+	/* The primary moved to another interface; a host without one keeps
+	 * what it showed. */
+	if (m->primary && m->shows_something && shown && shown != m->shown)
+		hold = true;
+	m->shown = shown;
+	m->shows_something = i != NULL;
 
-		if (code == DHCP_OPTION_END)
-			break;
-		if (code == DHCP_OPTION_PAD) {
-			++offset;
-			continue;
+	mtu = i ? clamp_t(unsigned int, i->mtu, 68, 65535) : 0;
+	if (i && i->mtu && !m->fakedhcp && m->dev->mtu != mtu)
+		dev_set_mtu(m->dev, mtu);
+	if (m->automatic && !(m->dev->flags & IFF_UP))
+		dev_change_flags(m->dev, m->dev->flags | IFF_UP, NULL);
+
+	if (!m->fakedhcp) {
+		hostmirror_set_addresses(m, snapshot, i ? shown : 0);
+		hostmirror_set_routes(m, snapshot, i ? shown : 0, again);
+	} else if (snapshot && (!m->dhcp.leased ||
+				(snapshot->state.path &
+				 DARWIN_UML_HNET_PATH_SATISFIED))) {
+		struct hostnet_lease lease;
+
+		/* While the host has no network the lease stays, so a path
+		 * that drops and comes back as it was costs no reconnect. */
+		hostnet_compute_lease(snapshot, shown, &lease);
+		if (hostnet_fakedhcp_set(&m->dhcp, &lease)) {
+			netdev_info(m->dev, "the host's lease is now %pI4/%pI4\n",
+				    &lease.address, &lease.netmask);
+			hold = true;
 		}
-		if (offset + 2 > end)
-			break;
-		length = skb->data[offset + 1];
-		if (offset + 2 + length > end)
-			break;
-		if (code == DHCP_OPTION_MESSAGE_TYPE && length == 1)
-			type = skb->data[offset + 2];
-		else if (code == DHCP_OPTION_REQUESTED_ADDRESS && length == 4)
-			memcpy(&requested, &skb->data[offset + 2], 4);
-		else if (code == DHCP_OPTION_SERVER && length == 4)
-			memcpy(&server, &skb->data[offset + 2], 4);
-		offset += 2 + length;
 	}
-	spin_lock_bh(&hn->lock);
-	lease = hn->lease;
-	if (!hn->leased)
-		type = 0;
-	spin_unlock_bh(&hn->lock);
-
-	switch (type) {
-	case DHCP_DISCOVER:
-		hostnet_dhcp_reply(device, request, DHCP_OFFER, true, &lease);
-		break;
-	case DHCP_REQUEST:
-		/* A request that chose another server is not ours to answer. */
-		if (server && server != lease.router)
-			break;
-		if (!requested)
-			requested = request->ciaddr;
-		if (requested == lease.address)
-			hostnet_dhcp_reply(device, request, DHCP_ACK, true,
-					   &lease);
-		else
-			hostnet_dhcp_reply(device, request, DHCP_NAK, false,
-					   &lease);
-		break;
-	case DHCP_INFORM:
-		hostnet_dhcp_reply(device, request, DHCP_ACK, false, &lease);
-		break;
-	default:
-		/* Releases and declines change nothing: the lease is the
-		 * host's. */
-		break;
-	}
-	return true;
+	/* A leased primary keeps its carrier while the host has no network,
+	 * so a path that drops and comes back costs the guest no reconnect. */
+	if (m->fakedhcp && m->primary)
+		WRITE_ONCE(m->running, m->dhcp.leased);
+	else
+		WRITE_ONCE(m->running, i && (i->flags & DARWIN_UML_HNET_UP) &&
+			   ((i->flags & DARWIN_UML_HNET_RUNNING) || m->fakedhcp));
+	if (hold)
+		hostmirror_hold_carrier(m);
+	else if (READ_ONCE(m->running) && !READ_ONCE(m->holding))
+		netif_carrier_on(m->dev);
+	else if (!READ_ONCE(m->running))
+		netif_carrier_off(m->dev);
+	hostmirror_applying = false;
 }
 
-/* Answers an ARP request for any address but the station's own. */
-static bool hostnet_arp(struct net_device *device, struct sk_buff *skb)
+static void hostmirror_set_fakedhcp(struct hostmirror *m, bool on)
 {
-	struct hostnet *hn = hostnet_of(device);
-	struct sk_buff *reply;
-	struct arphdr *arp;
-	__be32 sender_ip;
-	__be32 target_ip;
-	__be32 own;
-	u8 sender_mac[ETH_ALEN];
-	u8 *payload;
+	unsigned int flags = m->dev->flags;
 
-	if (hostnet_ethertype(skb) != htons(ETH_P_ARP) ||
-	    skb_linearize(skb) != 0 ||
-	    skb->len < ETH_HLEN + sizeof(*arp) + 2 * (ETH_ALEN + 4))
-		return false;
-	arp = (struct arphdr *)(skb->data + ETH_HLEN);
-	if (arp->ar_hrd != htons(ARPHRD_ETHER) ||
-	    arp->ar_pro != htons(ETH_P_IP) || arp->ar_hln != ETH_ALEN ||
-	    arp->ar_pln != 4 || arp->ar_op != htons(ARPOP_REQUEST))
-		return true;
-	payload = (u8 *)(arp + 1);
-	memcpy(sender_mac, payload, ETH_ALEN);
-	memcpy(&sender_ip, payload + ETH_ALEN, 4);
-	memcpy(&target_ip, payload + 2 * ETH_ALEN + 4, 4);
-	spin_lock_bh(&hn->lock);
-	own = hn->leased ? hn->lease.address : 0;
-	spin_unlock_bh(&hn->lock);
-	/* A probe (no sender address) and an announcement (the sender's own
-	 * address) look for a conflict, which there never is. */
-	if (sender_ip == 0 || target_ip == sender_ip || target_ip == own)
-		return true;
-
-	reply = netdev_alloc_skb_ip_align(device, ETH_HLEN + sizeof(*arp) +
-					  2 * (ETH_ALEN + 4));
-	if (!reply)
-		return true;
-	{
-		struct ethhdr *eth = skb_put_zero(reply, ETH_HLEN);
-		struct arphdr *answer = skb_put_zero(reply, sizeof(*answer));
-		u8 *cursor = skb_put_zero(reply, 2 * (ETH_ALEN + 4));
-
-		memcpy(eth->h_dest, sender_mac, ETH_ALEN);
-		memcpy(eth->h_source, hn->server_mac, ETH_ALEN);
-		eth->h_proto = htons(ETH_P_ARP);
-		*answer = *arp;
-		answer->ar_op = htons(ARPOP_REPLY);
-		memcpy(cursor, hn->server_mac, ETH_ALEN);
-		memcpy(cursor + ETH_ALEN, &target_ip, 4);
-		memcpy(cursor + ETH_ALEN + 4, sender_mac, ETH_ALEN);
-		memcpy(cursor + 2 * ETH_ALEN + 4, &sender_ip, 4);
+	if (m->fakedhcp == on)
+		return;
+	if (on) {
+		/* The guest's own addresses replace the host's. */
+		hostmirror_set_addresses(m, NULL, 0);
+		hostmirror_set_routes(m, NULL, 0, false);
+		WRITE_ONCE(m->fakedhcp, true);
+		flags &= ~IFF_NOARP;
+	} else {
+		WRITE_ONCE(m->fakedhcp, false);
+		m->dhcp.leased = false;
+		flags |= IFF_NOARP;
 	}
-	hostnet_deliver(device, reply);
-	return true;
+	hostmirror_set_ipv6(m);
+	if (flags != m->dev->flags)
+		dev_change_flags(m->dev, flags, NULL);
+	mutex_lock(&hostnet_snapshot_lock);
+	hostmirror_apply(m, hostnet_latest, false);
+	mutex_unlock(&hostnet_snapshot_lock);
+	/* A DHCP client starts again. */
+	if (on)
+		hostmirror_hold_carrier(m);
 }
 
-static netdev_tx_t hostnet_transmit(struct sk_buff *skb,
-				    struct net_device *device)
+static netdev_tx_t hostmirror_transmit(struct sk_buff *skb,
+				       struct net_device *dev)
 {
-	device->stats.tx_packets++;
-	device->stats.tx_bytes += skb->len;
-	if (!hostnet_dhcp(device, skb))
-		hostnet_arp(device, skb);
+	struct hostmirror *m = hostmirror_of(dev);
+
+	DEV_STATS_INC(dev, tx_packets);
+	DEV_STATS_ADD(dev, tx_bytes, skb->len);
+	if (!READ_ONCE(m->fakedhcp) ||
+	    !hostnet_fakedhcp_answer(&m->dhcp, dev, skb))
+		DEV_STATS_INC(dev, tx_dropped);
 	dev_kfree_skb(skb);
 	return NETDEV_TX_OK;
 }
 
-static int hostnet_open(struct net_device *device)
+static void hostmirror_uninit(struct net_device *dev)
 {
-	netif_start_queue(device);
-	return 0;
+	struct hostmirror *m = hostmirror_of(dev);
+
+	cancel_delayed_work_sync(&m->carrier);
+	if (!list_empty(&m->node)) {
+		list_del_init(&m->node);
+		/* The interface stays unmirrored until the guest adds a
+		 * mirror for it again. */
+		if (m->deleted && !m->primary &&
+		    !hostmirror_maps(m->host_index) &&
+		    !hostmirror_unmirrored_has(m->host_index) &&
+		    hostmirror_unmirrored_count < HOSTMIRROR_UNMIRRORED)
+			hostmirror_unmirrored[hostmirror_unmirrored_count++] =
+				m->host_index;
+		/* The primary gets its automatic mirror back. */
+		if (m->primary)
+			schedule_work(&hostnet_refresh_work);
+	}
+	kfree(m->route);
+	m->route = NULL;
+	m->routes = 0;
 }
 
-static int hostnet_stop(struct net_device *device)
-{
-	netif_stop_queue(device);
-	return 0;
-}
-
-static const struct net_device_ops hostnet_device_ops = {
-	.ndo_open = hostnet_open,
-	.ndo_stop = hostnet_stop,
-	.ndo_start_xmit = hostnet_transmit,
+static const struct net_device_ops hostmirror_ops = {
+	.ndo_uninit = hostmirror_uninit,
+	.ndo_start_xmit = hostmirror_transmit,
 	.ndo_set_mac_address = eth_mac_addr,
 	.ndo_validate_addr = eth_validate_addr,
 };
 
-static int __init darwin_hostnet_init(void)
+/* Finds the host interface a name means; "primary" is index 0. */
+static int hostmirror_resolve(const char *name, u32 *index, char *host_name,
+			      struct netlink_ext_ack *extack)
 {
-	struct net_device *device;
-	struct hostnet *hn;
-	int descriptor;
+	unsigned int i;
+	int error = -ENODEV;
+
+	memset(host_name, 0, DARWIN_UML_HNET_NAME_SIZE);
+	if (!strcmp(name, "primary")) {
+		*index = 0;
+		return 0;
+	}
+	mutex_lock(&hostnet_snapshot_lock);
+	for (i = 0; hostnet_latest && i < hostnet_latest->interfaces; i++) {
+		const struct darwin_uml_hnet_interface *f =
+			&hostnet_latest->interface[i];
+
+		if (!strncmp(f->name, name, sizeof(f->name)) && f->index) {
+			*index = f->index;
+			strscpy(host_name, f->name, DARWIN_UML_HNET_NAME_SIZE);
+			error = 0;
+			break;
+		}
+	}
+	mutex_unlock(&hostnet_snapshot_lock);
+	if (error)
+		NL_SET_ERR_MSG(extack, "the host has no interface of that name");
+	return error;
+}
+
+static void hostmirror_point(struct hostmirror *m, u32 index,
+			     const char *host_name)
+{
+	if (m->primary != (index == 0))
+		schedule_work(&hostnet_refresh_work);
+	m->primary = index == 0;
+	m->host_index = index;
+	m->automatic = false;
+	memcpy(m->host_name, host_name, DARWIN_UML_HNET_NAME_SIZE);
+	if (index)
+		hostmirror_unmirrored_drop(index);
+	mutex_lock(&hostnet_snapshot_lock);
+	hostmirror_apply(m, hostnet_latest, true);
+	mutex_unlock(&hostnet_snapshot_lock);
+}
+
+static ssize_t host_show(struct device *d, struct device_attribute *attr,
+			 char *buffer)
+{
+	struct hostmirror *m = hostmirror_of(to_net_dev(d));
+
+	return sysfs_emit(buffer, "%s\n",
+			  m->primary ? "primary" : m->host_name);
+}
+
+static ssize_t host_store(struct device *d, struct device_attribute *attr,
+			  const char *buffer, size_t length)
+{
+	struct hostmirror *m = hostmirror_of(to_net_dev(d));
+	char name[DARWIN_UML_HNET_NAME_SIZE];
+	char host_name[DARWIN_UML_HNET_NAME_SIZE];
+	u32 index;
+	int error;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	if (strscpy(name, buffer, sizeof(name)) < 0)
+		return -EINVAL;
+	strim(name);
+	if (!rtnl_trylock())
+		return restart_syscall();
+	error = hostmirror_resolve(strim(name), &index, host_name, NULL);
+	if (!error)
+		hostmirror_point(m, index, host_name);
+	rtnl_unlock();
+	return error ? error : length;
+}
+
+static ssize_t fakedhcp_show(struct device *d, struct device_attribute *attr,
+			     char *buffer)
+{
+	return sysfs_emit(buffer, "%d\n",
+			  READ_ONCE(hostmirror_of(to_net_dev(d))->fakedhcp));
+}
+
+static ssize_t fakedhcp_store(struct device *d, struct device_attribute *attr,
+			      const char *buffer, size_t length)
+{
+	struct hostmirror *m = hostmirror_of(to_net_dev(d));
+	bool on;
+	int error;
+
+	if (!capable(CAP_NET_ADMIN))
+		return -EPERM;
+	error = kstrtobool(buffer, &on);
+	if (error)
+		return error;
+	if (!rtnl_trylock())
+		return restart_syscall();
+	hostmirror_set_fakedhcp(m, on);
+	rtnl_unlock();
+	return length;
+}
+
+static DEVICE_ATTR_RW(host);
+static DEVICE_ATTR_RW(fakedhcp);
+
+static struct attribute *hostmirror_attributes[] = {
+	&dev_attr_host.attr,
+	&dev_attr_fakedhcp.attr,
+	NULL,
+};
+
+static const struct attribute_group hostmirror_group = {
+	.attrs = hostmirror_attributes,
+};
+
+static void hostmirror_setup(struct net_device *dev)
+{
+	struct hostmirror *m = netdev_priv(dev);
+
+	ether_setup(dev);
+	dev->netdev_ops = &hostmirror_ops;
+	dev->rtnl_link_ops = &hostmirror_link_ops;
+	dev->flags |= IFF_NOARP;
+	dev->priv_flags |= IFF_NO_QUEUE | IFF_NO_ADDRCONF |
+			   IFF_LIVE_ADDR_CHANGE;
+	dev->min_mtu = 68;
+	dev->max_mtu = 65535;
+	dev->needs_free_netdev = true;
+	dev->sysfs_groups[0] = &hostmirror_group;
+	eth_hw_addr_random(dev);
+	m->dev = dev;
+	INIT_LIST_HEAD(&m->node);
+	INIT_DELAYED_WORK(&m->carrier, hostmirror_carrier_work);
+	hostnet_fakedhcp_init(&m->dhcp, false);
+}
+
+static const struct nla_policy hostmirror_policy[IFLA_HOSTMIRROR_MAX + 1] = {
+	[IFLA_HOSTMIRROR_HOST] = { .type = NLA_NUL_STRING,
+				   .len = DARWIN_UML_HNET_NAME_SIZE - 1 },
+	[IFLA_HOSTMIRROR_FAKEDHCP] = { .type = NLA_U8 },
+};
+
+static int hostmirror_newlink(struct net_device *dev,
+			      struct rtnl_newlink_params *params,
+			      struct netlink_ext_ack *extack)
+{
+	struct hostmirror *m = hostmirror_of(dev);
+	struct nlattr **data = params->data;
+	char host_name[DARWIN_UML_HNET_NAME_SIZE];
+	const char *name = "primary";
+	u32 index;
+	int error;
+
+	if (!hostnet_mirrors_enabled) {
+		NL_SET_ERR_MSG(extack, "host mirrors need the host network mode");
+		return -EOPNOTSUPP;
+	}
+	if (data && data[IFLA_HOSTMIRROR_HOST])
+		name = nla_data(data[IFLA_HOSTMIRROR_HOST]);
+	error = hostmirror_resolve(name, &index, host_name, extack);
+	if (error)
+		return error;
+	m->fakedhcp = data && data[IFLA_HOSTMIRROR_FAKEDHCP] &&
+		      nla_get_u8(data[IFLA_HOSTMIRROR_FAKEDHCP]);
+	if (m->fakedhcp) {
+		dev->flags &= ~IFF_NOARP;
+		dev->priv_flags &= ~IFF_NO_ADDRCONF;
+	}
+	error = register_netdevice(dev);
+	if (error)
+		return error;
+	list_add_tail(&m->node, &hostmirror_list);
+	hostmirror_set_ipv6(m);
+	hostmirror_point(m, index, host_name);
+	/* The automatic mirror of the primary goes. */
+	if (m->primary)
+		schedule_work(&hostnet_refresh_work);
+	return 0;
+}
+
+static int hostmirror_changelink(struct net_device *dev, struct nlattr *tb[],
+				 struct nlattr *data[],
+				 struct netlink_ext_ack *extack)
+{
+	struct hostmirror *m = hostmirror_of(dev);
+
+	if (data && data[IFLA_HOSTMIRROR_HOST]) {
+		char host_name[DARWIN_UML_HNET_NAME_SIZE];
+		u32 index;
+		int error = hostmirror_resolve(
+			nla_data(data[IFLA_HOSTMIRROR_HOST]), &index,
+			host_name, extack);
+
+		if (error)
+			return error;
+		hostmirror_point(m, index, host_name);
+	}
+	if (data && data[IFLA_HOSTMIRROR_FAKEDHCP])
+		hostmirror_set_fakedhcp(m,
+			nla_get_u8(data[IFLA_HOSTMIRROR_FAKEDHCP]));
+	return 0;
+}
+
+static void hostmirror_dellink(struct net_device *dev, struct list_head *head)
+{
+	hostmirror_of(dev)->deleted = true;
+	unregister_netdevice_queue(dev, head);
+}
+
+static size_t hostmirror_get_size(const struct net_device *dev)
+{
+	return nla_total_size(DARWIN_UML_HNET_NAME_SIZE) + nla_total_size(1);
+}
+
+static int hostmirror_fill_info(struct sk_buff *skb,
+				const struct net_device *dev)
+{
+	const struct hostmirror *m = hostmirror_of(dev);
+
+	if (nla_put_string(skb, IFLA_HOSTMIRROR_HOST,
+			   m->primary ? "primary" : m->host_name) ||
+	    nla_put_u8(skb, IFLA_HOSTMIRROR_FAKEDHCP, READ_ONCE(m->fakedhcp)))
+		return -EMSGSIZE;
+	return 0;
+}
+
+static struct rtnl_link_ops hostmirror_link_ops = {
+	.kind = "hostmirror",
+	.priv_size = sizeof(struct hostmirror),
+	.setup = hostmirror_setup,
+	.maxtype = IFLA_HOSTMIRROR_MAX,
+	.policy = hostmirror_policy,
+	.newlink = hostmirror_newlink,
+	.changelink = hostmirror_changelink,
+	.dellink = hostmirror_dellink,
+	.get_size = hostmirror_get_size,
+	.fill_info = hostmirror_fill_info,
+};
+
+static void hostmirror_create(const struct darwin_uml_hnet_interface *i)
+{
+	struct net_device *dev;
+	struct hostmirror *m;
+
+	/* A name the guest already uses stays the guest's. */
+	if (__dev_get_by_name(&init_net, i->name))
+		return;
+	dev = alloc_netdev(sizeof(struct hostmirror), i->name,
+			   NET_NAME_PREDICTABLE, hostmirror_setup);
+	if (!dev)
+		return;
+	m = hostmirror_of(dev);
+	m->host_index = i->index;
+	m->automatic = true;
+	memcpy(m->host_name, i->name, sizeof(m->host_name));
+	if (register_netdevice(dev)) {
+		free_netdev(dev);
+		return;
+	}
+	list_add_tail(&m->node, &hostmirror_list);
+	hostmirror_set_ipv6(m);
+}
+
+/* Whether the interface `index` gets an automatic mirror: it is eligible
+ * and no primary mirror shows it. */
+static bool hostmirror_wanted(const struct hostnet_snapshot *snapshot,
+			      const struct darwin_uml_hnet_interface *i,
+			      bool primary_mirrored)
+{
+	return i && hostmirror_eligible(snapshot, i) &&
+	       !(primary_mirrored && i->index == snapshot->state.primary);
+}
+
+/* Makes the mirrors those of the snapshot's interfaces. RTNL. */
+static void hostmirror_sync(const struct hostnet_snapshot *snapshot)
+{
+	struct hostmirror *m, *next;
+	bool primary_mirrored = false;
+	unsigned int index;
+
+	list_for_each_entry(m, &hostmirror_list, node)
+		primary_mirrored |= m->primary;
+	list_for_each_entry_safe(m, next, &hostmirror_list, node) {
+		/* One the guest renamed or turned fakedhcp on is its own. */
+		if (!m->automatic || m->fakedhcp ||
+		    strcmp(m->dev->name, m->host_name))
+			continue;
+		if (!hostmirror_wanted(snapshot,
+				       hostnet_interface(snapshot, m->host_index),
+				       primary_mirrored))
+			unregister_netdevice(m->dev);
+	}
+	for (index = 0; index < snapshot->interfaces; index++) {
+		const struct darwin_uml_hnet_interface *i =
+			&snapshot->interface[index];
+
+		if (hostmirror_wanted(snapshot, i, primary_mirrored) &&
+		    !hostmirror_maps(i->index) &&
+		    !hostmirror_unmirrored_has(i->index))
+			hostmirror_create(i);
+	}
+	list_for_each_entry(m, &hostmirror_list, node)
+		hostmirror_apply(m, snapshot, false);
+}
+
+static int hostmirror_device_event(struct notifier_block *block,
+				   unsigned long event, void *pointer)
+{
+	struct net_device *dev = netdev_notifier_info_to_dev(pointer);
+	const char *kind;
+
+	if (event == NETDEV_REGISTER && dev->rtnl_link_ops) {
+		kind = dev->rtnl_link_ops->kind;
+		if (!strcmp(kind, "tun") || !strcmp(kind, "wireguard")) {
+			pr_notice_ratelimited("Darwin host network: no %s device "
+					      "in host mode: nothing leaves the "
+					      "guest\n", kind);
+			return notifier_from_errno(-EOPNOTSUPP);
+		}
+	}
+	/* A mirror the guest brought down lost its routes; bringing it up
+	 * puts them back. */
+	if (event == NETDEV_UP && darwin_hostnet_mirror(dev) &&
+	    !hostmirror_applying) {
+		hostmirror_of(dev)->reinstall = true;
+		schedule_work(&hostnet_reapply_work);
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block hostmirror_notifier = {
+	.notifier_call = hostmirror_device_event,
+};
+
+static struct hostnet_snapshot *hostnet_read(void)
+{
+	struct hostnet_snapshot *snapshot;
 	int result;
 
-	descriptor = darwin_uml_hnet_irq_fd();
-	if (descriptor < 0)
-		return 0;
-	hn = kzalloc(sizeof(*hn), GFP_KERNEL);
-	if (!hn)
-		return -ENOMEM;
-	device = alloc_netdev(sizeof(hn), "hostlink%d", NET_NAME_ENUM,
-			      ether_setup);
-	if (!device) {
-		kfree(hn);
-		return -ENOMEM;
+	snapshot = kvzalloc(sizeof(*snapshot), GFP_KERNEL);
+	if (!snapshot)
+		return NULL;
+	result = darwin_uml_hnet_read(&snapshot->state, snapshot->interface,
+				      HOSTNET_INTERFACES, snapshot->address,
+				      HOSTNET_ADDRESSES, snapshot->route,
+				      HOSTNET_ROUTES);
+	if (result < 0) {
+		pr_warn("Darwin host network: cannot read the host's network "
+			"(%d)\n", result);
+		kvfree(snapshot);
+		return NULL;
 	}
-	*(struct hostnet **)netdev_priv(device) = hn;
-	hn->device = device;
-	spin_lock_init(&hn->lock);
-	INIT_LIST_HEAD(&hn->mirrors);
-	INIT_WORK(&hn->refresh, hostnet_refresh);
-	INIT_DELAYED_WORK(&hn->carrier, hostnet_carrier_on);
-	eth_random_addr(hn->server_mac);
-	device->netdev_ops = &hostnet_device_ops;
-	/* Its station holds the guest's addresses; it holds none. */
-	device->flags |= IFF_NOARP;
-	device->priv_flags |= IFF_LIVE_ADDR_CHANGE | IFF_NO_QUEUE;
-	device->max_mtu = ETH_DATA_LEN;
-	eth_hw_addr_random(device);
+	snapshot->interfaces = min_t(u32, snapshot->state.interfaces,
+				     HOSTNET_INTERFACES);
+	snapshot->addresses = min_t(u32, snapshot->state.addresses,
+				    HOSTNET_ADDRESSES);
+	snapshot->routes = min_t(u32, snapshot->state.routes, HOSTNET_ROUTES);
+	return snapshot;
+}
 
-	/* The first lease is in place before a station can ask. */
-	hostnet_refresh(&hn->refresh);
-	result = register_netdev(device);
-	if (result != 0) {
-		free_netdev(device);
-		kfree(hn);
-		return result;
-	}
-#if IS_ENABLED(CONFIG_IPV6)
+static void hostnet_refresh(struct work_struct *work)
+{
+	struct hostnet_snapshot *snapshot = hostnet_read();
+	struct hostnet_snapshot *old;
+
+	if (!snapshot)
+		return;
 	rtnl_lock();
-	{
-		struct inet6_dev *idev = __in6_dev_get(device);
-
-		if (idev)
-			WRITE_ONCE(idev->cnf.disable_ipv6, 1);
-	}
+	mutex_lock(&hostnet_snapshot_lock);
+	old = hostnet_latest;
+	hostnet_latest = snapshot;
+	if (hostnet_mirrors_enabled)
+		hostmirror_sync(snapshot);
+	mutex_unlock(&hostnet_snapshot_lock);
 	rtnl_unlock();
-#endif
-	hn->irq = um_request_irq(UM_IRQ_ALLOC, descriptor, IRQ_READ,
-				 hostnet_interrupt, 0, "darwin-hostnet", hn);
-	if (hn->irq < 0)
-		netdev_warn(device, "no host network interrupt (%d): the lease "
-			    "stays as it was at boot\n", hn->irq);
-	netif_carrier_on(device);
-	netdev_info(device, "mirrors the host's network; lease %pI4/%pI4\n",
-		    &hn->lease.address, &hn->lease.netmask);
-	/* The mirrors of the host's other interfaces need a registered
-	 * hostlink0 and the RTNL, which the work takes. */
-	hn->registered = true;
-	schedule_work(&hn->refresh);
+	if (hostnet_proxy_enabled)
+		hostnet_proxy_refresh(snapshot);
+	kvfree(old);
+}
+
+static void hostnet_reapply(struct work_struct *work)
+{
+	struct hostmirror *m;
+
+	rtnl_lock();
+	mutex_lock(&hostnet_snapshot_lock);
+	list_for_each_entry(m, &hostmirror_list, node)
+		if (m->reinstall)
+			hostmirror_apply(m, hostnet_latest, true);
+	mutex_unlock(&hostnet_snapshot_lock);
+	rtnl_unlock();
+}
+
+static irqreturn_t hostnet_interrupt(int irq, void *data)
+{
+	struct darwin_uml_hnet_state state;
+
+	/* The descriptor is level triggered: reading the state with no room
+	 * for the lists quiets it, and the work reads the whole snapshot. */
+	darwin_uml_hnet_read(&state, NULL, 0, NULL, 0, NULL, 0);
+	schedule_work(&hostnet_refresh_work);
+	return IRQ_HANDLED;
+}
+
+static int __init darwin_hostnet_init(void)
+{
+	enum darwin_net_mode mode = darwin_net_mode();
+	int descriptor;
+	int irq;
+	int error;
+
+	error = rtnl_link_register(&hostmirror_link_ops);
+	if (error)
+		return error;
+	if (mode == DARWIN_NET_MODE_NULL)
+		return 0;
+	descriptor = darwin_uml_hnet_irq_fd();
+	if (descriptor < 0) {
+		if (mode != DARWIN_NET_MODE_UNSET)
+			pr_warn("Darwin host network: the host offers none "
+				"(%d)\n", descriptor);
+		return 0;
+	}
+	INIT_WORK(&hostnet_refresh_work, hostnet_refresh);
+	INIT_WORK(&hostnet_reapply_work, hostnet_reapply);
+	hostnet_latest = hostnet_read();
+	if (mode == DARWIN_NET_MODE_TPROXY) {
+		error = hostnet_proxy_init(hostnet_latest);
+		if (error) {
+			pr_warn("Darwin host network: no proxy (%d)\n", error);
+			return 0;
+		}
+		hostnet_proxy_enabled = true;
+	} else {
+		hostnet_mirrors_enabled = true;
+		register_netdevice_notifier(&hostmirror_notifier);
+		if (hostnet_latest) {
+			rtnl_lock();
+			mutex_lock(&hostnet_snapshot_lock);
+			hostmirror_sync(hostnet_latest);
+			mutex_unlock(&hostnet_snapshot_lock);
+			rtnl_unlock();
+		}
+	}
+	irq = um_request_irq(UM_IRQ_ALLOC, descriptor, IRQ_READ,
+			     hostnet_interrupt, 0, "darwin-hostnet", NULL);
+	if (irq < 0)
+		pr_warn("Darwin host network: no interrupt (%d): the network "
+			"stays as it was at boot\n", irq);
+	pr_info("Darwin host network: %s\n", hostnet_proxy_enabled ?
+		"hostnet0 reaches the host through a proxy" :
+		"the host's interfaces are mirrored");
 	return 0;
 }
 late_initcall(darwin_hostnet_init);

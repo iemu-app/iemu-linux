@@ -22,6 +22,7 @@
 #include <net/tcp.h>
 #include <net/sock_reuseport.h>
 #include <net/addrconf.h>
+#include <net/darwin_hostnet.h>
 
 #if IS_ENABLED(CONFIG_IPV6)
 /* match_sk*_wildcard == true:  IPV6_ADDR_ANY equals to any IPv6 addresses
@@ -1370,8 +1371,10 @@ int inet_csk_listen_start(struct sock *sk)
 		sk_dst_reset(sk);
 		err = sk->sk_prot->hash(sk);
 
-		if (likely(!err))
+		if (likely(!err)) {
+			darwin_hostnet_listening(sk, true);
 			return 0;
+		}
 	}
 
 	inet_sk_set_state(sk, TCP_CLOSE);
@@ -1481,6 +1484,8 @@ void inet_csk_listen_stop(struct sock *sk)
 	struct inet_connection_sock *icsk = inet_csk(sk);
 	struct request_sock_queue *queue = &icsk->icsk_accept_queue;
 	struct request_sock *next, *req;
+
+	darwin_hostnet_listening(sk, false);
 
 	/* Following specs, it would be better either to send FIN
 	 * (and enter FIN-WAIT-1, it is normal close)
