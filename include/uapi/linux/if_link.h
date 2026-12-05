@@ -2009,4 +2009,29 @@ enum {
 
 #define IFLA_OVPN_MAX	(__IFLA_OVPN_MAX - 1)
 
+/* Darwin host network section (User-Mode Linux on a Darwin host) */
+
+/* A hostmirror device shows one interface of the host: the one named, or
+ * whichever the host's primary path uses ("primary").  With FAKEDHCP it
+ * answers DHCP and ARP with that interface's address and is otherwise an
+ * ordinary device; without, its addresses and routes are the host's. */
+enum {
+	IFLA_HOSTMIRROR_UNSPEC,
+	IFLA_HOSTMIRROR_HOST,		/* string: host interface or "primary" */
+	IFLA_HOSTMIRROR_FAKEDHCP,	/* u8 */
+	__IFLA_HOSTMIRROR_MAX,
+};
+
+#define IFLA_HOSTMIRROR_MAX	(__IFLA_HOSTMIRROR_MAX - 1)
+
+/* A hostnet device is the guest's link to a proxy that carries its TCP,
+ * UDP and ping flows on the host's sockets. */
+enum {
+	IFLA_HOSTNET_UNSPEC,
+	IFLA_HOSTNET_FAKEDHCP,		/* u8 */
+	__IFLA_HOSTNET_MAX,
+};
+
+#define IFLA_HOSTNET_MAX	(__IFLA_HOSTNET_MAX - 1)
+
 #endif /* _UAPI_LINUX_IF_LINK_H */

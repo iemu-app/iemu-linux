@@ -123,16 +123,33 @@ config UML_DARWIN_HOST_SOCKETS
 	  the guest's own network stays on the guest stack.
 
 config UML_DARWIN_HOST_NETWORK
-	bool "Mirror the Darwin host's network for a virt_wifi station"
+	bool "Mirror the Darwin host's network interfaces"
 	depends on UML_DARWIN_HOST_SOCKETS
 	default y
 	help
-	  When the host runs the guest with its network mirrored instead of
-	  a user network, register hostlink0: a device for a virt_wifi
-	  station to stack on, which answers the station's DHCP with the
-	  address of the host's primary interface and its ARP for every
-	  other address, and sends nothing on.  The guest's traffic goes
-	  through host sockets.
+	  When the host runs the guest in host network mode
+	  (darwin_net.mode=host), show each of the host's interfaces as a
+	  hostmirror device whose addresses and routes are the host's, or
+	  that answers DHCP for a guest that configures it itself.  The
+	  guest's traffic goes through host sockets.
+
+config UML_DARWIN_HOST_PROXY
+	bool "Carry the guest's own network on Darwin host sockets"
+	depends on UML_DARWIN_HOST_NETWORK && NET_NS && NETFILTER
+	select IP_MULTIPLE_TABLES
+	select IPV6_MULTIPLE_TABLES if IPV6
+	select NF_TPROXY_IPV4
+	select NF_TPROXY_IPV6 if IPV6
+	select NF_DEFRAG_IPV4
+	select NF_DEFRAG_IPV6 if IPV6
+	default y
+	help
+	  When the host runs the guest in tproxy network mode
+	  (darwin_net.mode=tproxy), register hostnet0, through which the
+	  guest's own stack sends: a transparent proxy inside the kernel
+	  terminates each TCP connection and relays it, each UDP flow and each
+	  ping on a host socket, so the guest keeps routing, its firewall,
+	  tun devices and WireGuard.
 
 config UML_DARWIN_HOST_DIRECTORIES
 	bool "Mount directories the Darwin host shares (darwinfs)"

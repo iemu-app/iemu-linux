@@ -29,6 +29,8 @@
 #define DARWIN_UML_HNET_ADDRESS_TEMPORARY 0x01u
 #define DARWIN_UML_HNET_ADDRESS_DEPRECATED 0x02u
 
+#define DARWIN_UML_HNET_ROUTE_GATEWAY 0x01u
+
 /* DARWIN_UML_HSOCK_INET and _INET6, which darwin_hostsock.h also names. */
 #define DARWIN_UML_HNET_INET 4
 #define DARWIN_UML_HNET_INET6 6
@@ -58,6 +60,16 @@ struct darwin_uml_hnet_state {
 	u8 gateway[4];
 	u8 name_server[4];
 	u8 name_server6[16];
+	u32 routes;
+};
+
+struct darwin_uml_hnet_route {
+	u32 interface;
+	u16 family;
+	u8 prefix;
+	u8 flags;
+	u8 destination[16];
+	u8 gateway[16];
 };
 
 int darwin_uml_hnet_irq_fd(void);
@@ -65,6 +77,8 @@ int darwin_uml_hnet_read(struct darwin_uml_hnet_state *state,
 			 struct darwin_uml_hnet_interface *interfaces,
 			 unsigned int interface_capacity,
 			 struct darwin_uml_hnet_address *addresses,
-			 unsigned int address_capacity);
+			 unsigned int address_capacity,
+			 struct darwin_uml_hnet_route *routes,
+			 unsigned int route_capacity);
 
 #endif

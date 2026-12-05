@@ -72,6 +72,7 @@ static int ip6_rt_type_to_error(u8 fib6_type);
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/fib6.h>
+#include <net/darwin_hostnet.h>
 EXPORT_TRACEPOINT_SYMBOL_GPL(fib6_table_lookup);
 #undef CREATE_TRACE_POINTS
 
@@ -3968,6 +3969,14 @@ int ip6_route_add(struct fib6_config *cfg, gfp_t gfp_flags,
 	if (err)
 		return err;
 
+	/* A request succeeds on a mirror's read-only routes and changes
+	 * nothing; the driver's own changes come with no request. */
+	if (cfg->fc_nlinfo.nlh && !rt->nh && rt->fib6_nh->fib_nh_dev &&
+	    darwin_hostnet_mirror(rt->fib6_nh->fib_nh_dev)) {
+		fib6_info_release(rt);
+		return 0;
+	}
+
 	err = __ip6_ins_rt(rt, &cfg->fc_nlinfo, extack);
 	fib6_info_release(rt);
 
@@ -4214,6 +4223,11 @@ static int ip6_route_del(struct fib6_config *cfg,
 			if (cfg->fc_flags & RTF_GATEWAY &&
 			    !ipv6_addr_equal(&cfg->fc_gateway, &nh->fib_nh_gw6))
 				continue;
+			if (cfg->fc_nlinfo.nlh && nh->fib_nh_dev &&
+			    darwin_hostnet_mirror(nh->fib_nh_dev)) {
+				err = 0;
+				break;
+			}
 			if (!fib6_info_hold_safe(rt))
 				continue;
 
@@ -4229,6 +4243,13 @@ static int ip6_route_del(struct fib6_config *cfg,
 
 	return err;
 }
+
+#if IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK)
+int darwin_hostnet_route6_del(struct fib6_config *cfg)
+{
+	return ip6_route_del(cfg, NULL);
+}
+#endif
 
 static void rt6_do_redirect(struct dst_entry *dst, struct sock *sk, struct sk_buff *skb)
 {
