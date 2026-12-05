@@ -10,7 +10,6 @@
  */
 
 #include <net/cfg80211.h>
-#include <net/netdev_lock.h>
 #include <net/rtnetlink.h>
 #include <linux/etherdevice.h>
 #include <linux/math64.h>
@@ -24,40 +23,11 @@ struct virt_wifi_wiphy_priv {
 	bool being_deleted;
 };
 
-#define VIRT_WIFI_CHANNEL_2GHZ(freq) {			\
-	.band = NL80211_BAND_2GHZ,			\
-	.center_freq = (freq),				\
-	.hw_value = (freq),				\
-	.max_power = 20,				\
-}
-
-#define VIRT_WIFI_CHANNEL_5GHZ(freq) {			\
-	.band = NL80211_BAND_5GHZ,			\
-	.center_freq = (freq),				\
-	.hw_value = (freq),				\
-	.max_power = 20,				\
-}
-
-/*
- * The radio lists the channels of a phone's Wi-Fi chip, so that a supplicant
- * finds a channel its peer was told to use (an Easy Connect URI names 2.4 GHz
- * channel 1 and 5 GHz channel 40). Only the access point is fake, and it
- * stays on 5240 MHz.
- */
-static struct ieee80211_channel channels_2ghz[] = {
-	VIRT_WIFI_CHANNEL_2GHZ(2412),
-	VIRT_WIFI_CHANNEL_2GHZ(2417),
-	VIRT_WIFI_CHANNEL_2GHZ(2422),
-	VIRT_WIFI_CHANNEL_2GHZ(2427),
-	VIRT_WIFI_CHANNEL_2GHZ(2432),
-	VIRT_WIFI_CHANNEL_2GHZ(2437),
-	VIRT_WIFI_CHANNEL_2GHZ(2442),
-	VIRT_WIFI_CHANNEL_2GHZ(2447),
-	VIRT_WIFI_CHANNEL_2GHZ(2452),
-	VIRT_WIFI_CHANNEL_2GHZ(2457),
-	VIRT_WIFI_CHANNEL_2GHZ(2462),
-	VIRT_WIFI_CHANNEL_2GHZ(2467),
-	VIRT_WIFI_CHANNEL_2GHZ(2472),
+static struct ieee80211_channel channel_2ghz = {
+	.band = NL80211_BAND_2GHZ,
+	.center_freq = 2432,
+	.hw_value = 2432,
+	.max_power = 20,
 };
 
 static struct ieee80211_rate bitrates_2ghz[] = {
@@ -71,10 +41,10 @@ static struct ieee80211_rate bitrates_2ghz[] = {
 };
 
 static struct ieee80211_supported_band band_2ghz = {
-	.channels = channels_2ghz,
+	.channels = &channel_2ghz,
 	.bitrates = bitrates_2ghz,
 	.band = NL80211_BAND_2GHZ,
-	.n_channels = ARRAY_SIZE(channels_2ghz),
+	.n_channels = 1,
 	.n_bitrates = ARRAY_SIZE(bitrates_2ghz),
 	.ht_cap = {
 		.ht_supported = true,
@@ -92,20 +62,12 @@ static struct ieee80211_supported_band band_2ghz = {
 	},
 };
 
-static struct ieee80211_channel channels_5ghz[] = {
-	VIRT_WIFI_CHANNEL_5GHZ(5180),
-	VIRT_WIFI_CHANNEL_5GHZ(5200),
-	VIRT_WIFI_CHANNEL_5GHZ(5220),
-	VIRT_WIFI_CHANNEL_5GHZ(5240),
-	VIRT_WIFI_CHANNEL_5GHZ(5745),
-	VIRT_WIFI_CHANNEL_5GHZ(5765),
-	VIRT_WIFI_CHANNEL_5GHZ(5785),
-	VIRT_WIFI_CHANNEL_5GHZ(5805),
-	VIRT_WIFI_CHANNEL_5GHZ(5825),
+static struct ieee80211_channel channel_5ghz = {
+	.band = NL80211_BAND_5GHZ,
+	.center_freq = 5240,
+	.hw_value = 5240,
+	.max_power = 20,
 };
-
-/* The access point's channel: 5240 MHz, the fourth 5 GHz entry. */
-#define VIRT_WIFI_BSS_CHANNEL	(&channels_5ghz[3])
 
 static struct ieee80211_rate bitrates_5ghz[] = {
 	{ .bitrate = 60 },
@@ -132,10 +94,10 @@ static struct ieee80211_rate bitrates_5ghz[] = {
 		    IEEE80211_VHT_MCS_SUPPORT_0_9 << 14)
 
 static struct ieee80211_supported_band band_5ghz = {
-	.channels = channels_5ghz,
+	.channels = &channel_5ghz,
 	.bitrates = bitrates_5ghz,
 	.band = NL80211_BAND_5GHZ,
-	.n_channels = ARRAY_SIZE(channels_5ghz),
+	.n_channels = 1,
 	.n_bitrates = ARRAY_SIZE(bitrates_5ghz),
 	.ht_cap = {
 		.ht_supported = true,
@@ -177,8 +139,7 @@ static u8 fake_router_bssid[ETH_ALEN] __ro_after_init = {};
 #define VIRT_WIFI_SSID "VirtWifi"
 #define VIRT_WIFI_SSID_LEN 8
 
-/* Returns the entry with a reference, or NULL if cfg80211 could not add it. */
-static struct cfg80211_bss *virt_wifi_get_informed_bss(struct wiphy *wiphy)
+static void virt_wifi_inform_bss(struct wiphy *wiphy)
 {
 	u64 tsf = div_u64(ktime_get_boottime_ns(), 1000);
 	struct cfg80211_bss *informed_bss;
@@ -192,18 +153,13 @@ static struct cfg80211_bss *virt_wifi_get_informed_bss(struct wiphy *wiphy)
 		.ssid = VIRT_WIFI_SSID,
 	};
 
-	informed_bss = cfg80211_inform_bss(wiphy, VIRT_WIFI_BSS_CHANNEL,
+	informed_bss = cfg80211_inform_bss(wiphy, &channel_5ghz,
 					   CFG80211_BSS_FTYPE_PRESP,
 					   fake_router_bssid, tsf,
 					   WLAN_CAPABILITY_ESS, 0,
 					   (void *)&ssid, sizeof(ssid),
 					   DBM_TO_MBM(-50), GFP_KERNEL);
-	return informed_bss;
-}
-
-static void virt_wifi_inform_bss(struct wiphy *wiphy)
-{
-	cfg80211_put_bss(wiphy, virt_wifi_get_informed_bss(wiphy));
+	cfg80211_put_bss(wiphy, informed_bss);
 }
 
 /* Called with the rtnl lock held. */
@@ -254,23 +210,6 @@ static void virt_wifi_cancel_scan(struct wiphy *wiphy)
 	}
 }
 
-/* The longest time one remain-on-channel request may ask for. */
-#define VIRT_WIFI_MAX_ROC_MS	5000
-
-enum virt_wifi_roc_state {
-	VIRT_WIFI_ROC_IDLE,
-	VIRT_WIFI_ROC_STARTING,	/* requested, not yet reported ready */
-	VIRT_WIFI_ROC_ACTIVE,	/* ready; ends when the work runs again */
-};
-
-/* A management frame whose transmit status is still to be reported. */
-struct virt_wifi_tx_status {
-	struct list_head list;
-	u64 cookie;
-	size_t len;
-	u8 buf[];
-};
-
 struct virt_wifi_netdev_priv {
 	struct delayed_work connect;
 	struct net_device *lowerdev;
@@ -283,22 +222,6 @@ struct virt_wifi_netdev_priv {
 	bool is_up;
 	bool is_connected;
 	bool being_deleted;
-
-	/*
-	 * Off-channel operation. There is no peer on any channel: a frame
-	 * sent is never acknowledged, and a channel one listens on stays
-	 * quiet until the time asked for has gone. offchan_lock guards the
-	 * fields below it.
-	 */
-	spinlock_t offchan_lock;
-	struct delayed_work roc;
-	struct work_struct tx_status;
-	struct list_head tx_pending;
-	struct ieee80211_channel *roc_chan;
-	unsigned int roc_duration;
-	u64 roc_cookie;
-	u64 last_cookie;
-	enum virt_wifi_roc_state roc_state;
 };
 
 /* Called with the rtnl lock held. */
@@ -343,41 +266,22 @@ static void virt_wifi_connect_complete(struct work_struct *work)
 	bool right_ssid = priv->connect_requested_ssid_len == VIRT_WIFI_SSID_LEN &&
 			  !memcmp(priv->connect_requested_ssid, VIRT_WIFI_SSID,
 				  priv->connect_requested_ssid_len);
-	struct cfg80211_bss *bss = NULL;
 	u16 status = WLAN_STATUS_SUCCESS;
 
 	if (is_zero_ether_addr(requested_bss))
 		requested_bss = NULL;
 
-	/* The network is out of reach while the lower device has no carrier. */
-	if (!priv->is_up || (requested_bss && !right_addr) || !right_ssid ||
-	    !netif_carrier_ok(priv->lowerdev)) {
+	if (!priv->is_up || (requested_bss && !right_addr) || !right_ssid)
 		status = WLAN_STATUS_UNSPECIFIED_FAILURE;
-	} else {
-		struct wiphy *wiphy = priv->upperdev->ieee80211_ptr->wiphy;
-
-		/*
-		 * A system suspend lets this work outlive the scan that found
-		 * the router, and cfg80211 drops an entry it does not hold
-		 * 30 seconds after it was seen, the suspended time included.
-		 * Inform it again and report it with the result, so that
-		 * cfg80211 holds it from here on. If it cannot be added the
-		 * connection fails, and the supplicant tries again.
-		 */
-		bss = virt_wifi_get_informed_bss(wiphy);
-		if (bss)
-			priv->is_connected = true;
-		else
-			status = WLAN_STATUS_UNSPECIFIED_FAILURE;
-	}
+	else
+		priv->is_connected = true;
 
 	/* Schedules an event that acquires the rtnl lock. */
-	cfg80211_connect_bss(priv->upperdev,
-			     priv->is_connected ? fake_router_bssid : NULL,
-			     bss, NULL, 0, NULL, 0, status, GFP_KERNEL,
-			     NL80211_TIMEOUT_UNSPECIFIED);
-	if (priv->is_connected)
-		netif_carrier_on(priv->upperdev);
+	cfg80211_connect_result(priv->upperdev,
+				priv->is_connected ? fake_router_bssid : NULL,
+				NULL, 0, NULL, 0,
+				status, GFP_KERNEL);
+	netif_carrier_on(priv->upperdev);
 }
 
 /* May acquire and release the rdev event lock. */
@@ -455,263 +359,6 @@ static int virt_wifi_dump_station(struct wiphy *wiphy, struct net_device *dev,
 	return virt_wifi_get_station(wiphy, dev, fake_router_bssid, sinfo);
 }
 
-static struct virt_wifi_netdev_priv *virt_wifi_wdev_priv(struct wireless_dev *wdev)
-{
-	return wdev->netdev ? netdev_priv(wdev->netdev) : NULL;
-}
-
-/*
- * Reports the channel ready, then expired. Acquires and releases no cfg80211
- * lock: both events are only sent.
- */
-static void virt_wifi_roc_work(struct work_struct *work)
-{
-	struct virt_wifi_netdev_priv *priv =
-		container_of(work, struct virt_wifi_netdev_priv, roc.work);
-	struct wireless_dev *wdev = priv->upperdev->ieee80211_ptr;
-	struct ieee80211_channel *chan;
-	unsigned int duration;
-	u64 cookie;
-
-	spin_lock_bh(&priv->offchan_lock);
-	chan = priv->roc_chan;
-	duration = priv->roc_duration;
-	cookie = priv->roc_cookie;
-	switch (priv->roc_state) {
-	case VIRT_WIFI_ROC_STARTING:
-		priv->roc_state = VIRT_WIFI_ROC_ACTIVE;
-		spin_unlock_bh(&priv->offchan_lock);
-		cfg80211_ready_on_channel(wdev, cookie, chan, duration,
-					  GFP_KERNEL);
-		schedule_delayed_work(&priv->roc, msecs_to_jiffies(duration));
-		break;
-	case VIRT_WIFI_ROC_ACTIVE:
-		priv->roc_state = VIRT_WIFI_ROC_IDLE;
-		priv->roc_chan = NULL;
-		spin_unlock_bh(&priv->offchan_lock);
-		cfg80211_remain_on_channel_expired(wdev, cookie, chan,
-						   GFP_KERNEL);
-		break;
-	default:
-		spin_unlock_bh(&priv->offchan_lock);
-	}
-}
-
-/*
- * Ends the remain-on-channel request, only the one with this cookie unless it
- * is zero, and reports it expired, as the cancellation of a request does.
- * Acquires and releases no cfg80211 lock.
- */
-static int virt_wifi_cancel_roc(struct virt_wifi_netdev_priv *priv, u64 cookie)
-{
-	struct ieee80211_channel *chan;
-
-	spin_lock_bh(&priv->offchan_lock);
-	if (priv->roc_state == VIRT_WIFI_ROC_IDLE ||
-	    (cookie && priv->roc_cookie != cookie)) {
-		spin_unlock_bh(&priv->offchan_lock);
-		return -ENOENT;
-	}
-	cookie = priv->roc_cookie;
-	chan = priv->roc_chan;
-	priv->roc_state = VIRT_WIFI_ROC_IDLE;
-	priv->roc_chan = NULL;
-	spin_unlock_bh(&priv->offchan_lock);
-
-	cancel_delayed_work_sync(&priv->roc);
-	cfg80211_remain_on_channel_expired(priv->upperdev->ieee80211_ptr,
-					   cookie, chan, GFP_KERNEL);
-	return 0;
-}
-
-/* Reports every queued frame as not acknowledged: nobody is listening. */
-static void virt_wifi_tx_status_work(struct work_struct *work)
-{
-	struct virt_wifi_netdev_priv *priv =
-		container_of(work, struct virt_wifi_netdev_priv, tx_status);
-	struct virt_wifi_tx_status *status;
-
-	for (;;) {
-		spin_lock_bh(&priv->offchan_lock);
-		status = list_first_entry_or_null(&priv->tx_pending,
-						  struct virt_wifi_tx_status,
-						  list);
-		if (status)
-			list_del(&status->list);
-		spin_unlock_bh(&priv->offchan_lock);
-		if (!status)
-			return;
-
-		cfg80211_mgmt_tx_status(priv->upperdev->ieee80211_ptr,
-					status->cookie, status->buf,
-					status->len, false, GFP_KERNEL);
-		kfree(status);
-	}
-}
-
-/*
- * Ends the remain-on-channel request and drops the frames not yet reported.
- * The interface is down or going away, and no new request can start.
- */
-static void virt_wifi_cancel_offchannel(struct net_device *netdev)
-{
-	struct virt_wifi_netdev_priv *priv = netdev_priv(netdev);
-	struct virt_wifi_tx_status *status, *next;
-	LIST_HEAD(dropped);
-
-	virt_wifi_cancel_roc(priv, 0);
-	cancel_work_sync(&priv->tx_status);
-
-	spin_lock_bh(&priv->offchan_lock);
-	list_splice_init(&priv->tx_pending, &dropped);
-	spin_unlock_bh(&priv->offchan_lock);
-	list_for_each_entry_safe(status, next, &dropped, list)
-		kfree(status);
-}
-
-/* Called with the rtnl lock held. */
-static int virt_wifi_remain_on_channel(struct wiphy *wiphy,
-				       struct wireless_dev *wdev,
-				       struct ieee80211_channel *chan,
-				       unsigned int duration, u64 *cookie)
-{
-	struct virt_wifi_netdev_priv *priv = virt_wifi_wdev_priv(wdev);
-
-	wiphy_debug(wiphy, "remain_on_channel %u MHz %u ms\n",
-		    chan->center_freq, duration);
-
-	if (!priv || priv->being_deleted || !priv->is_up)
-		return -ENETDOWN;
-
-	spin_lock_bh(&priv->offchan_lock);
-	if (priv->roc_state != VIRT_WIFI_ROC_IDLE) {
-		spin_unlock_bh(&priv->offchan_lock);
-		return -EBUSY;
-	}
-	priv->roc_state = VIRT_WIFI_ROC_STARTING;
-	priv->roc_chan = chan;
-	priv->roc_duration = duration;
-	priv->roc_cookie = ++priv->last_cookie;
-	*cookie = priv->roc_cookie;
-	spin_unlock_bh(&priv->offchan_lock);
-
-	/* The channel is ready once the request has returned its cookie. */
-	schedule_delayed_work(&priv->roc, 0);
-	return 0;
-}
-
-/* Called with the rtnl lock held. */
-static int virt_wifi_cancel_remain_on_channel(struct wiphy *wiphy,
-					      struct wireless_dev *wdev,
-					      u64 cookie)
-{
-	struct virt_wifi_netdev_priv *priv = virt_wifi_wdev_priv(wdev);
-
-	wiphy_debug(wiphy, "cancel_remain_on_channel\n");
-
-	if (!priv || !cookie)
-		return -ENOENT;
-	return virt_wifi_cancel_roc(priv, cookie);
-}
-
-/* Called with the rtnl lock held. */
-static int virt_wifi_mgmt_tx(struct wiphy *wiphy, struct wireless_dev *wdev,
-			     struct cfg80211_mgmt_tx_params *params,
-			     u64 *cookie)
-{
-	struct virt_wifi_netdev_priv *priv = virt_wifi_wdev_priv(wdev);
-	struct virt_wifi_tx_status *status = NULL;
-
-	wiphy_debug(wiphy, "mgmt_tx %zu bytes\n", params->len);
-
-	if (!priv || priv->being_deleted || !priv->is_up)
-		return -ENETDOWN;
-
-	if (!params->dont_wait_for_ack) {
-		status = kmalloc(struct_size(status, buf, params->len),
-				 GFP_KERNEL);
-		if (!status)
-			return -ENOMEM;
-		status->len = params->len;
-		memcpy(status->buf, params->buf, params->len);
-	}
-
-	spin_lock_bh(&priv->offchan_lock);
-	*cookie = ++priv->last_cookie;
-	if (status) {
-		status->cookie = *cookie;
-		list_add_tail(&status->list, &priv->tx_pending);
-	}
-	spin_unlock_bh(&priv->offchan_lock);
-
-	if (status)
-		schedule_work(&priv->tx_status);
-	return 0;
-}
-
-/* Called with the rtnl lock held. */
-static int virt_wifi_mgmt_tx_cancel_wait(struct wiphy *wiphy,
-					 struct wireless_dev *wdev, u64 cookie)
-{
-	/* The radio never stays on a channel to wait for an answer. */
-	return 0;
-}
-
-static const struct ieee80211_txrx_stypes
-virt_wifi_mgmt_stypes[NUM_NL80211_IFTYPES] = {
-	[NL80211_IFTYPE_STATION] = {
-		.tx = BIT(IEEE80211_STYPE_ACTION >> 4),
-		.rx = BIT(IEEE80211_STYPE_ACTION >> 4) |
-		      BIT(IEEE80211_STYPE_PROBE_REQ >> 4),
-	},
-};
-
-#ifdef CONFIG_PM
-/*
- * The station stays joined while the guest sleeps, as a phone's Wi-Fi does.
- * cfg80211 leaves every network at suspend unless wake-on-WLAN is configured,
- * so the radio offers waking on any activity and has it on from the start.
- * Nothing here wakes the guest: the lower device's frames end a suspend the
- * guest started itself, and only the host ends one it asked for. User space
- * may turn the configuration off, which brings the leave back.
- */
-static const struct wiphy_wowlan_support virt_wifi_wowlan_support = {
-	.flags = WIPHY_WOWLAN_ANY,
-};
-
-/*
- * Turns the configuration on for a registered wiphy. wiphy_unregister() frees
- * it, and wiphy_register() calls that itself when it fails late, so it is
- * installed only once registration has succeeded and no error path of ours
- * frees it. If the allocation fails the station leaves its network at a
- * suspend, as it did before.
- */
-static void virt_wifi_keep_station_joined(struct wiphy *wiphy)
-{
-	struct cfg80211_wowlan *wowlan;
-
-	wowlan = kzalloc(sizeof(*wowlan), GFP_KERNEL);
-	if (!wowlan) {
-		wiphy_warn(wiphy,
-			   "the station will not stay joined through a suspend\n");
-		return;
-	}
-	wowlan->any = true;
-
-	wiphy_lock(wiphy);
-	/* User space may have configured it already: keep what it chose. */
-	if (wiphy->wowlan_config)
-		kfree(wowlan);
-	else
-		wiphy->wowlan_config = wowlan;
-	wiphy_unlock(wiphy);
-}
-#else
-static inline void virt_wifi_keep_station_joined(struct wiphy *wiphy)
-{
-}
-#endif
-
 static const struct cfg80211_ops virt_wifi_cfg80211_ops = {
 	.scan = virt_wifi_scan,
 
@@ -720,11 +367,6 @@ static const struct cfg80211_ops virt_wifi_cfg80211_ops = {
 
 	.get_station = virt_wifi_get_station,
 	.dump_station = virt_wifi_dump_station,
-
-	.remain_on_channel = virt_wifi_remain_on_channel,
-	.cancel_remain_on_channel = virt_wifi_cancel_remain_on_channel,
-	.mgmt_tx = virt_wifi_mgmt_tx,
-	.mgmt_tx_cancel_wait = virt_wifi_mgmt_tx_cancel_wait,
 };
 
 /* Acquires and releases the rtnl lock. */
@@ -749,17 +391,6 @@ static struct wiphy *virt_wifi_make_wiphy(void)
 
 	wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
 
-	/*
-	 * A supplicant listens on, and sends frames on, channels other than
-	 * the one it is connected to (Easy Connect, ANQP). Nobody answers.
-	 */
-	wiphy->flags |= WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL | WIPHY_FLAG_OFFCHAN_TX;
-	wiphy->max_remain_on_channel_duration = VIRT_WIFI_MAX_ROC_MS;
-	wiphy->mgmt_stypes = virt_wifi_mgmt_stypes;
-#ifdef CONFIG_PM
-	wiphy->wowlan = &virt_wifi_wowlan_support;
-#endif
-
 	priv = wiphy_priv(wiphy);
 	priv->being_deleted = false;
 	priv->scan_request = NULL;
@@ -771,7 +402,6 @@ static struct wiphy *virt_wifi_make_wiphy(void)
 		return NULL;
 	}
 
-	virt_wifi_keep_station_joined(wiphy);
 	return wiphy;
 }
 
@@ -814,27 +444,9 @@ static netdev_tx_t virt_wifi_start_xmit(struct sk_buff *skb,
 static int virt_wifi_net_device_open(struct net_device *dev)
 {
 	struct virt_wifi_netdev_priv *priv = netdev_priv(dev);
-	int err;
-
-	/* The stack passes a change of these flags on only while we are up. */
-	if (dev->flags & IFF_ALLMULTI) {
-		err = dev_set_allmulti(priv->lowerdev, 1);
-		if (err < 0)
-			return err;
-	}
-	if (dev->flags & IFF_PROMISC) {
-		err = dev_set_promiscuity(priv->lowerdev, 1);
-		if (err < 0)
-			goto clear_allmulti;
-	}
 
 	priv->is_up = true;
 	return 0;
-
-clear_allmulti:
-	if (dev->flags & IFF_ALLMULTI)
-		dev_set_allmulti(priv->lowerdev, -1);
-	return err;
 }
 
 /* Called with rtnl lock held. */
@@ -844,20 +456,11 @@ static int virt_wifi_net_device_stop(struct net_device *dev)
 
 	n_priv->is_up = false;
 
-	/* Leave the lower device's filters as they were before we opened. */
-	dev_uc_unsync(n_priv->lowerdev, dev);
-	dev_mc_unsync(n_priv->lowerdev, dev);
-	if (dev->flags & IFF_ALLMULTI)
-		dev_set_allmulti(n_priv->lowerdev, -1);
-	if (dev->flags & IFF_PROMISC)
-		dev_set_promiscuity(n_priv->lowerdev, -1);
-
 	if (!dev->ieee80211_ptr)
 		return 0;
 
 	virt_wifi_cancel_scan(dev->ieee80211_ptr->wiphy);
 	virt_wifi_cancel_connect(dev);
-	virt_wifi_cancel_offchannel(dev);
 	netif_carrier_off(dev);
 
 	return 0;
@@ -870,51 +473,11 @@ static int virt_wifi_net_device_get_iflink(const struct net_device *dev)
 	return READ_ONCE(priv->lowerdev->ifindex);
 }
 
-/*
- * The lower device receives for this one, and a macvlan delivers a multicast
- * frame only to the groups its own filter lists, so the groups and addresses
- * this interface listens for have to reach it. Called with the address list
- * lock held.
- */
-static void virt_wifi_set_rx_mode(struct net_device *dev)
-{
-	struct virt_wifi_netdev_priv *priv = netdev_priv(dev);
-
-	dev_uc_sync(priv->lowerdev, dev);
-	dev_mc_sync(priv->lowerdev, dev);
-}
-
-static void virt_wifi_change_rx_flags(struct net_device *dev, int change)
-{
-	struct virt_wifi_netdev_priv *priv = netdev_priv(dev);
-
-	if (change & IFF_ALLMULTI)
-		dev_set_allmulti(priv->lowerdev,
-				 dev->flags & IFF_ALLMULTI ? 1 : -1);
-	if (change & IFF_PROMISC)
-		dev_set_promiscuity(priv->lowerdev,
-				    dev->flags & IFF_PROMISC ? 1 : -1);
-}
-
-/* A virt_wifi device transmits through its lower device, so the two take
- * their transmit locks one inside the other. Give this device classes of
- * its own, as macvlan does, so that lockdep does not take that for the
- * same lock twice.
- */
-static int virt_wifi_net_device_init(struct net_device *dev)
-{
-	netdev_lockdep_set_classes(dev);
-	return 0;
-}
-
 static const struct net_device_ops virt_wifi_ops = {
-	.ndo_init	= virt_wifi_net_device_init,
 	.ndo_start_xmit = virt_wifi_start_xmit,
 	.ndo_open	= virt_wifi_net_device_open,
 	.ndo_stop	= virt_wifi_net_device_stop,
 	.ndo_get_iflink = virt_wifi_net_device_get_iflink,
-	.ndo_set_rx_mode = virt_wifi_set_rx_mode,
-	.ndo_change_rx_flags = virt_wifi_change_rx_flags,
 };
 
 /* Invoked as part of rtnl lock release. */
@@ -974,10 +537,6 @@ static int virt_wifi_newlink(struct net_device *dev,
 	netif_carrier_off(dev);
 
 	priv->upperdev = dev;
-	spin_lock_init(&priv->offchan_lock);
-	INIT_DELAYED_WORK(&priv->roc, virt_wifi_roc_work);
-	INIT_WORK(&priv->tx_status, virt_wifi_tx_status_work);
-	INIT_LIST_HEAD(&priv->tx_pending);
 	priv->lowerdev = __dev_get_by_index(link_net,
 					    nla_get_u32(tb[IFLA_LINK]));
 
@@ -1054,8 +613,6 @@ static void virt_wifi_dellink(struct net_device *dev,
 
 	priv->being_deleted = true;
 	virt_wifi_cancel_connect(dev);
-	if (dev->ieee80211_ptr)
-		virt_wifi_cancel_offchannel(dev);
 	netif_carrier_off(dev);
 
 	netdev_rx_handler_unregister(priv->lowerdev);
@@ -1101,25 +658,6 @@ static int virt_wifi_event(struct notifier_block *this, unsigned long event,
 
 		upper_dev->rtnl_link_ops->dellink(upper_dev, &list_kill);
 		unregister_netdevice_many(&list_kill);
-		break;
-	case NETDEV_CHANGE:
-		/*
-		 * A lower device that loses its carrier takes the network away,
-		 * as an access point that deauthenticates its stations does: the
-		 * station is disconnected, and its supplicant connects again once
-		 * the carrier is back.
-		 */
-		priv = rtnl_dereference(lower_dev->rx_handler_data);
-		if (!priv || priv->being_deleted || netif_carrier_ok(lower_dev))
-			return NOTIFY_DONE;
-		virt_wifi_cancel_connect(priv->upperdev);
-		if (priv->is_connected) {
-			priv->is_connected = false;
-			cfg80211_disconnected(priv->upperdev,
-					      WLAN_REASON_DEAUTH_LEAVING, NULL,
-					      0, false, GFP_KERNEL);
-			netif_carrier_off(priv->upperdev);
-		}
 		break;
 	}
 
