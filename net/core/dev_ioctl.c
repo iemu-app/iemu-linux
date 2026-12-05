@@ -690,6 +690,11 @@ void dev_load(struct net *net, const char *name)
 	struct net_device *dev;
 	int no_module;
 
+	/* A kernel without modules has none to load, and asking whether
+	 * the caller may load one would only be audited. */
+	if (!IS_ENABLED(CONFIG_MODULES))
+		return;
+
 	rcu_read_lock();
 	dev = dev_get_by_name_rcu(net, name);
 	rcu_read_unlock();
