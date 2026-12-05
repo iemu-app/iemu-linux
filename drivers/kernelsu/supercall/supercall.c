@@ -3,6 +3,7 @@
 #include <linux/fdtable.h>
 #include <linux/file.h>
 #include <linux/fs.h>
+#include <linux/kernelsu_hooks.h>
 #include <linux/kprobes.h>
 #include <linux/pid.h>
 #include <linux/slab.h>
