@@ -934,6 +934,12 @@ bool ksu_is_safe_mode()
     // stop hook first!
     ksu_stop_input_hook_runtime();
 
+    if (ksu_host_safe_mode) {
+        pr_info("safe mode requested by the host\n");
+        safe_mode = true;
+        return true;
+    }
+
     pr_info("volumedown_pressed_count: %d\n", volumedown_pressed_count);
     if (is_volumedown_enough(volumedown_pressed_count)) {
         // pressed over 3 times
