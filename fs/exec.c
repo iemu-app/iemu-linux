@@ -1817,7 +1817,8 @@ static int do_execveat_common(int fd, struct filename *filename,
 	int retval;
 
 #ifdef CONFIG_KSU_MANUAL_HOOK
-	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+	if (ksu_hook_active())
+		ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
 #endif
 	if (IS_ERR(filename))
 		return PTR_ERR(filename);
@@ -1893,7 +1894,7 @@ out_free:
 
 out_ret:
 #ifdef CONFIG_KSU_MANUAL_HOOK
-	if (!retval)
+	if (ksu_hook_active() && !retval)
 		ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags,
 					 &retval);
 #endif

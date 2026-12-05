@@ -716,7 +716,8 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
 	bool ruid_new, euid_new, suid_new;
 
 #ifdef CONFIG_KSU_MANUAL_HOOK
-	ksu_handle_setresuid(ruid, euid, suid);
+	if (ksu_hook_active())
+		ksu_handle_setresuid(ruid, euid, suid);
 #endif
 	kruid = make_kuid(ns, ruid);
 	keuid = make_kuid(ns, euid);

@@ -16,6 +16,7 @@ extern bool allow_shell;
 extern bool ksu_bundled;
 #endif
 extern bool ksu_no_custom_rc;
+extern bool ksu_host_safe_mode;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) || defined(KSU_COMPAT_HAS_SELINUX_POLICY_STRUCT)
 extern struct selinux_policy *backup_sepolicy;
