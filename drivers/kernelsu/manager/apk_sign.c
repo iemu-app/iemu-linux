@@ -444,3 +444,13 @@ bool is_manager_apk(char *path, u8 *signature_index)
 #endif
     return check_v2_signature(path, signature_index);
 }
+
+// A preloaded APK's path does not name its package, so the caller does.
+bool is_preloaded_manager_apk(char *path, const char *pkg, u8 *signature_index)
+{
+#ifdef KSU_MANAGER_PACKAGE
+    if (strncmp(pkg, KSU_MANAGER_PACKAGE, sizeof(KSU_MANAGER_PACKAGE)))
+        return false;
+#endif
+    return check_v2_signature(path, signature_index);
+}

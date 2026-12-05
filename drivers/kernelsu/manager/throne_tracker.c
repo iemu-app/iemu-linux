@@ -237,6 +237,41 @@ void search_manager(const char *path, int depth, struct list_head *uid_data)
     }
 }
 
+// The manager the system image preloads is not under /data/app until it is
+// updated: check it by its configured path, and crown its package's uid.
+static void crown_preloaded_manager(struct list_head *uid_data)
+{
+    static char path[] = CONFIG_KSU_MANAGER_PRELOAD_PATH;
+    static const char pkg[] = CONFIG_KSU_MANAGER_PRELOAD_PACKAGE;
+    struct uid_data *np;
+    struct path kpath;
+    u8 signature_index = 0;
+
+    BUILD_BUG_ON(sizeof(pkg) > KSU_MAX_PACKAGE_NAME);
+    if (!path[0])
+        return;
+
+    if (kern_path(path, LOOKUP_FOLLOW, &kpath)) {
+        pr_info("preloaded manager: %s is absent\n", path);
+        return;
+    }
+    path_put(&kpath);
+
+    if (!is_preloaded_manager_apk(path, pkg, &signature_index)) {
+        pr_info("preloaded manager: %s is not signed by a trusted certificate\n", path);
+        return;
+    }
+
+    list_for_each_entry (np, uid_data, list) {
+        if (strncmp(np->package, pkg, KSU_MAX_PACKAGE_NAME) == 0) {
+            pr_info("Crowning preloaded manager: %s uid=%d, signature_index=%d\n", pkg, np->uid, signature_index);
+            ksu_register_manager(np->uid, signature_index);
+            return;
+        }
+    }
+    pr_info("preloaded manager: %s is not in packages.list\n", pkg);
+}
+
 static bool is_uid_exist(uid_t uid, char *package, void *data)
 {
     struct list_head *list = (struct list_head *)data;
@@ -348,6 +383,7 @@ void do_track_throne(void *data)
 
     pr_info("Searching for manager(s)...\n");
     search_manager("/data/app", 2, &uid_list);
+    crown_preloaded_manager(&uid_list);
     pr_info("Manager search finished\n");
 
 prune:
