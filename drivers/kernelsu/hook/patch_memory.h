@@ -9,7 +9,9 @@
 #include <linux/types.h>
 #include "linux/version.h"
 
-#ifdef __aarch64__
+#if defined(CONFIG_UML)
+/* hook/um/patch_memory.c patches nothing and needs no arch header. */
+#elif defined(__aarch64__)
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 #include "asm/text-patching.h"
 #elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 14, 0)
