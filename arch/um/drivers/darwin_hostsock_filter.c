@@ -18,6 +18,16 @@
  * TCP flags past SYN), the source port of a socket the host has not bound
  * yet, and NAT, whose rewriting the host's socket does not follow.  A REJECT
  * fails the operation with EPERM, as a DROP does.
+ *
+ * A stand-in is untracked: conntrack, and with it NAT, leaves it alone, as
+ * it would a packet the raw table's NOTRACK marked, so no connection of the
+ * guest's table stands for a flow the guest never carries; a match on
+ * conntrack state (ct state, -m conntrack, -m state) sees UNTRACKED.  A
+ * stand-in the guest has no route for passes only the cgroup programs, as
+ * hooks may route a packet again, and a received one without a device of
+ * its address comes in on loopback.  A hook that orphans the stand-in from
+ * its socket (TPROXY, NAT's early-demux check) finds a destructor that
+ * holds nothing.
  */
 
 #include <linux/bpf-cgroup.h>
@@ -35,6 +45,7 @@
 #include <net/ip.h>
 #include <net/ip6_route.h>
 #include <net/ipv6.h>
+#include <net/netfilter/nf_conntrack.h>
 #include <net/route.h>
 #include <net/sock.h>
 #include <net/tcp.h>
@@ -67,6 +78,20 @@ static bool hostsock_inet4(const struct darwin_uml_hsock_address *a,
 		return true;
 	}
 	return false;
+}
+
+/* The stand-in holds no reference on its socket; a hook that orphans it
+ * has nothing to give back. */
+static void hostsock_skb_destructor(struct sk_buff *skb)
+{
+}
+
+/* Points the stand-in at `sk` again, after whatever a hook gave it. */
+static void hostsock_skb_own(struct sk_buff *skb, struct sock *sk)
+{
+	skb_orphan(skb);
+	skb->sk = sk;
+	skb->destructor = hostsock_skb_destructor;
 }
 
 static int hostsock_nf_done(struct net *net, struct sock *sk,
@@ -189,7 +214,10 @@ static struct sk_buff *hostsock_build(const struct hostsock_packet *p,
 		payload -= size;
 	}
 	skb->ip_summed = CHECKSUM_UNNECESSARY;
-	skb->sk = sk;
+	hostsock_skb_own(skb, sk);
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+	nf_ct_set(skb, NULL, IP_CT_UNTRACKED);
+#endif
 	skb->mark = READ_ONCE(sk->sk_mark);
 	skb->priority = READ_ONCE(sk->sk_priority);
 	return skb;
@@ -323,9 +351,11 @@ int darwin_hostsock_filter(struct sock *sk, bool out, bool first, u8 protocol,
 		dev = dst->dev;
 	} else if (!out) {
 		dev = hostsock_device(sk, &p);
+		if (!dev)
+			dev = sock_net(sk)->loopback_dev;
 	}
 	skb->dev = dev;
-	if (first && out) {
+	if (first && out && dst) {
 		error = hostsock_nf(pf, NF_INET_LOCAL_OUT, sk, skb, NULL, dev,
 				    &gone);
 		if (!error && !gone) {
@@ -334,7 +364,7 @@ int darwin_hostsock_filter(struct sock *sk, bool out, bool first, u8 protocol,
 			error = hostsock_nf(pf, NF_INET_POST_ROUTING, sk, skb,
 					    NULL, dev, &gone);
 		}
-	} else if (first) {
+	} else if (first && !out) {
 		error = hostsock_nf(pf, NF_INET_PRE_ROUTING, sk, skb, dev, NULL,
 				    &gone);
 		if (!error && !gone)
@@ -344,7 +374,7 @@ int darwin_hostsock_filter(struct sock *sk, bool out, bool first, u8 protocol,
 	if (!error && !gone) {
 		int verdict;
 
-		skb->sk = sk;
+		hostsock_skb_own(skb, sk);
 		verdict = out ? BPF_CGROUP_RUN_PROG_INET_EGRESS(sk, skb) :
 			BPF_CGROUP_RUN_PROG_INET_INGRESS(sk, skb);
 		if (out ? (verdict == NET_XMIT_DROP || verdict < 0) : verdict)
@@ -352,7 +382,7 @@ int darwin_hostsock_filter(struct sock *sk, bool out, bool first, u8 protocol,
 	}
 	rcu_read_unlock();
 	if (!gone) {
-		skb->sk = NULL;
+		skb_orphan(skb);
 		kfree_skb(skb);
 	}
 	return error;
