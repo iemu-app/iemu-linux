@@ -32,6 +32,7 @@ struct sdesc {
 };
 
 static apk_sign_key_t apk_sign_keys[] = {
+#ifdef CONFIG_KSU_MANAGER_BUILTIN_KEYS
     { EXPECTED_SIZE_BAKASU, EXPECTED_HASH_BAKASU }, /* Baka-SU/BakaSU */
 #ifdef CONFIG_KSU_MULTI_MANAGER_SUPPORT
     { EXPECTED_SIZE_OFFICIAL, EXPECTED_HASH_OFFICIAL }, // tiann/KernelSU
@@ -43,6 +44,9 @@ static apk_sign_key_t apk_sign_keys[] = {
     { EXPECTED_PR_BUILD_SIZE, EXPECTED_PR_BUILD_HASH }, // Custom 2 (For PR build)
 #endif
 #endif
+#endif
+    // The build's own certificate (Kconfig); a size of 0 matches nothing.
+    { CONFIG_KSU_MANAGER_CERT_SIZE, CONFIG_KSU_MANAGER_CERT_SHA256 },
 };
 
 static struct sdesc *init_sdesc(struct crypto_shash *alg)
@@ -163,6 +167,8 @@ static bool check_block(struct file *fp, loff_t *pos, loff_t block_end, u8 *matc
     BUILD_BUG_ON(ARRAY_SIZE(apk_sign_keys) >= 253);
     for (i = 0; i < ARRAY_SIZE(apk_sign_keys); i++) {
         sign_key = apk_sign_keys[i];
+        if (!sign_key.size)
+            continue;
         if (certificate_size == sign_key.size && strcmp(sign_key.sha256, hash_str) == 0) {
             if (matched_index)
                 *matched_index = i;
