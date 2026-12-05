@@ -151,6 +151,8 @@ void apply_kernelsu_rules()
     struct selinux_policy *pol, *old_pol;
     mutex_lock(&selinux_state.policy_mutex);
     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+#ifdef CONFIG_KSU_SELINUX_HIDE
+    // Only selinux_hide restores the policy from this copy.
     backup_sepolicy = ksu_dup_sepolicy(old_pol);
     if (IS_ERR(backup_sepolicy)) {
         pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
@@ -173,6 +175,7 @@ void apply_kernelsu_rules()
             }
         }
     }
+#endif
     pol = ksu_dup_sepolicy(old_pol);
     if (IS_ERR(pol)) {
         pr_err("failed to dup selinux_policy: %ld\n", PTR_ERR(pol));
@@ -190,10 +193,13 @@ void apply_kernelsu_rules()
     newpolicydb = oldpolicydb + 1;
     db = newpolicydb;
 
+#ifdef CONFIG_KSU_SELINUX_HIDE
     backup_policydb = kzalloc(sizeof(*backup_policydb), GFP_KERNEL);
+#endif
 
     ksu_lock_sel_mutex_legacy();
 
+#ifdef CONFIG_KSU_SELINUX_HIDE
     len = ksu_dup_policydb(policydb_ptr, backup_policydb);
     pr_info("len of ksu_dup_policydb (backup_db) output: %d", len);
     if (len < 0) {
@@ -223,6 +229,7 @@ void apply_kernelsu_rules()
             }
         }
     }
+#endif
 
     len = ksu_dup_policydb(policydb_ptr, db);
     pr_info("len of ksu_dup_policydb output: %d", len);

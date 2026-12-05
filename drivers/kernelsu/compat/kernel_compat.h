@@ -16,7 +16,8 @@
 #endif
 #include "arch.h"
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0)
+// User-Mode Linux has no syscall wrappers: its sys_*() take their arguments.
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 19, 0) && !defined(CONFIG_UML)
 #if defined(__aarch64__)
 #define KSU_SYS_PREFIX(name) __arm64_sys_##name
 #elif defined(__x86_64__)
