@@ -89,8 +89,17 @@ $(info -- $(REPO_NAME) version name: $(KSU_VERSION_FULL))
 ccflags-y += -DKSU_VERSION=$(KSU_VERSION)
 ccflags-y += -DKSU_VERSION_FULL=\"$(KSU_VERSION_FULL)\"
 
+ifdef CONFIG_KSU_MANAGER_BUILTIN_KEYS
 ifdef CONFIG_KSU_MULTI_MANAGER_SUPPORT
 $(info -- Supported Managers: KernelSU Official, KOWSU, BakaSU )
+else
+$(info -- Supported Managers: BakaSU )
+endif
+endif
+ifneq ($(filter-out 0,$(CONFIG_KSU_MANAGER_CERT_SIZE)),)
+$(info -- Manager certificate: $(CONFIG_KSU_MANAGER_CERT_SIZE) bytes, SHA-256 $(CONFIG_KSU_MANAGER_CERT_SHA256))
+else ifeq ($(CONFIG_KSU_DISABLE_MANAGER)$(CONFIG_KSU_MANAGER_BUILTIN_KEYS),)
+$(info -- No manager certificate is trusted)
 endif
 
 KERNEL_VERSION := $(VERSION).$(PATCHLEVEL)
@@ -214,6 +223,13 @@ endif
 include $(KSU_SRC)/tools/kernel_compat.mk
 ifneq ($(CONFIG_KSU),)
 include $(KSU_SRC)/tools/code_generation/code_generation.mk
+endif
+
+# The build's own manager certificate (KSU_MANAGER_CERT_SIZE and _SHA256).
+ifneq ($(filter-out 0,$(CONFIG_KSU_MANAGER_CERT_SIZE)),)
+ifeq ($(shell printf '%s\n' $(CONFIG_KSU_MANAGER_CERT_SHA256) | grep -Eqx '[0-9a-f]{64}' && echo y),)
+$(error CONFIG_KSU_MANAGER_CERT_SHA256 must be the certificate's SHA-256 as 64 lower-case hexadecimal digits)
+endif
 endif
 
 # Custom Signs

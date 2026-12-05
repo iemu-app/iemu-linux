@@ -77,6 +77,33 @@ config KSU_MULTI_MANAGER_SUPPORT
 	help
 		Enable multi KernelSU manager support
 
+config KSU_MANAGER_BUILTIN_KEYS
+	bool "Trust the upstream managers' signing keys"
+	depends on KSU && !KSU_DISABLE_MANAGER
+	default y
+	help
+	  Accept a manager APK signed with BakaSU's key and, with
+	  KSU_MULTI_MANAGER_SUPPORT, with KernelSU's, KOWX712's and the
+	  KSU_EXPECTED_SIZE/KSU_EXPECTED_HASH key of the build. Say N to trust
+	  only the certificate of KSU_MANAGER_CERT_SIZE and
+	  KSU_MANAGER_CERT_SHA256 (and a dynamic manager that root sets).
+
+config KSU_MANAGER_CERT_SIZE
+	int "Size of the build's own manager signing certificate"
+	depends on KSU && !KSU_DISABLE_MANAGER
+	default 0
+	help
+	  The size in bytes of the certificate that signs the manager APK, the
+	  first certificate of its v2 signature block. 0 trusts no certificate.
+
+config KSU_MANAGER_CERT_SHA256
+	string "SHA-256 of the build's own manager signing certificate"
+	depends on KSU && !KSU_DISABLE_MANAGER
+	default ""
+	help
+	  The SHA-256 digest of that certificate, as 64 lower-case hexadecimal
+	  digits. It is required when KSU_MANAGER_CERT_SIZE is not 0.
+
 config KSU_SELINUX_HIDE
 	bool "Hide KernelSU's SELinux changes from applications"
 	depends on KSU && !UML
