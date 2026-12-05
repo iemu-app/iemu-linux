@@ -104,6 +104,25 @@ config KSU_MANAGER_CERT_SHA256
 	  The SHA-256 digest of that certificate, as 64 lower-case hexadecimal
 	  digits. It is required when KSU_MANAGER_CERT_SIZE is not 0.
 
+config KSU_MANAGER_PRELOAD_PATH
+	string "Path of a manager APK the system image preloads"
+	depends on KSU && !KSU_DISABLE_MANAGER
+	default "/product/app/KernelSUManager/KernelSUManager.apk"
+	help
+	  After its scan of /data/app, the manager search checks this APK too,
+	  with the same certificate check, and crowns the uid packages.list
+	  gives KSU_MANAGER_PRELOAD_PACKAGE. An update of the manager, which is
+	  installed in /data/app, is found by that scan. An empty path checks
+	  nothing.
+
+config KSU_MANAGER_PRELOAD_PACKAGE
+	string "Package name of the preloaded manager"
+	depends on KSU && !KSU_DISABLE_MANAGER
+	default "com.resukisu.resukisu"
+	help
+	  The package of the APK at KSU_MANAGER_PRELOAD_PATH, whose path does
+	  not name it.
+
 config KSU_SELINUX_HIDE
 	bool "Hide KernelSU's SELinux changes from applications"
 	depends on KSU && !UML
