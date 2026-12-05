@@ -34,6 +34,7 @@ obj-y += darwin_net_kern.o
 obj-$(CONFIG_UML_DARWIN_HOST_SOCKETS) += darwin_hostsock_kern.o darwin_hostsock_filter.o
 obj-$(CONFIG_UML_DARWIN_HOST_NETWORK) += darwin_hostnet_kern.o darwin_hostnet_dhcp.o
 obj-$(CONFIG_UML_DARWIN_HOST_PROXY) += darwin_hostnet_proxy.o
+obj-$(CONFIG_UML_DARWIN_GUEST_SOCKETS) += darwin_guestsock_kern.o
 obj-$(CONFIG_UML_DARWIN_HOST_DIRECTORIES) += darwin_fs_kern.o
 CFLAGS_virtio_uml.o += -DUML_HOST_DARWIN
 endif
