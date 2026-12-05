@@ -22,6 +22,14 @@
  * Host sockets never block.  An operation that would wait arms a one-shot
  * readiness event on the host and sleeps on the socket's wait queue until
  * the event's interrupt bumps the socket's generation.
+ *
+ * The guest's firewall still sees the traffic, through packets that stand
+ * for it (darwin_hostsock_filter.c).
+ *
+ * Userspace sockets become host sockets in host network mode
+ * (darwin_net.mode=host), or with darwin_hostsock_kern.enable=1 when the
+ * host states no mode.  In tproxy mode only the proxy uses host sockets,
+ * through darwin_hostsock_register().
  */
 
 #include <linux/errqueue.h>
@@ -42,13 +50,16 @@
 #include <linux/tcp.h>
 #include <linux/uio.h>
 #include <linux/xarray.h>
+#include <net/darwin_hostnet.h>
 #include <net/darwin_hostsock.h>
 #include <net/inet_common.h>
 #include <net/ipv6.h>
 #include <net/sock.h>
+#include <net/tcp.h>
 #include <darwin_hostsock.h>
 #include <darwin_hostnet.h>
 #include <irq_kern.h>
+#include "darwin_hostsock_internal.h"
 
 static bool darwin_hostsock_enable;
 module_param_named(enable, darwin_hostsock_enable, bool, 0444);
@@ -75,7 +86,17 @@ enum {
 	HOSTSOCK_LISTENING,
 };
 
+/* The peers a datagram socket has met lately, whose traffic passes no more
+ * netfilter hooks. */
+#define HOSTSOCK_PEERS 4
+
+struct hostsock_peers {
+	struct darwin_uml_hsock_address peer[HOSTSOCK_PEERS];
+	unsigned int next;
+};
+
 struct darwin_hostsock {
+	struct darwin_hostsock_client client;
 	struct proto_ops ops;
 	const struct proto_ops *guest_ops;
 	struct socket *sock;
@@ -87,10 +108,20 @@ struct darwin_hostsock {
 	struct mutex lock;
 	struct sockaddr_storage bound;
 	int bound_length;
+	/* The connection's addresses, once known; family 0 before. */
+	struct darwin_uml_hsock_address local;
+	struct darwin_uml_hsock_address remote;
+	/* Guarded by the socket's own serialization of its users: a race
+	 * costs one more pass through the hooks at most. */
+	struct hostsock_peers sent;
+	struct hostsock_peers received;
 	struct rcu_head rcu;
 };
 
+/* Userspace sockets become host sockets. */
 static bool darwin_hostsock_ready;
+/* The run's host sockets are running, for userspace or the proxy. */
+static bool darwin_hostsock_started;
 static DEFINE_XARRAY(darwin_hostsock_ids);
 
 static_assert(sizeof(struct darwin_uml_hsock_address) == 28);
@@ -244,17 +275,98 @@ static irqreturn_t darwin_hostsock_interrupt(int irq, void *data)
 		return IRQ_NONE;
 	rcu_read_lock();
 	for (index = 0; index < count; ++index) {
-		struct darwin_hostsock *hs =
+		struct darwin_hostsock_client *client =
 			xa_load(&darwin_hostsock_ids, events[index].socket);
 
-		if (!hs)
-			continue;
-		atomic_inc(&hs->generation);
-		wake_up_interruptible_poll(&hs->sock->wq.wait,
-			(__force __poll_t)hostsock_wake_mask(events[index].ready));
+		if (client)
+			client->event(client, events[index].ready);
 	}
 	rcu_read_unlock();
 	return IRQ_HANDLED;
+}
+
+static void hostsock_event(struct darwin_hostsock_client *client,
+			   unsigned int ready)
+{
+	struct darwin_hostsock *hs = container_of(client,
+						  struct darwin_hostsock,
+						  client);
+
+	atomic_inc(&hs->generation);
+	wake_up_interruptible_poll(&hs->sock->wq.wait,
+				   (__force __poll_t)hostsock_wake_mask(ready));
+}
+
+bool darwin_hostsock_running(void)
+{
+	return READ_ONCE(darwin_hostsock_started);
+}
+
+int darwin_hostsock_register(int id, struct darwin_hostsock_client *client)
+{
+	/* The proxy registers from its packet hook. */
+	return xa_err(xa_store(&darwin_hostsock_ids, id, client, GFP_ATOMIC));
+}
+
+void darwin_hostsock_unregister(int id)
+{
+	xa_erase(&darwin_hostsock_ids, id);
+}
+
+static bool hostsock_same_peer(const struct darwin_uml_hsock_address *a,
+			       const struct darwin_uml_hsock_address *b)
+{
+	return a->family == b->family && a->port == b->port &&
+	       !memcmp(a->address, b->address, 16);
+}
+
+/* Whether the socket met `peer` lately; remembers it if not. */
+static bool hostsock_met(struct hostsock_peers *peers,
+			 const struct darwin_uml_hsock_address *peer)
+{
+	unsigned int i;
+
+	for (i = 0; i < HOSTSOCK_PEERS; i++)
+		if (hostsock_same_peer(&peers->peer[i], peer))
+			return true;
+	peers->peer[peers->next] = *peer;
+	peers->next = (peers->next + 1) % HOSTSOCK_PEERS;
+	return false;
+}
+
+static u8 hostsock_protocol(const struct darwin_hostsock *hs)
+{
+	if (hs->icmp)
+		return IPPROTO_ICMP;
+	return hs->sock->type == SOCK_STREAM ? IPPROTO_TCP : IPPROTO_UDP;
+}
+
+/* The firewall over a send of `length` bytes to `to` (the connection's
+ * peer when NULL). */
+static int hostsock_filter_send(struct darwin_hostsock *hs,
+				const struct darwin_uml_hsock_address *to,
+				size_t length)
+{
+	const struct darwin_uml_hsock_address *peer = to ? to : &hs->remote;
+	bool first = to && !hostsock_met(&hs->sent, to);
+
+	return darwin_hostsock_filter(hs->sock->sk, true, first,
+				      hostsock_protocol(hs),
+				      TCPHDR_ACK | TCPHDR_PSH, &hs->local,
+				      peer, length);
+}
+
+static int hostsock_filter_receive(struct darwin_hostsock *hs,
+				   const struct darwin_uml_hsock_address *from,
+				   size_t length)
+{
+	const struct darwin_uml_hsock_address *peer = from ? from : &hs->remote;
+	bool first = from && !hostsock_met(&hs->received, from);
+
+	return darwin_hostsock_filter(hs->sock->sk, false, first,
+				      hostsock_protocol(hs),
+				      hs->icmp ? 1 : TCPHDR_ACK | TCPHDR_PSH,
+				      &hs->local, peer, length);
 }
 
 /*
@@ -290,7 +402,7 @@ static void hostsock_close_host(struct darwin_hostsock *hs)
 {
 	if (hs->id < 0)
 		return;
-	xa_erase(&darwin_hostsock_ids, hs->id);
+	darwin_hostsock_unregister(hs->id);
 	darwin_uml_hsock_close(hs->id);
 	hs->id = -1;
 }
@@ -425,6 +537,7 @@ static int hostsock_finish_connect(struct darwin_hostsock *hs)
 		error = -result;
 	if (error == 0) {
 		sock->state = SS_CONNECTED;
+		darwin_uml_hsock_name(hs->id, 0, &hs->local);
 		return 0;
 	}
 	sock->state = SS_UNCONNECTED;
@@ -456,9 +569,21 @@ static int hostsock_connect(struct socket *sock, struct sockaddr *uaddr,
 		if (flags & O_NONBLOCK)
 			return -EALREADY;
 	} else {
+		/* The guest's firewall decides on the connection's first
+		 * packet; a datagram socket's peer is met by it. */
+		error = darwin_hostsock_filter(sock->sk, true, true,
+					       hostsock_protocol(hs),
+					       TCPHDR_SYN, &hs->local,
+					       &address, 0);
+		if (error)
+			return error;
+		if (sock->type == SOCK_DGRAM)
+			hostsock_met(&hs->sent, &address);
+		hs->remote = address;
 		error = darwin_uml_hsock_connect(hs->id, &address);
 		if (error == 0) {
 			sock->state = SS_CONNECTED;
+			darwin_uml_hsock_name(hs->id, 0, &hs->local);
 			return 0;
 		}
 		if (error != -EINPROGRESS)
@@ -517,8 +642,21 @@ static int hostsock_accept(struct socket *sock, struct socket *newsock,
 	timeout = sock_rcvtimeo(sock->sk, arg->flags & O_NONBLOCK);
 	for (;;) {
 		int generation = atomic_read(&hs->generation);
+		struct darwin_uml_hsock_address local;
 
 		id = darwin_uml_hsock_accept(hs->id, &peer);
+		if (id >= 0) {
+			/* A connection the guest's firewall refuses is closed
+			 * and the listener waits for the next. */
+			if (darwin_uml_hsock_name(id, 0, &local))
+				memset(&local, 0, sizeof(local));
+			if (!darwin_hostsock_filter(sock->sk, false, true,
+						    IPPROTO_TCP, TCPHDR_SYN,
+						    &local, &peer, 0))
+				break;
+			darwin_uml_hsock_close(id);
+			continue;
+		}
 		if (id != -EAGAIN)
 			break;
 		error = hostsock_wait(hs, DARWIN_UML_HSOCK_READABLE, &timeout,
@@ -556,6 +694,8 @@ static int hostsock_accept(struct socket *sock, struct socket *newsock,
 		return -ENOMEM;
 	}
 	set_bit(HOSTSOCK_USED, &accepted->flags);
+	accepted->remote = peer;
+	darwin_uml_hsock_name(id, 0, &accepted->local);
 	newsock->state = SS_CONNECTED;
 	return 0;
 }
@@ -861,6 +1001,11 @@ static int hostsock_sendmsg(struct socket *sock, struct msghdr *msg,
 			result = -EFAULT;
 			break;
 		}
+		result = hostsock_filter_send(hs, destination, chunk);
+		if (result) {
+			iov_iter_revert(&msg->msg_iter, chunk);
+			break;
+		}
 		while (done < chunk || (chunk == 0 && done == 0 && result == 0)) {
 			int generation = atomic_read(&hs->generation);
 
@@ -1008,8 +1153,20 @@ static int hostsock_recvmsg(struct socket *sock, struct msghdr *msg,
 			want = capacity;
 		result = darwin_uml_hsock_receive(hs->id, buffer, want,
 						  host_flags,
+						  sock->type == SOCK_DGRAM ||
 						  msg->msg_name ? &from : NULL,
 						  &received_flags, &whole);
+		if (result > 0 && !(flags & MSG_PEEK) &&
+		    hostsock_filter_receive(hs, sock->type == SOCK_DGRAM ?
+					    &from : NULL, result)) {
+			/* The guest's firewall drops a datagram; a stream it
+			 * refuses is reset. */
+			if (sock->type == SOCK_DGRAM)
+				continue;
+			darwin_uml_hsock_shutdown(hs->id, 2);
+			result = -ECONNRESET;
+			break;
+		}
 		if (result >= 0) {
 			size_t take = min_t(size_t, result, length - copied);
 
@@ -1059,6 +1216,7 @@ static struct darwin_hostsock *hostsock_create(struct socket *sock, int id)
 
 	if (!hs)
 		return NULL;
+	hs->client.event = hostsock_event;
 	hs->ops = *guest_ops;
 	hs->guest_ops = guest_ops;
 	hs->sock = sock;
@@ -1091,7 +1249,7 @@ static struct darwin_hostsock *hostsock_create(struct socket *sock, int id)
 	hs->ops.read_skb = NULL;
 	hs->ops.sendmsg_locked = NULL;
 	hs->ops.set_rcvlowat = NULL;
-	if (xa_err(xa_store(&darwin_hostsock_ids, id, hs, GFP_KERNEL))) {
+	if (darwin_hostsock_register(id, &hs->client)) {
 		kfree(hs);
 		return NULL;
 	}
@@ -1140,10 +1298,13 @@ void darwin_hostsock_attach(struct socket *sock, int family, int type,
 
 static int __init darwin_hostsock_init(void)
 {
+	enum darwin_net_mode mode = darwin_net_mode();
+	bool attach = mode == DARWIN_NET_MODE_HOST ||
+		      (mode == DARWIN_NET_MODE_UNSET && darwin_hostsock_enable);
 	int descriptor;
 	int irq;
 
-	if (!darwin_hostsock_enable)
+	if (!attach && mode != DARWIN_NET_MODE_TPROXY)
 		return 0;
 	descriptor = darwin_uml_hsock_irq_fd();
 	if (descriptor < 0) {
@@ -1160,8 +1321,12 @@ static int __init darwin_hostsock_init(void)
 	}
 	darwin_hostsock_user_network = !IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK) ||
 				       darwin_uml_hnet_irq_fd() < 0;
+	WRITE_ONCE(darwin_hostsock_started, true);
+	if (!attach)
+		return 0;
 	WRITE_ONCE(darwin_hostsock_ready, true);
 	pr_info("Darwin host sockets: TCP, UDP and ping use the host's sockets\n");
 	return 0;
 }
-late_initcall(darwin_hostsock_init);
+/* Before the host network's late initcall, whose proxy needs them. */
+device_initcall(darwin_hostsock_init);

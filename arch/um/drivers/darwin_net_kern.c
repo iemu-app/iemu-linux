@@ -7,6 +7,8 @@
 #include <linux/netdevice.h>
 #include <linux/pm_wakeup.h>
 #include <linux/skbuff.h>
+#include <linux/string.h>
+#include <net/darwin_hostnet.h>
 #include <darwin_net.h>
 #include <darwin_hostnet.h>
 #include <irq_kern.h>
@@ -30,6 +32,65 @@ module_param_named(guest_wake, darwin_net_guest_wake, bool, 0444);
 MODULE_PARM_DESC(guest_wake, "Let received frames wake a suspend the guest started");
 
 static struct wakeup_source *darwin_net_wakeup;
+
+/*
+ * darwin_net.mode=null|host|tproxy: how the host connects the guest
+ * (include/net/darwin_hostnet.h).  /sys/module/darwin_net/parameters/mode
+ * reads the mode in effect, which for an unstated one is "host" when the
+ * host offers its network to mirror and "user" when it offers a user
+ * network.
+ */
+static enum darwin_net_mode darwin_net_mode_value;
+
+static const char *const darwin_net_mode_names[] = {
+	[DARWIN_NET_MODE_NULL] = "null",
+	[DARWIN_NET_MODE_HOST] = "host",
+	[DARWIN_NET_MODE_TPROXY] = "tproxy",
+};
+
+enum darwin_net_mode darwin_net_mode(void)
+{
+	return darwin_net_mode_value;
+}
+
+static int darwin_net_mode_set(const char *value,
+			       const struct kernel_param *kp)
+{
+	unsigned int mode;
+
+	for (mode = DARWIN_NET_MODE_NULL;
+	     mode < ARRAY_SIZE(darwin_net_mode_names); mode++)
+		if (sysfs_streq(value, darwin_net_mode_names[mode])) {
+			darwin_net_mode_value = mode;
+			return 0;
+		}
+	pr_warn("Darwin network: unknown mode \"%s\"\n", value);
+	return -EINVAL;
+}
+
+static int darwin_net_mode_get(char *buffer, const struct kernel_param *kp)
+{
+	const char *name;
+
+	if (darwin_net_mode_value != DARWIN_NET_MODE_UNSET)
+		name = darwin_net_mode_names[darwin_net_mode_value];
+	else if (IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK) &&
+		 darwin_uml_hnet_irq_fd() >= 0)
+		name = "host";
+	else
+		name = "user";
+	return sysfs_emit(buffer, "%s\n", name);
+}
+
+static const struct kernel_param_ops darwin_net_mode_ops = {
+	.set = darwin_net_mode_set,
+	.get = darwin_net_mode_get,
+};
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "darwin_net."
+module_param_cb(mode, &darwin_net_mode_ops, NULL, 0444);
+MODULE_PARM_DESC(mode, "How the host connects the guest: null, host or tproxy");
 
 struct darwin_net_private {
 	struct net_device *device;
@@ -192,9 +253,11 @@ static int __init darwin_net_init(void)
 	int backend_result;
 	int result;
 
-	/* A run that mirrors the host's network has no user network. */
-	if (IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK) &&
-	    darwin_uml_hnet_irq_fd() >= 0)
+	/* Only a run that states no mode and offers no host network to
+	 * mirror has a user network. */
+	if (darwin_net_mode_value != DARWIN_NET_MODE_UNSET ||
+	    (IS_ENABLED(CONFIG_UML_DARWIN_HOST_NETWORK) &&
+	     darwin_uml_hnet_irq_fd() >= 0))
 		return 0;
 	device = alloc_etherdev(sizeof(*private));
 	if (device == NULL)
