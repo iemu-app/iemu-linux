@@ -10,6 +10,7 @@
 #include <linux/fs.h>
 #include <linux/version.h>
 #include <linux/input.h>
+#include <linux/kernelsu_hooks.h>
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 11, 0) && LINUX_VERSION_CODE < KERNEL_VERSION(5, 10, 0)
 #include <linux/sched/task.h>
 #endif
