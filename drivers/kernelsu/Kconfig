@@ -3,7 +3,7 @@ menu "KernelSU"
 config KSU
 	  tristate "KernelSU function support"
       select KALLSYMS
-	  default y
+	  default n
 	  help
 		Enable kernel-level root privileges on Android System.
 		Choose "m" here to build KernelSU as LKM
@@ -77,9 +77,28 @@ config KSU_MULTI_MANAGER_SUPPORT
 	help
 		Enable multi KernelSU manager support
 
+config KSU_SELINUX_HIDE
+	bool "Hide KernelSU's SELinux changes from applications"
+	depends on KSU && !UML
+	default y
+	help
+	  Build the selinux_hide feature, which replaces SELinux's selinuxfs
+	  handlers and an LSM hook at run time. User-Mode Linux has no way to
+	  write kernel text or read-only data, so it does not offer the feature.
+
+config KSU_PREINIT
+	bool "Run the preinit runner before SELinux setup"
+	depends on KSU && !UML
+	default y
+	help
+	  Embed a static runner that PID 1 executes in place of
+	  "init selinux_setup". The runner is built against the kernel's
+	  installed UAPI headers, which User-Mode Linux does not export.
+
 choice
 	prompt "KernelSU Hooking Method"
 	depends on KSU
+	default KSU_MANUAL_HOOK if UML
 	default KSU_TRACEPOINT_HOOK
 	help
 	  Select the hooking method for KernelSU.
@@ -87,6 +106,7 @@ choice
 
 config KSU_TRACEPOINT_HOOK
 	bool "Tracepoint Syscall Redirect"
+	depends on !UML
 	help
 	  The standard, upstream method for modern kernels. 
 	  Utilizes GKI tracepoints for syscall redirection. 

@@ -4,7 +4,38 @@
 #include <linux/version.h>
 #include <linux/types.h>
 
-#if defined(__aarch64__)
+#if defined(CONFIG_UML)
+
+/*
+ * User-Mode Linux, arm64 subarch: struct pt_regs holds a struct uml_pt_regs
+ * whose general registers are gp[]. An AArch32 task's r0-r14 are x0-x14 and
+ * its system call number is r7. arch/um defines PT_REGS_IP(), PT_REGS_SP(),
+ * PT_REGS_FP() and PT_REGS_ORIG_SYSCALL() itself, for both kinds of task, so
+ * they are not defined below. System calls have no pt_regs wrapper: sys_*()
+ * take their arguments directly.
+ */
+#ifndef __aarch64__
+#error "KernelSU supports only the arm64 User-Mode Linux subarch"
+#endif
+#include <asm/ptrace.h>
+
+#define __KSU_UML_REG(n) regs.gp[HOST_X0 + (n)]
+#define __PT_PARM1_REG __KSU_UML_REG(0)
+#define __PT_PARM2_REG __KSU_UML_REG(1)
+#define __PT_PARM3_REG __KSU_UML_REG(2)
+#define __PT_SYSCALL_PARM4_REG __KSU_UML_REG(3)
+#define __PT_CCALL_PARM4_REG __KSU_UML_REG(3)
+#define __PT_PARM5_REG __KSU_UML_REG(4)
+#define __PT_PARM6_REG __KSU_UML_REG(5)
+#define __PT_RC_REG __KSU_UML_REG(0)
+
+#define REBOOT_SYMBOL "sys_reboot"
+#define SYS_READ_SYMBOL "sys_read"
+#define SYS_EXECVE_SYMBOL "sys_execve"
+#define SYS_SETNS_SYMBOL sys_setns
+#define SYS_FSTAT_SYMBOL "sys_newfstat"
+
+#elif defined(__aarch64__)
 
 #define __PT_PARM1_REG regs[0]
 #define __PT_PARM2_REG regs[1]
@@ -115,7 +146,15 @@
 #define PT_REGS_NATIVE_PARM5(x) (__PT_REGS_CAST(x)->__PT_PARM5_REG)
 #define PT_REGS_NATIVE_PARM6(x) (__PT_REGS_CAST(x)->__PT_PARM6_REG)
 
-#if defined(__aarch64__) && defined(CONFIG_COMPAT)
+#if defined(CONFIG_UML) && defined(CONFIG_COMPAT)
+#include <linux/compat.h>
+
+/* The argument and result registers are the same slots in both states. */
+#define __PT_REGS_READ(x, native, compat)                                                                              \
+    (is_compat_task() ? (unsigned long)(u32)(__PT_REGS_CAST(x)->native) : (__PT_REGS_CAST(x)->native))
+#elif defined(CONFIG_UML)
+#define __PT_REGS_READ(x, native, compat) (__PT_REGS_CAST(x)->native)
+#elif defined(__aarch64__) && defined(CONFIG_COMPAT)
 #include <linux/compat.h>
 
 /* AArch32 values occupy the low 32 bits of the saved arm64 register slots. */
@@ -137,11 +176,13 @@
 #define PT_REGS_CCALL_PARM4(x) (__PT_REGS_CAST(x)->__PT_CCALL_PARM4_REG)
 #define PT_REGS_PARM5(x) __PT_REGS_READ(x, __PT_PARM5_REG, regs[4])
 #define PT_REGS_PARM6(x) __PT_REGS_READ(x, __PT_PARM6_REG, regs[5])
+#define PT_REGS_RC(x) __PT_REGS_READ(x, __PT_RC_REG, regs[0])
+#ifndef CONFIG_UML
 #define PT_REGS_RET(x) __PT_REGS_READ(x, __PT_RET_REG, regs[14])
 #define PT_REGS_FP(x) __PT_REGS_READ(x, __PT_FP_REG, regs[11])
-#define PT_REGS_RC(x) __PT_REGS_READ(x, __PT_RC_REG, regs[0])
 #define PT_REGS_SP(x) __PT_REGS_READ(x, __PT_SP_REG, regs[13])
 #define PT_REGS_IP(x) __PT_REGS_READ(x, __PT_IP_REG, pc)
+#endif
 
 static inline void __user *ksu_task_user_ptr(unsigned long addr)
 {
@@ -155,7 +196,7 @@ static inline void __user *ksu_task_user_ptr(unsigned long addr)
 #define PT_REGS_USER_PTR(x, n) ksu_task_user_ptr(PT_REGS_PARM##n(x))
 #define PT_REGS_SYSCALL_PARM1_USER_PTR(x) ksu_task_user_ptr(PT_REGS_SYSCALL_PARM1(x))
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 16, 0)
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 16, 0) && !defined(CONFIG_UML)
 #define PT_REAL_REGS(regs) ((struct pt_regs *)PT_REGS_NATIVE_PARM1(regs))
 #else
 #define PT_REAL_REGS(regs) ((regs))

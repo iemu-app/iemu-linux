@@ -10,11 +10,13 @@ KSU_SYSCALL_NO_TARGET := $(obj)/compat/syscall_no.h
 KSU_SYSCALL_TOOL := $(obj)/tools/code_generation/syscall_no/syscall_no
 ccflags-y += -I$(KSU_OBJ)
 
-ifeq ($(ARCH),arm64)
+# An arm64 User-Mode Linux kernel (ARCH=um) has the arm64 numbers and, with
+# CONFIG_COMPAT, AArch32 tasks too.
+ifeq ($(CONFIG_ARM64),y)
 KSU_SYSCALL_FLAGS := $(if $(CONFIG_COMPAT),--arm64-compat,--arm64)
 endif
 
-ifeq ($(ARCH),arm64)
+ifeq ($(CONFIG_ARM64),y)
 ifneq ($(shell test $(VERSION) -gt 6 -o \( $(VERSION) -eq 6 -a $(PATCHLEVEL) -ge 11 \) || grep -q "__NR_compat32_syscalls" $(srctree)/arch/arm64/kernel/sys32.c 2>/dev/null; echo $$?),0)
 ifeq ($(CONFIG_COMPAT),y)
 KSU_UNISTD32_ARG := $(srctree)/arch/arm64/include/asm/unistd32.h
