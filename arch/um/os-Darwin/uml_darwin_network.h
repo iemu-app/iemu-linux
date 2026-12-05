@@ -204,6 +204,39 @@ struct darwin_uml_hnet_route {
 	uint8_t gateway[16];
 };
 
+/*
+ * Guest sockets: a TCP or UDP socket of the guest's own network stack that
+ * the host opens, as a Linux user of the guest, and carries the bytes of.
+ * The guest's routing, firewall and per-user programs see it as that user's
+ * own socket (darwin_guestsock_kern.c in the kernel).
+ *
+ * The host queues an open and raises the notification descriptor; the kernel
+ * drains darwin_uml_gsock_events(), reads each new socket's request, opens
+ * and connects the socket, and says how the connect ended. Then the kernel
+ * moves bytes: darwin_uml_gsock_read() takes what the host has for the
+ * guest's peer, darwin_uml_gsock_write() hands the host what the peer sent,
+ * darwin_uml_gsock_shutdown() passes on the peer's end of stream, and
+ * darwin_uml_gsock_end() says the guest socket closed. Neither side
+ * blocks: a call that would wait returns -EAGAIN, and an event follows once
+ * it would not. For UDP each read and write is one datagram.
+ */
+/* A request to open waits (darwin_uml_gsock_request). */
+#define DARWIN_UML_GSOCK_OPEN 0x01u
+/* The host has bytes (or its end of stream) for the guest's peer. */
+#define DARWIN_UML_GSOCK_READABLE 0x02u
+/* The host takes bytes again. */
+#define DARWIN_UML_GSOCK_WRITABLE 0x04u
+/* The host closed its side: the guest socket closes. */
+#define DARWIN_UML_GSOCK_HANGUP 0x08u
+
+/* `type` is DARWIN_UML_HSOCK_STREAM or _DGRAM; `uid` the Linux user the
+ * socket belongs to, its group the same number. */
+struct darwin_uml_gsock_request {
+	uint32_t uid;
+	uint32_t type;
+	struct darwin_uml_hsock_address peer;
+};
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -279,6 +312,34 @@ int darwin_uml_hsock_poll(int socket);
 /* Queues one event for `socket` once any of `ready` holds; an armed
  * direction fires once. */
 int darwin_uml_hsock_arm(int socket, unsigned int ready);
+
+/* The notification descriptor, or a negated errno when the run opens no
+ * guest sockets. It is readable while events wait. */
+int darwin_uml_gsock_irq_fd(void);
+/* Moves up to `capacity` pending events (`socket` is the guest socket's
+ * identifier, `ready` DARWIN_UML_GSOCK_*) into `events`; returns how many. */
+int darwin_uml_gsock_events(struct darwin_uml_hsock_event *events,
+			    unsigned int capacity);
+/* The open request of `socket`; -ENOENT when the host gave it up. */
+int darwin_uml_gsock_request(int socket,
+			     struct darwin_uml_gsock_request *request);
+/* How the guest socket's connect ended: 0, or the negated errno that ends
+ * the host's side too. */
+int darwin_uml_gsock_connected(int socket, int result);
+/* Moves up to `capacity` bytes (one datagram) the host has for the peer into
+ * `buffer`; returns the bytes, 0 at the host's end of stream, or -EAGAIN. */
+long darwin_uml_gsock_read(int socket, void *buffer, unsigned long capacity);
+/* Hands the host what the peer sent (one datagram); returns the bytes taken
+ * or -EAGAIN. */
+long darwin_uml_gsock_write(int socket, const void *buffer,
+			    unsigned long length);
+/* The peer ended its stream: the host's side stops sending once it has
+ * written what it holds. */
+int darwin_uml_gsock_shutdown(int socket);
+/* The guest socket closed: `error` 0 for an orderly close, else the negated
+ * errno that broke it. The host's side closes once it has written what it
+ * holds, at once after an error, and the identifier is not used again. */
+int darwin_uml_gsock_end(int socket, int error);
 
 #ifdef __cplusplus
 }

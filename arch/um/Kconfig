@@ -151,6 +151,16 @@ config UML_DARWIN_HOST_PROXY
 	  ping on a host socket, so the guest keeps routing, its firewall,
 	  tun devices and WireGuard.
 
+config UML_DARWIN_GUEST_SOCKETS
+	bool "Let the Darwin host open sockets as a guest user"
+	depends on INET
+	default y
+	help
+	  Let the host open TCP and UDP sockets of the guest's own network
+	  stack as a Linux user of the guest and carry their bytes, so that
+	  what the host sends for that user goes through the guest's routing,
+	  firewall and per-user programs as the user's own sockets would.
+
 config UML_DARWIN_HOST_DIRECTORIES
 	bool "Mount directories the Darwin host shares (darwinfs)"
 	default y
