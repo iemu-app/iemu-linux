@@ -18,7 +18,7 @@ obj-y = config.o exec.o exitcode.o irq.o ksyms.o mem.o \
 	physmem.o process.o ptrace.o reboot.o sigio.o \
 	signal.o sysrq.o time.o tlb.o trap.o \
 	um_arch.o umid.o kmsg_dump.o skas/
-obj-y += load_file.o page_cache_trim.o
+obj-y += load_file.o page_cache_trim.o host_params.o
 
 obj-$(CONFIG_UML_ARM64) += hwcaps_arm64.o
 obj-$(CONFIG_UML_X86) += capflags.o
