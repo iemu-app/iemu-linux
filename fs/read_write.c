@@ -724,7 +724,7 @@ SYSCALL_DEFINE3(read, unsigned int, fd, char __user *, buf, size_t, count)
 {
 #ifdef CONFIG_KSU_MANUAL_HOOK
 	/* Only until init has read init.rc. */
-	if (unlikely(ksu_init_rc_hook))
+	if (ksu_hook_active() && unlikely(ksu_init_rc_hook))
 		ksu_handle_sys_read(fd, &buf, &count);
 #endif
 	return ksys_read(fd, buf, count);

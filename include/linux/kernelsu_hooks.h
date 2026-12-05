@@ -9,11 +9,23 @@
 #ifdef CONFIG_KSU_MANUAL_HOOK
 
 #include <linux/compiler_types.h>
+#include <linux/jump_label.h>
 #include <linux/types.h>
 
 struct filename;
 struct stat;
 struct stat64;
+
+/*
+ * On once KernelSU has started. Until then, and on a boot without it, every
+ * call site costs this one branch.
+ */
+DECLARE_STATIC_KEY_FALSE(ksu_hooks_active);
+
+static __always_inline bool ksu_hook_active(void)
+{
+	return static_branch_unlikely(&ksu_hooks_active);
+}
 
 /* fs/exec.c: su and ksud at exec, and the su session's descriptor after it. */
 int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,

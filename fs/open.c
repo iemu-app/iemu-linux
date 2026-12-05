@@ -474,7 +474,8 @@ static int do_faccessat(int dfd, const char __user *filename, int mode, int flag
 	const struct cred *old_cred = NULL;
 
 #ifdef CONFIG_KSU_MANUAL_HOOK
-	ksu_handle_faccessat(&dfd, &filename, &mode, &flags);
+	if (ksu_hook_active())
+		ksu_handle_faccessat(&dfd, &filename, &mode, &flags);
 #endif
 	if (mode & ~S_IRWXO)	/* where's F_OK, X_OK, W_OK, R_OK? */
 		return -EINVAL;

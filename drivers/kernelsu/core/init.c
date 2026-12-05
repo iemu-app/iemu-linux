@@ -38,6 +38,10 @@
 #include "infra/symbol_resolver.h"
 #include "preinit/preinit.h"
 #include "uapi/supercall.h"
+#include <linux/kernelsu_hooks.h>
+#ifdef CONFIG_UML
+#include <asm/host_params.h>
+#endif
 
 #ifdef CONFIG_ARM64
 #include "compat/apatch_conflict.h"
@@ -168,9 +172,38 @@ char ksu_block_modules[256];
 module_param_string(block_modules, ksu_block_modules, sizeof(ksu_block_modules), 0);
 MODULE_PARM_DESC(block_modules, "Comma-separated preset module names to acknowledge without loading");
 
+DEFINE_STATIC_KEY_FALSE(ksu_hooks_active);
+bool ksu_host_safe_mode __ro_after_init;
+
+// On User-Mode Linux the host decides on every boot whether KernelSU runs,
+// through a host-private boot parameter the guest never sees: hostpriv.ksu=1
+// starts it, hostpriv.ksu=safe starts it in safe mode (no modules), and
+// anything else leaves the driver inert: it logs nothing and every hook is
+// one untaken branch.
+static bool __init ksu_host_allows(void)
+{
+#ifdef CONFIG_UML
+    const char *mode = um_host_param("ksu");
+
+    if (!mode)
+        return false;
+    if (!strcmp(mode, "safe")) {
+        ksu_host_safe_mode = true;
+        ksu_no_custom_rc = true;
+        return true;
+    }
+    return !strcmp(mode, "1");
+#else
+    return true;
+#endif
+}
+
 int __init kernelsu_init(void)
 {
     int ret;
+
+    if (!ksu_host_allows())
+        return 0;
 
     // clang-format off
     
@@ -310,6 +343,9 @@ int __init kernelsu_init(void)
     kobject_del(&THIS_MODULE->mkobj.kobj);
 #endif
 #endif
+    if (ksu_host_safe_mode)
+        pr_info("safe mode requested by the host\n");
+    static_branch_enable(&ksu_hooks_active);
     return 0;
 }
 
