@@ -13,6 +13,7 @@
 #include <linux/compat.h>
 #endif
 #include <linux/fs.h>
+#include <linux/kernelsu_hooks.h>
 #include <linux/types.h>
 #include <linux/ptrace.h>
 #include <linux/namei.h>

@@ -12,6 +12,7 @@
 #include <linux/types.h>
 #include <linux/uaccess.h>
 #include <linux/uidgid.h>
+#include <linux/kernelsu_hooks.h>
 #include <linux/namei.h>
 
 #include "policy/app_profile.h"

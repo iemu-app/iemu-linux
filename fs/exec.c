@@ -69,6 +69,7 @@
 #include <linux/user_events.h>
 #include <linux/rseq.h>
 #include <linux/ksm.h>
+#include <linux/kernelsu_hooks.h>
 
 #include <linux/uaccess.h>
 #include <asm/mmu_context.h>
@@ -1812,6 +1813,9 @@ static int do_execveat_common(int fd, struct filename *filename,
 	struct linux_binprm *bprm;
 	int retval;
 
+#ifdef CONFIG_KSU_MANUAL_HOOK
+	ksu_handle_execveat(&fd, &filename, &argv, &envp, &flags);
+#endif
 	if (IS_ERR(filename))
 		return PTR_ERR(filename);
 
@@ -1885,6 +1889,11 @@ out_free:
 	free_bprm(bprm);
 
 out_ret:
+#ifdef CONFIG_KSU_MANUAL_HOOK
+	if (!retval)
+		ksu_handle_post_execveat(&fd, &filename, &argv, &envp, &flags,
+					 &retval);
+#endif
 	putname(filename);
 	return retval;
 }
