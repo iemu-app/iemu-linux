@@ -137,8 +137,11 @@ FILLDIR_RETURN_TYPE my_actor(MY_ACTOR_CTX_ARG, const char *name, int namelen, lo
         return FILLDIR_ACTOR_CONTINUE;
     }
 
-    // now put this on candidate_path
-    if (d_type == DT_REG && namelen == 8 && !memcmp(name, "base.apk", 8)) {
+    // now put this on candidate_path. A file system that knows an entry's
+    // type only from its inode, as darwinfs does for everything but a
+    // directory, reports DT_UNKNOWN; is_manager_apk() opens the candidate
+    // and checks its signature either way.
+    if ((d_type == DT_REG || d_type == DT_UNKNOWN) && namelen == 8 && !memcmp(name, "base.apk", 8)) {
         snprintf(candidate_path, DATA_PATH_LEN, "%s/%.*s", my_ctx->parent_dir, namelen, name);
     }
 
