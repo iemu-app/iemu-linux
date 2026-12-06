@@ -346,7 +346,8 @@ static struct file_operations fops_proxy;
 static ssize_t ksu_rc_pos = 0;
 const size_t ksu_rc_len = sizeof(KERNEL_SU_RC) - 1;
 
-// Prefer /metadata/vold, else /metadata/watchdog, else /metadata.
+// Prefer /metadata/vold (interface version 6 only), else /metadata/watchdog,
+// else /metadata.
 #define MODULE_RC_PATH_VOLD "/metadata/vold/ksu/modules.rc"
 #define MODULE_RC_PATH_WATCHDOG "/metadata/watchdog/ksu/modules.rc"
 #define MODULE_RC_PATH_DEFAULT "/metadata/ksu/modules.rc"
@@ -356,10 +357,14 @@ static ssize_t module_rc_pos;
 
 static struct file *open_module_rc(const char **chosen_path)
 {
-    struct file *f = filp_open(MODULE_RC_PATH_VOLD, O_RDONLY, 0);
-    if (!IS_ERR(f)) {
-        *chosen_path = MODULE_RC_PATH_VOLD;
-        return f;
+    struct file *f;
+
+    if (CONFIG_KSU_UAPI_VERSION >= 6) {
+        f = filp_open(MODULE_RC_PATH_VOLD, O_RDONLY, 0);
+        if (!IS_ERR(f)) {
+            *chosen_path = MODULE_RC_PATH_VOLD;
+            return f;
+        }
     }
     f = filp_open(MODULE_RC_PATH_WATCHDOG, O_RDONLY, 0);
     if (!IS_ERR(f)) {

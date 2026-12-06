@@ -70,6 +70,19 @@ config KSU_X86_PATCH_SYSCALL_DISPATCHER
 	  Dynamically patch x64's hardened syscall dispatcher to support syscall hooks. This is a
 	  replacement for a kernel source code patch, and is useful for x86_64 LKM mode.
 
+config KSU_UAPI_VERSION
+	int "Userspace interface version the driver reports"
+	depends on KSU
+	range 5 6
+	default 6
+	help
+	  The interface version that KSU_IOCTL_GET_INFO reports, which ksud and
+	  the manager require to equal their own. 6 is ReSukiSU's. 5 is the
+	  official KernelSU userspace's, which version 6 extends only by the
+	  symbol lookup command, the preinit flag and the modules' init.rc
+	  under /metadata/vold/ksu; with 5 the driver reports no preinit and
+	  reads that init.rc where this userspace writes it.
+
 config KSU_MULTI_MANAGER_SUPPORT
 	bool "Multi KernelSU manager support"
 	depends on KSU && !KSU_DISABLE_MANAGER

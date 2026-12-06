@@ -86,11 +86,11 @@ static int do_get_info(void __user *arg)
         cmd.flags |= KSU_GET_INFO_FLAG_LATE_LOAD;
     }
     // preinit can not execute in late_load mode
-    else if (ksu_preinit_enabled_param()) {
+    else if (CONFIG_KSU_UAPI_VERSION >= 6 && ksu_preinit_enabled_param()) {
         cmd.flags |= KSU_GET_INFO_FLAG_PREINIT;
     }
     cmd.features = KSU_FEATURE_MAX;
-    cmd.uapi_version = KERNEL_SU_UAPI_VERSION;
+    cmd.uapi_version = CONFIG_KSU_UAPI_VERSION;
 
 #ifdef CONFIG_KSU_TOOLKIT_SUPPORT
     if (ksuver_override)
