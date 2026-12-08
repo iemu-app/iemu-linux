@@ -234,6 +234,7 @@ static const struct drm_encoder_helper_funcs virtio_gpu_enc_helper_funcs = {
 static const struct drm_connector_helper_funcs virtio_gpu_conn_helper_funcs = {
 	.get_modes    = virtio_gpu_conn_get_modes,
 	.mode_valid   = virtio_gpu_conn_mode_valid,
+	.atomic_check = virtio_gpu_color_connector_check,
 };
 
 static enum drm_connector_status virtio_gpu_conn_detect(
@@ -295,6 +296,7 @@ static int vgdev_output_init(struct virtio_gpu_device *vgdev, int index)
 	drm_connector_helper_add(connector, &virtio_gpu_conn_helper_funcs);
 	if (vgdev->has_edid)
 		drm_connector_attach_edid_property(connector);
+	virtio_gpu_color_connector_init(vgdev, connector);
 
 	drm_simple_encoder_init(dev, encoder, DRM_MODE_ENCODER_VIRTUAL);
 	drm_encoder_helper_add(encoder, &virtio_gpu_enc_helper_funcs);
@@ -315,7 +317,9 @@ virtio_gpu_user_framebuffer_create(struct drm_device *dev,
 	struct virtio_gpu_framebuffer *virtio_gpu_fb;
 	int ret;
 
-	if (!virtio_gpu_is_scanout_format(mode_cmd->pixel_format))
+	if (!virtio_gpu_is_scanout_format(mode_cmd->pixel_format) &&
+	    !virtio_gpu_color_is_scanout_format(dev->dev_private,
+						mode_cmd->pixel_format))
 		return ERR_PTR(-ENOENT);
 
 	/* lookup object associated with res handle */
@@ -358,11 +362,15 @@ static const struct drm_mode_config_funcs virtio_gpu_mode_funcs = {
  * No scanout needs the wait: the host copies the frame when the driver
  * flushes the resource, so nothing scans out the old framebuffer once the
  * planes are programmed.
+ *
+ * The colour description goes first, so that it precedes the commit's scanout
+ * update and flush on the control queue.
  */
 static void virtio_gpu_commit_tail(struct drm_atomic_state *state)
 {
 	struct drm_device *dev = state->dev;
 
+	virtio_gpu_color_commit(dev->dev_private, state);
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 	drm_atomic_helper_commit_modeset_enables(dev, state);

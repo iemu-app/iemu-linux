@@ -191,6 +191,10 @@ static unsigned int features[] = {
 	VIRTIO_GPU_F_RESOURCE_BLOB,
 	VIRTIO_GPU_F_CONTEXT_INIT,
 	VIRTIO_GPU_F_UML_MEMORY_REPORT,
+#ifdef CONFIG_DRM_VIRTIO_GPU_UML_COLOR
+	VIRTIO_GPU_F_UML_COLOR,
+	VIRTIO_GPU_F_UML_SCANOUT_10BIT,
+#endif
 };
 static struct virtio_driver virtio_gpu_driver = {
 	.feature_table = features,

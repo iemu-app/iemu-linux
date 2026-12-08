@@ -1125,6 +1125,25 @@ int virtio_gpu_cmd_uml_get_memory(struct virtio_gpu_device *vgdev, u32 flags,
 	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
 }
 
+/*
+ * Queues the description of the frames a scanout shows from the next flush on.
+ * The reply tells the driver when the host refused it.
+ */
+int virtio_gpu_cmd_uml_set_scanout_description(struct virtio_gpu_device *vgdev,
+	struct virtio_gpu_output *output,
+	const struct virtio_gpu_uml_set_scanout_description *description)
+{
+	struct virtio_gpu_uml_set_scanout_description *cmd_p;
+	struct virtio_gpu_vbuffer *vbuf;
+
+	cmd_p = virtio_gpu_alloc_cmd_cb(vgdev, &vbuf, sizeof(*cmd_p),
+					virtio_gpu_color_description_reply);
+	memcpy(cmd_p, description, sizeof(*cmd_p));
+	vbuf->resp_cb_data = output;
+	/* A refused queue frees the buffer and never calls the callback. */
+	return virtio_gpu_queue_ctrl_buffer(vgdev, vbuf);
+}
+
 int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
 			      int idx, int version,
 			      struct virtio_gpu_drv_cap_cache **cache_p)

@@ -24,6 +24,22 @@ config DRM_VIRTIO_GPU_KMS
 
 	   If unsure, say Y.
 
+config DRM_VIRTIO_GPU_UML_COLOR
+	bool "Describe each committed frame's colour to a Darwin UML host"
+	depends on DRM_VIRTIO_GPU_KMS
+	help
+	   A Darwin UML host can offer an EDID with wide-colour or HDR blocks,
+	   and can take the colour of what the guest scans out. Say Y to
+	   negotiate that extension (VIRTIO_GPU_F_UML_COLOR and
+	   VIRTIO_GPU_F_UML_SCANOUT_10BIT). When the host offers it, each
+	   connector gets the Colorspace and HDR_OUTPUT_METADATA properties,
+	   every atomic commit that changes their values sends the host a
+	   description of the frames that follow, and the primary plane also
+	   lists XBGR2101010 and ABGR2101010 if the host takes 10-bit scanout.
+	   A host that does not offer the extension is unaffected.
+
+	   If unsure, say N.
+
 config DRM_VIRTIO_GPU_STANDARD_FORMATS
 	bool "Offer every 32-bit RGB byte order on the primary plane"
 	depends on DRM_VIRTIO_GPU_KMS && !CPU_BIG_ENDIAN

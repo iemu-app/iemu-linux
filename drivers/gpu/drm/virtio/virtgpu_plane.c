@@ -54,6 +54,9 @@ uint32_t virtio_gpu_translate_format(uint32_t drm_fourcc)
 {
 	uint32_t format;
 
+	if (virtio_gpu_color_translate_format(drm_fourcc, &format))
+		return format;
+
 	switch (drm_fourcc) {
 	case DRM_FORMAT_XRGB8888:
 		format = VIRTIO_GPU_FORMAT_B8G8R8X8_UNORM;
@@ -616,6 +619,8 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
 	struct drm_device *dev = vgdev->ddev;
 	const struct drm_plane_helper_funcs *funcs;
 	struct drm_plane *plane;
+	uint32_t wide_formats[ARRAY_SIZE(virtio_gpu_formats) +
+			      VIRTIO_GPU_COLOR_PLANE_FORMATS];
 	const uint32_t *formats;
 	int nformats;
 
@@ -627,6 +632,13 @@ struct drm_plane *virtio_gpu_plane_init(struct virtio_gpu_device *vgdev,
 		formats = virtio_gpu_formats;
 		nformats = ARRAY_SIZE(virtio_gpu_formats);
 		funcs = &virtio_gpu_primary_helper_funcs;
+		if (vgdev->has_uml_scanout_10bit) {
+			memcpy(wide_formats, formats, sizeof(virtio_gpu_formats));
+			nformats = virtio_gpu_color_add_plane_formats(vgdev,
+								      wide_formats,
+								      nformats);
+			formats = wide_formats;
+		}
 	}
 
 	plane = drmm_universal_plane_alloc(dev, struct drm_plane, dev,

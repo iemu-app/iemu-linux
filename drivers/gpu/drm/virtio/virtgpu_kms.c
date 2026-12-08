@@ -210,6 +210,22 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	if (virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_MEMORY_REPORT))
 		vgdev->has_uml_memory_report = true;
 
+	/*
+	 * The bits are in the feature table only when the option is on, and
+	 * asking the core about one that is not in it is a bug.
+	 */
+	if (IS_ENABLED(CONFIG_DRM_VIRTIO_GPU_UML_COLOR) &&
+	    virtio_has_feature(vgdev->vdev, VIRTIO_GPU_F_UML_COLOR)) {
+		vgdev->has_uml_color = true;
+		if (virtio_has_feature(vgdev->vdev,
+				       VIRTIO_GPU_F_UML_SCANOUT_10BIT))
+			vgdev->has_uml_scanout_10bit = true;
+	} else if (IS_ENABLED(CONFIG_DRM_VIRTIO_GPU_UML_COLOR) &&
+		   virtio_has_feature(vgdev->vdev,
+				      VIRTIO_GPU_F_UML_SCANOUT_10BIT)) {
+		DRM_WARN("10-bit scanout offered without the colour description\n");
+	}
+
 	DRM_INFO("features: %cvirgl %cedid %cresource_blob %chost_visible",
 		 vgdev->has_virgl_3d    ? '+' : '-',
 		 vgdev->has_edid        ? '+' : '-',
@@ -219,6 +235,10 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 	DRM_INFO("features: %ccontext_init %cmemory_report\n",
 		 vgdev->has_context_init ? '+' : '-',
 		 vgdev->has_uml_memory_report ? '+' : '-');
+	if (IS_ENABLED(CONFIG_DRM_VIRTIO_GPU_UML_COLOR))
+		DRM_INFO("features: %ccolor %cscanout_10bit\n",
+			 vgdev->has_uml_color ? '+' : '-',
+			 vgdev->has_uml_scanout_10bit ? '+' : '-');
 
 	ret = virtio_find_vqs(vgdev->vdev, 2, vqs, vqs_info, NULL);
 	if (ret) {
@@ -243,6 +263,8 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 		DRM_INFO("KMS disabled\n");
 		vgdev->num_scanouts = 0;
 		vgdev->has_edid = false;
+		vgdev->has_uml_color = false;
+		vgdev->has_uml_scanout_10bit = false;
 		dev->driver_features &= ~(DRIVER_MODESET | DRIVER_ATOMIC);
 	} else {
 		DRM_INFO("number of scanouts: %d\n", num_scanouts);
@@ -257,6 +279,7 @@ int virtio_gpu_init(struct virtio_device *vdev, struct drm_device *dev)
 		DRM_ERROR("modeset init failed\n");
 		goto err_scanouts;
 	}
+	virtio_gpu_color_init(vgdev);
 
 	virtio_device_ready(vgdev->vdev);
 
@@ -302,6 +325,7 @@ void virtio_gpu_deinit(struct drm_device *dev)
 {
 	struct virtio_gpu_device *vgdev = dev->dev_private;
 
+	virtio_gpu_color_fini(vgdev);
 	virtio_gpu_host_blob_unregister(vgdev);
 	virtio_gpu_memory_report_flush(vgdev);
 	flush_work(&vgdev->obj_free_work);

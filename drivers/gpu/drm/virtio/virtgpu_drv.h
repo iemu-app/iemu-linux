@@ -27,6 +27,7 @@
 #define VIRTIO_DRV_H
 
 #include <linux/dma-direction.h>
+#include <linux/notifier.h>
 #include <linux/virtio.h>
 #include <linux/virtio_ids.h>
 #include <linux/virtio_config.h>
@@ -253,6 +254,19 @@ struct virtio_gpu_output {
 	int cur_x;
 	int cur_y;
 	bool needs_modeset;
+
+	/*
+	 * The colour description of the last commit that had this scanout's
+	 * connector, the one the host holds, and the
+	 * virtio_gpu_device.color_pm it was sent in. All are guarded by
+	 * virtio_gpu_device.color_lock, except that the reply to a description
+	 * the host refused clears color_sent_valid. The description is recorded
+	 * before it is queued, so that the reply cannot come first.
+	 */
+	struct virtio_gpu_uml_set_scanout_description color_wanted;
+	struct virtio_gpu_uml_set_scanout_description color_sent;
+	int color_sent_pm;
+	bool color_sent_valid;
 };
 #define drm_crtc_to_virtio_gpu_output(x) \
 	container_of(x, struct virtio_gpu_output, crtc)
@@ -372,11 +386,24 @@ struct virtio_gpu_device {
 	bool has_host_visible;
 	bool has_context_init;
 	bool has_uml_memory_report;
+	bool has_uml_color;
+	bool has_uml_scanout_10bit;
 	struct virtio_shm_region host_visible_region;
 	struct drm_mm host_visible_mm;
 
 	struct work_struct config_changed_work;
 	struct virtio_gpu_memory_report memory_report;
+
+	/*
+	 * The suspend and the resumes as one word, which a commit reads whole:
+	 * VIRTIO_GPU_COLOR_PM_SUSPENDED is set from the start of a suspend
+	 * until its notifier has run after the resume, and the bits above it
+	 * count the resumes. Every commit sends a description while it is set,
+	 * and the first one after it sends one again.
+	 */
+	struct mutex color_lock;
+	struct notifier_block color_pm_nb;
+	atomic_t color_pm;
 
 	struct work_struct obj_free_work;
 	spinlock_t obj_free_lock;
@@ -492,6 +519,9 @@ int virtio_gpu_cmd_get_display_info(struct virtio_gpu_device *vgdev);
 int virtio_gpu_cmd_get_capset_info(struct virtio_gpu_device *vgdev, int idx);
 int virtio_gpu_cmd_uml_get_memory(struct virtio_gpu_device *vgdev, u32 flags,
 				  u32 min_idle_ms, u64 min_bytes);
+int virtio_gpu_cmd_uml_set_scanout_description(struct virtio_gpu_device *vgdev,
+	struct virtio_gpu_output *output,
+	const struct virtio_gpu_uml_set_scanout_description *description);
 int virtio_gpu_cmd_get_capset(struct virtio_gpu_device *vgdev,
 			      int idx, int version,
 			      struct virtio_gpu_drv_cap_cache **cache_p);
@@ -642,6 +672,26 @@ void virtio_gpu_vram_unmap_dma_buf(struct device *dev,
 /* virtgpu_submit.c */
 int virtio_gpu_execbuffer_ioctl(struct drm_device *dev, void *data,
 				struct drm_file *file);
+
+/* virtgpu_color.c */
+#define VIRTIO_GPU_COLOR_PLANE_FORMATS 2
+#define VIRTIO_GPU_COLOR_PM_SUSPENDED 1
+void virtio_gpu_color_init(struct virtio_gpu_device *vgdev);
+void virtio_gpu_color_fini(struct virtio_gpu_device *vgdev);
+void virtio_gpu_color_connector_init(struct virtio_gpu_device *vgdev,
+				     struct drm_connector *connector);
+int virtio_gpu_color_connector_check(struct drm_connector *connector,
+				     struct drm_atomic_state *state);
+void virtio_gpu_color_commit(struct virtio_gpu_device *vgdev,
+			     struct drm_atomic_state *state);
+void virtio_gpu_color_description_reply(struct virtio_gpu_device *vgdev,
+					struct virtio_gpu_vbuffer *vbuf);
+bool virtio_gpu_color_is_scanout_format(struct virtio_gpu_device *vgdev,
+					uint32_t drm_fourcc);
+bool virtio_gpu_color_translate_format(uint32_t drm_fourcc, uint32_t *format);
+unsigned int virtio_gpu_color_add_plane_formats(struct virtio_gpu_device *vgdev,
+						uint32_t *formats,
+						unsigned int count);
 
 /* virtgpu_memory_report.c */
 void virtio_gpu_memory_report_init(struct virtio_gpu_device *vgdev);
