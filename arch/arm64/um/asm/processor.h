@@ -48,6 +48,19 @@ extern int uml_arm64_sme_get_current_vl(void);
 #define SME_GET_VL() uml_arm64_sme_get_current_vl()
 #endif
 
+#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+struct task_struct;
+void uml_arm64_pacga_rekey(struct task_struct *task);
+int uml_arm64_pac_reset_keys(struct task_struct *task, unsigned long keys);
+int uml_arm64_pac_set_enabled_keys(struct task_struct *task, unsigned long keys,
+				  unsigned long enabled);
+int uml_arm64_pac_get_enabled_keys(struct task_struct *task);
+#define PAC_RESET_KEYS(task, keys) uml_arm64_pac_reset_keys(task, keys)
+#define PAC_SET_ENABLED_KEYS(task, keys, enabled) \
+	uml_arm64_pac_set_enabled_keys(task, keys, enabled)
+#define PAC_GET_ENABLED_KEYS(task) uml_arm64_pac_get_enabled_keys(task)
+#endif
+
 #ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
 struct task_struct;
 extern long set_tagged_addr_ctrl(struct task_struct *task, unsigned long arg);

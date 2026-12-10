@@ -42,6 +42,9 @@ void flush_thread(void)
 	memset(current_pt_regs()->regs.compat_tls, 0,
 	       sizeof(current_pt_regs()->regs.compat_tls));
 	current_pt_regs()->regs.tpidrro = 0;
+#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+	uml_arm64_pacga_rekey(current);
+#endif
 #endif
 }
 

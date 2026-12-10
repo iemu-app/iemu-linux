@@ -88,6 +88,8 @@ struct uml_pt_regs {
 	 * never writes; zero for every other task.
 	 */
 	unsigned long tpidrro;
+	/* Generic PAuth key, inherited with the task register prefix. */
+	unsigned long pacga_key[2];
 	unsigned long fp[];
 };
 

@@ -41,6 +41,9 @@ _Static_assert(offsetof(struct uml_pt_regs, compat_tls) ==
 _Static_assert(offsetof(struct uml_pt_regs, tpidrro) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_TPIDRRO_OFFSET,
 	       "TPIDRURO ABI offset drift");
+_Static_assert(offsetof(struct uml_pt_regs, pacga_key) ==
+	      DARWIN_UML_ABI_GUEST_REGISTERS_PACGA_KEY_OFFSET,
+	       "generic PAuth key ABI offset drift");
 _Static_assert(offsetof(struct uml_pt_regs, fp) ==
 	      DARWIN_UML_ABI_GUEST_REGISTERS_SIZE,
 	       "uml_pt_regs ABI prefix size drift");
