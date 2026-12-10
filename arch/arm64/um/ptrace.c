@@ -3,14 +3,16 @@
 #include <linux/bits.h>
 #include <linux/compat.h>
 #include <linux/elf.h>
+#include <linux/log2.h>
+#include <linux/prctl.h>
 #include <linux/regset.h>
 #include <linux/sched.h>
 #include <linux/uaccess.h>
 #include <asm/ptrace.h>
 #include <asm/user.h>
+#include <uapi/asm/ptrace.h>
 #ifdef CONFIG_UML_ARM64_SME
 #include <asm/sigcontext.h>
-#include <uapi/asm/ptrace.h>
 #endif
 #include "sme.h"
 
@@ -19,6 +21,10 @@
 enum {
 	REGSET_TLS = REGSET_FP + 1,
 	REGSET_SYSTEM_CALL,
+#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+	REGSET_PAC_MASK,
+	REGSET_PAC_ENABLED_KEYS,
+#endif
 #ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
 	REGSET_TAGGED_ADDR_CTRL,
 #endif
@@ -247,6 +253,48 @@ static int tagged_addr_ctrl_set(struct task_struct *target,
 }
 #endif
 
+#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+extern unsigned long darwin_uml_guest_top_byte_ignore(void);
+
+static int pac_mask_get(struct task_struct *target,
+			const struct user_regset *regset, struct membuf to)
+{
+	const u64 high = GENMASK_ULL(63, 56);
+	const u64 low = GENMASK_ULL(54, ilog2(UML_DARWIN_GUEST_ADDRESS_LIMIT));
+	struct user_pac_mask masks = {
+		.data_mask = low,
+		.insn_mask = high | low,
+	};
+
+	/* Bit 55 selects the address range. Only data accesses can ignore
+	 * the top byte, which then contains a tag rather than PAC bits. */
+	if (!darwin_uml_guest_top_byte_ignore())
+		masks.data_mask |= high;
+	return membuf_write(&to, &masks, sizeof(masks));
+}
+
+static int pac_enabled_keys_get(struct task_struct *target,
+				const struct user_regset *regset,
+				struct membuf to)
+{
+	return membuf_store(&to, 0UL);
+}
+
+static int pac_enabled_keys_set(struct task_struct *target,
+				const struct user_regset *regset,
+				unsigned int pos, unsigned int count,
+				const void *kbuf, const void __user *ubuf)
+{
+	unsigned long enabled = 0;
+	int ret = user_regset_copyin(&pos, &count, &kbuf, &ubuf, &enabled,
+				    0, sizeof(enabled));
+
+	if (ret)
+		return ret;
+	return uml_arm64_pac_set_enabled_keys(target, 0, enabled);
+}
+#endif
+
 static const struct user_regset uml_arm64_regsets[] = {
 	[REGSET_GENERAL] = {
 		USER_REGSET_NOTE_TYPE(PRSTATUS),
@@ -280,6 +328,23 @@ static const struct user_regset uml_arm64_regsets[] = {
 		.regset_get = uml_arm64_system_call_get,
 		.set = uml_arm64_system_call_set,
 	},
+#ifndef CONFIG_UML_X86_64_USERSPACE_ONLY
+	[REGSET_PAC_MASK] = {
+		USER_REGSET_NOTE_TYPE(ARM_PAC_MASK),
+		.n = sizeof(struct user_pac_mask) / sizeof(u64),
+		.size = sizeof(u64),
+		.align = sizeof(u64),
+		.regset_get = pac_mask_get,
+	},
+	[REGSET_PAC_ENABLED_KEYS] = {
+		USER_REGSET_NOTE_TYPE(ARM_PAC_ENABLED_KEYS),
+		.n = 1,
+		.size = sizeof(unsigned long),
+		.align = sizeof(unsigned long),
+		.regset_get = pac_enabled_keys_get,
+		.set = pac_enabled_keys_set,
+	},
+#endif
 #ifdef CONFIG_UML_ARM64_TAGGED_ADDR_ABI
 	[REGSET_TAGGED_ADDR_CTRL] = {
 		USER_REGSET_NOTE_TYPE(ARM_TAGGED_ADDR_CTRL),
