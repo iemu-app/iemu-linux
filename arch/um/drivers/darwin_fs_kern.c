@@ -3,7 +3,8 @@
  * darwinfs: a filesystem whose files are the files of a directory the Darwin
  * host shares, as WSL1 keeps a Linux file in a Windows one.
  *
- *	mount -t darwinfs TAG DIR [-o uid=,gid=,file_mode=,dir_mode=]
+ *	mount -t darwinfs TAG DIR [-o uid=,gid=,file_mode=,dir_mode=,
+ *				       escape_names,coherent,actimeo=MS]
  *
  * The host keeps each file's guest type, mode, owner and device number, and
  * the guest's extended attributes (SELinux labels and POSIX ACLs among
@@ -34,9 +35,20 @@
  * with the guest's own changes since.  A change of the guest's makes the
  * host's times, size and blocks differ from the inode's, since the host keeps
  * its own clock and allocation, so the next getattr after it asks the host
- * again.  The guest asks nothing else of a share only it changes; on a share
- * the host also changes (revalidate=MS), names and attributes older than MS
- * are asked again, and opening a file always asks.
+ * again.  The guest asks nothing else of a share only it changes.
+ *
+ * A share the host's own applications also change is mounted coherent, with
+ * NFS's close-to-open consistency.  Names and attributes are trusted for
+ * actimeo milliseconds (1000; 0 trusts none), after which a lookup, getattr,
+ * read, mmap, SEEK_END and readdir ask again; opening a file always asks, and
+ * a name that now names another host file, or none, makes the VFS look it up
+ * again (-EOPENSTALE).  A host file has changed when its identity, size,
+ * modification or change time has: the guest's mapped writes are written
+ * back first, the guest's pages past an end the host cut excepted, and then
+ * the cached pages go, or stay marked stale while some cannot.  Closing a
+ * file writes its mapped pages back.  The host also says which paths it
+ * changed (darwin_uml_hfs_events), which expires them at once.  Locks are the
+ * guest's own.
  */
 
 #include <linux/dcache.h>
@@ -46,6 +58,7 @@
 #include <linux/fs_context.h>
 #include <linux/fs_parser.h>
 #include <linux/init.h>
+#include <linux/interrupt.h>
 #include <linux/kdev_t.h>
 #include <linux/module.h>
 #include <linux/mm.h>
@@ -58,10 +71,12 @@
 #include <linux/slab.h>
 #include <linux/statfs.h>
 #include <linux/uio.h>
+#include <linux/workqueue.h>
 #include <linux/writeback.h>
 #include <linux/xattr.h>
 #include <asm/host_call.h>
 #include <darwin_files.h>
+#include <irq_kern.h>
 #include <os.h>
 
 #define DARWINFS_MAGIC 0x64617277 /* "darw" */
@@ -76,11 +91,21 @@
 /* A lookup fetches a file's SELinux label as large as this with its
  * attributes. */
 #define DARWINFS_LABEL_GUESS 256
+/* How long a coherent mount trusts names and attributes by default, in ms. */
+#define DARWINFS_ACTIMEO 1000
+/* The bytes the host's events are moved in: one holds the longest path. */
+#define DARWINFS_EVENT_BUFFER (2 * PAGE_SIZE)
+/* A dentry's d_fsdata that no stamp (darwinfs_stamp()) equals. */
+#define DARWINFS_EXPIRED ULONG_MAX
 
 static_assert(sizeof(struct darwin_uml_hfs_attributes) == 96);
 static_assert(sizeof(struct darwin_uml_hfs_change) == 48);
 static_assert(sizeof(struct darwin_uml_hfs_volume) == 56);
 static_assert(sizeof(struct darwin_uml_hfs_dirent) == 24);
+static_assert(sizeof(struct darwin_uml_hfs_event) == 16);
+static_assert(DARWINFS_EVENT_BUFFER >= DARWIN_UML_HFS_PATH_MAX +
+	      sizeof(struct darwin_uml_hfs_event));
+static_assert(BITS_PER_LONG == 64);
 
 struct darwinfs_mount {
 	int share;
@@ -88,15 +113,32 @@ struct darwinfs_mount {
 	kgid_t gid;
 	umode_t file_mode;
 	umode_t dir_mode;
-	/* How long a name and an inode's attributes are trusted, in jiffies,
-	 * on a share the host also changes (revalidate=MS); 0 trusts them
-	 * until the guest itself changes them. */
-	unsigned long revalidate;
 	/* Names that are not UTF-8, which APFS refuses, are kept under escaped
 	 * host names (escape_names), for a share only the guest changes; a
 	 * share the host's own applications also use shows the same names on
 	 * both sides and refuses them. */
 	bool escape_names;
+	/* The host's own applications change the share too (coherent): names
+	 * and attributes are trusted for actimeo jiffies, none when it is 0. */
+	bool coherent;
+	bool actimeo_set;
+	unsigned int actimeo_ms;
+	unsigned long actimeo;
+	/* An event of the whole share bumps it, which expires every name and
+	 * attribute the guest took before (darwinfs_stamp()). */
+	atomic_t epoch;
+	/* In darwinfs_coherent_mounts while the host's events reach sb. */
+	struct list_head coherent_node;
+	struct super_block *sb;
+};
+
+/* A host file's version, which its pages on a coherent mount belong to. */
+struct darwinfs_version {
+	s64 mtime_sec;
+	s64 ctime_sec;
+	u64 size;
+	u32 mtime_nsec;
+	u32 ctime_nsec;
 };
 
 struct darwinfs_write;
@@ -107,18 +149,23 @@ struct darwinfs_inode {
 	struct mutex lock;
 	int file;
 	struct timespec64 btime;
-	/* The host file's modification time and size that the cached pages
-	 * belong to, on a share the host also changes. */
-	struct timespec64 data_mtime;
-	loff_t data_size;
 	/* The guest's changes to the host's file under way; those begun, and
 	 * as many as had begun when the host's attributes were last taken, at
-	 * checked_at (darwinfs_check_end()).  changes and checked are under
-	 * i_lock. */
+	 * checked_at in the share's epoch (darwinfs_check_end()).  An event of
+	 * the host's counts as a change that has ended.  changes, checked and
+	 * epoch are under i_lock. */
 	atomic_t changing;
 	unsigned int changes;
 	unsigned int checked;
+	unsigned int epoch;
 	unsigned long checked_at;
+	/* On a coherent mount, the version of the host's file as last seen,
+	 * and the one the cached pages hold; under i_lock. */
+	struct darwinfs_version seen;
+	struct darwinfs_version cached;
+	/* A directory's: an event of the host's in it bumps it, which expires
+	 * every name in it the guest holds (darwinfs_stamp()). */
+	unsigned int names;
 	/* The write() under way (darwinfs_write_iter()), under i_rwsem. */
 	struct darwinfs_write *write;
 	/* DARWINFS_FILEATTR once read, under i_lock. */
@@ -136,6 +183,8 @@ struct darwinfs_inode {
 struct darwinfs_directory {
 	int handle;
 	bool read;
+	/* When the host took the snapshot. */
+	unsigned long taken_at;
 };
 
 /* A read or write of up to DARWINFS_IO_FOLIOS folios from `position`: the
@@ -367,6 +416,15 @@ static int host_allocate(int file, unsigned int mode, u64 offset, u64 length)
 	return darwinfs_call(&call);
 }
 
+static int host_fgetattr(int file, struct darwin_uml_hfs_attributes *a)
+{
+	struct os_darwinfs_call call = {
+		.op = OS_DARWINFS_FGETATTR, .handle = file, .record = a,
+	};
+
+	return darwinfs_call(&call);
+}
+
 /* Reads or writes `count` bytes at `buffer` and returns the bytes moved and,
  * in `error`, what stopped them short (0 at the end of the file). */
 static long host_transfer(enum os_darwinfs_op op, int file, void *buffer,
@@ -499,10 +557,25 @@ static void darwinfs_change_ended(struct inode *inode)
 	atomic_dec(&DARWINFS_I(inode)->changing);
 }
 
+/* The host changed the file, or for a directory its names: what the guest
+ * holds of them is asked for again, and attributes the host reported before
+ * this are not taken. */
+static void darwinfs_host_changed(struct inode *inode, bool names)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+
+	spin_lock(&inode->i_lock);
+	info->changes++;
+	if (names)
+		info->names++;
+	spin_unlock(&inode->i_lock);
+}
+
 /* What darwinfs_check_end() needs to know that the host's attributes are not
- * older than a change of the guest's. */
+ * older than a change of the guest's or an event of the host's. */
 struct darwinfs_check {
 	unsigned int changes;
+	unsigned int epoch;
 	bool quiet;
 };
 
@@ -511,27 +584,73 @@ static void darwinfs_check_begin(struct inode *inode,
 {
 	struct darwinfs_inode *info = DARWINFS_I(inode);
 
+	check->epoch = atomic_read(&DARWINFS_M(inode->i_sb)->epoch);
 	spin_lock(&inode->i_lock);
 	check->changes = info->changes;
 	check->quiet = !atomic_read(&info->changing);
 	spin_unlock(&inode->i_lock);
 }
 
-/* Whether the attributes need asking for again before getattr reports them:
- * a change of the guest's has ended since they were taken, or, on a share
- * the host also changes, they are older than the share's interval.  While a
+/* Whether the attributes need asking for again before they are reported: a
+ * change of the guest's or an event of the host's has ended since they were
+ * taken, or, on a coherent mount, they are older than actimeo.  While a
  * change is under way the inode's own attributes are the answer. */
 static bool darwinfs_attributes_stale(struct inode *inode)
 {
 	struct darwinfs_inode *info = DARWINFS_I(inode);
-	unsigned long interval = DARWINFS_M(inode->i_sb)->revalidate;
+	struct darwinfs_mount *m = DARWINFS_M(inode->i_sb);
 
 	if (atomic_read(&info->changing))
 		return false;
 	if (READ_ONCE(info->changes) != READ_ONCE(info->checked))
 		return true;
-	return interval &&
-	       time_after(jiffies, READ_ONCE(info->checked_at) + interval);
+	if (!m->coherent)
+		return false;
+	if (READ_ONCE(info->epoch) != (unsigned int)atomic_read(&m->epoch))
+		return true;
+	return !m->actimeo ||
+	       !time_before(jiffies, READ_ONCE(info->checked_at) + m->actimeo);
+}
+
+/* What a name in `dir` is checked against, besides its age: the share's
+ * epoch and the directory's names (struct darwinfs_inode). */
+static unsigned long darwinfs_stamp(struct inode *dir)
+{
+	unsigned int epoch = atomic_read(&DARWINFS_M(dir->i_sb)->epoch);
+
+	return (unsigned long)(epoch & INT_MAX) << 32 |
+	       READ_ONCE(DARWINFS_I(dir)->names);
+}
+
+/* The name was checked with the host at `stamp`, now. */
+static void darwinfs_name_checked(struct dentry *dentry, unsigned long stamp)
+{
+	WRITE_ONCE(dentry->d_time, jiffies);
+	WRITE_ONCE(dentry->d_fsdata, (void *)stamp);
+}
+
+/* The name is asked about again before it is used. */
+static void darwinfs_expire(struct dentry *dentry)
+{
+	WRITE_ONCE(dentry->d_fsdata, (void *)DARWINFS_EXPIRED);
+}
+
+static void darwinfs_version_of(struct darwinfs_version *version,
+				const struct darwin_uml_hfs_attributes *a)
+{
+	version->mtime_sec = a->mtime_sec;
+	version->mtime_nsec = a->mtime_nsec;
+	version->ctime_sec = a->ctime_sec;
+	version->ctime_nsec = a->ctime_nsec;
+	version->size = a->size;
+}
+
+static bool darwinfs_version_same(const struct darwinfs_version *a,
+				  const struct darwinfs_version *b)
+{
+	return a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
+	       a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec &&
+	       a->size == b->size;
 }
 
 static void darwinfs_update(struct inode *inode,
@@ -558,6 +677,7 @@ static void darwinfs_update(struct inode *inode,
 						       PAGECACHE_TAG_DIRTY))
 		i_size_write(inode, a->size);
 	inode->i_blocks = a->blocks;
+	darwinfs_version_of(&DARWINFS_I(inode)->seen, a);
 }
 
 static umode_t darwinfs_file_type(const struct darwin_uml_hfs_attributes *a)
@@ -587,9 +707,7 @@ static int darwinfs_set(struct inode *inode, void *data)
 	inode->i_mode = type;
 	DARWINFS_I(inode)->btime.tv_sec = a->btime_sec;
 	DARWINFS_I(inode)->btime.tv_nsec = a->btime_nsec;
-	DARWINFS_I(inode)->data_mtime.tv_sec = a->mtime_sec;
-	DARWINFS_I(inode)->data_mtime.tv_nsec = a->mtime_nsec;
-	DARWINFS_I(inode)->data_size = a->size;
+	darwinfs_version_of(&DARWINFS_I(inode)->cached, a);
 	switch (type) {
 	case S_IFDIR:
 		inode->i_op = &darwinfs_dir_iops;
@@ -631,6 +749,7 @@ static struct inode *darwinfs_iget(struct super_block *sb,
 
 		darwinfs_update(inode, a);
 		info->checked_at = jiffies;
+		info->epoch = atomic_read(&DARWINFS_M(sb)->epoch);
 		if (label && *label &&
 		    (label_length >= 0 || label_length == -ENODATA)) {
 			info->label = *label;
@@ -690,14 +809,44 @@ static void darwinfs_drop_label(struct inode *inode)
 	kfree(dropped);
 }
 
-/* The inode's host handle, opened through `dentry` (or an alias) once. */
+/* Takes the attributes `a` the host reported for the inode's file since
+ * `check` began, unless a change of the guest's or an event of the host's
+ * began meanwhile, or a change was under way then: the host's may be older
+ * than that change, and the inode holds its result. */
+static void darwinfs_check_end(struct inode *inode,
+			       const struct darwinfs_check *check,
+			       const struct darwin_uml_hfs_attributes *a)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+
+	spin_lock(&inode->i_lock);
+	if (check->quiet && !atomic_read(&info->changing) &&
+	    info->changes == check->changes) {
+		darwinfs_update(inode, a);
+		info->checked = check->changes;
+		info->checked_at = jiffies;
+		info->epoch = check->epoch;
+	}
+	spin_unlock(&inode->i_lock);
+}
+
+/*
+ * The inode's host handle, opened through `dentry` (or an alias) once.  On a
+ * coherent mount the file the handle opened must be the inode's, which the
+ * host may have replaced since the name was looked up: -ESTALE otherwise,
+ * and its attributes are taken.
+ */
 static int darwinfs_handle(struct inode *inode, struct dentry *dentry)
 {
 	struct darwinfs_inode *info = DARWINFS_I(inode);
+	struct darwinfs_mount *m = DARWINFS_M(inode->i_sb);
+	struct darwin_uml_hfs_attributes a;
+	struct darwinfs_check check;
 	struct dentry *alias = NULL;
 	char *buffer;
 	char *path;
 	int file;
+	int error;
 
 	file = READ_ONCE(info->file);
 	if (file >= 0)
@@ -719,8 +868,18 @@ static int darwinfs_handle(struct inode *inode, struct dentry *dentry)
 		file = PTR_ERR(path);
 		goto out;
 	}
-	file = host_open(DARWINFS_M(inode->i_sb)->share, path);
+	darwinfs_check_begin(inode, &check);
+	file = host_open(m->share, path);
 	darwinfs_put_path(buffer);
+	if (file >= 0 && m->coherent) {
+		error = host_fgetattr(file, &a);
+		if (error || !darwinfs_test(inode, &a)) {
+			host_close(file);
+			file = error ? error : -ESTALE;
+			goto out;
+		}
+		darwinfs_check_end(inode, &check, &a);
+	}
 	if (file >= 0)
 		WRITE_ONCE(info->file, file);
 out:
@@ -729,50 +888,9 @@ out:
 	return file;
 }
 
-/* On a share the host also changes, pages cached from a host file the host
- * has rewritten since are dropped. A write of the guest's own counts too,
- * which costs a read but never serves stale data. */
-static void darwinfs_check_data(struct inode *inode,
-				const struct darwin_uml_hfs_attributes *a)
-{
-	struct darwinfs_inode *info = DARWINFS_I(inode);
-
-	if (!DARWINFS_M(inode->i_sb)->revalidate || !S_ISREG(inode->i_mode))
-		return;
-	if (info->data_mtime.tv_sec == a->mtime_sec &&
-	    info->data_mtime.tv_nsec == a->mtime_nsec &&
-	    info->data_size == (loff_t)a->size)
-		return;
-	info->data_mtime.tv_sec = a->mtime_sec;
-	info->data_mtime.tv_nsec = a->mtime_nsec;
-	info->data_size = a->size;
-	invalidate_inode_pages2(inode->i_mapping);
-}
-
-/* Takes the attributes `a` the host reported for the inode's file since
- * `check` began, unless a change of the guest's began meanwhile or was under
- * way then: the host's may be older than that change, and the inode holds
- * its result. */
-static void darwinfs_check_end(struct inode *inode,
-			       const struct darwinfs_check *check,
-			       const struct darwin_uml_hfs_attributes *a)
-{
-	struct darwinfs_inode *info = DARWINFS_I(inode);
-	bool taken = false;
-
-	spin_lock(&inode->i_lock);
-	if (check->quiet && !atomic_read(&info->changing) &&
-	    info->changes == check->changes) {
-		darwinfs_update(inode, a);
-		info->checked = check->changes;
-		info->checked_at = jiffies;
-		taken = true;
-	}
-	spin_unlock(&inode->i_lock);
-	if (taken)
-		darwinfs_check_data(inode, a);
-}
-
+/* Asks the host for the attributes of the file `dentry` names: 1 when it is
+ * the inode's file, whose attributes the inode takes, 0 when it is another
+ * one, or the error. */
 static int darwinfs_refresh(struct dentry *dentry)
 {
 	struct darwin_uml_hfs_attributes a;
@@ -790,8 +908,108 @@ static int darwinfs_refresh(struct dentry *dentry)
 	darwinfs_put_path(buffer);
 	if (error)
 		return error;
+	if (!darwinfs_test(inode, &a))
+		return 0;
+	darwinfs_check_end(inode, &check, &a);
+	return 1;
+}
+
+/* The same through the inode's host handle, which keeps to its file whatever
+ * the host does to its name. */
+static int darwinfs_refresh_file(struct inode *inode, int handle)
+{
+	struct darwin_uml_hfs_attributes a;
+	struct darwinfs_check check;
+	int error;
+
+	darwinfs_check_begin(inode, &check);
+	error = host_fgetattr(handle, &a);
+	if (error)
+		return error;
 	if (darwinfs_test(inode, &a))
 		darwinfs_check_end(inode, &check, &a);
+	return 0;
+}
+
+/* Whether the cached pages hold the host's file as last seen. */
+static bool darwinfs_data_current(struct inode *inode)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+	bool same;
+
+	spin_lock(&inode->i_lock);
+	same = darwinfs_version_same(&info->seen, &info->cached);
+	spin_unlock(&inode->i_lock);
+	return same;
+}
+
+/*
+ * On a coherent mount, brings the cached pages to the host's file as last
+ * seen, in NFS's order: the guest's mapped writes reach the host first, and
+ * then the version after them is the one the pages hold, after the pages of
+ * the older one have gone.  A host that cut the file cuts the cache first,
+ * as a truncation does, so that no write of the guest's extends it again.  A
+ * page that cannot go, mapped and written again meanwhile, leaves the pages
+ * stale, and the next access tries again.
+ */
+static void darwinfs_sync_data(struct inode *inode)
+{
+	struct darwinfs_inode *info = DARWINFS_I(inode);
+	struct address_space *mapping = inode->i_mapping;
+	struct darwinfs_version seen;
+	int tries;
+
+	if (!S_ISREG(inode->i_mode) || darwinfs_data_current(inode))
+		return;
+	filemap_invalidate_lock(mapping);
+	for (tries = 0; tries < 2; tries++) {
+		bool same;
+		int handle;
+
+		spin_lock(&inode->i_lock);
+		seen = info->seen;
+		same = darwinfs_version_same(&seen, &info->cached);
+		spin_unlock(&inode->i_lock);
+		if (same)
+			break;
+		if (mapping_tagged(mapping, PAGECACHE_TAG_DIRTY)) {
+			if ((loff_t)seen.size < i_size_read(inode)) {
+				i_size_write(inode, seen.size);
+				truncate_pagecache(inode, seen.size);
+			}
+			filemap_write_and_wait(mapping);
+			handle = READ_ONCE(info->file);
+			if (handle >= 0)
+				darwinfs_refresh_file(inode, handle);
+			continue;
+		}
+		if (invalidate_inode_pages2(mapping))
+			break;
+		spin_lock(&inode->i_lock);
+		info->cached = seen;
+		spin_unlock(&inode->i_lock);
+		break;
+	}
+	filemap_invalidate_unlock(mapping);
+}
+
+/* On a coherent mount, an open file's attributes older than actimeo are
+ * asked for again through its handle, and its pages brought to them.  With
+ * `nowait` nothing waits: -EAGAIN when that would be needed. */
+static int darwinfs_revalidate_file(struct file *file, bool nowait)
+{
+	struct inode *inode = file_inode(file);
+	int handle;
+
+	if (!DARWINFS_M(inode->i_sb)->coherent)
+		return 0;
+	handle = READ_ONCE(DARWINFS_I(inode)->file);
+	if (nowait && ((handle >= 0 && darwinfs_attributes_stale(inode)) ||
+		       !darwinfs_data_current(inode)))
+		return -EAGAIN;
+	if (handle >= 0 && darwinfs_attributes_stale(inode))
+		darwinfs_refresh_file(inode, handle);
+	darwinfs_sync_data(inode);
 	return 0;
 }
 
@@ -1182,6 +1400,13 @@ static ssize_t darwinfs_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	handle = darwinfs_handle(inode, file->f_path.dentry);
 	if (handle < 0)
 		return handle;
+	/* An append goes at the end of the host's file as it now is. */
+	if (iocb->ki_flags & IOCB_APPEND) {
+		result = darwinfs_revalidate_file(file,
+				iocb->ki_flags & IOCB_NOWAIT);
+		if (result)
+			return result;
+	}
 	write = kzalloc(sizeof(*write), GFP_KERNEL);
 	if (!write)
 		return -ENOMEM;
@@ -1224,15 +1449,92 @@ out:
 	return result;
 }
 
+/* Whether an error of asking the host about a name says that the name now
+ * names no file, so that the VFS should look it up again. */
+static bool darwinfs_name_gone(int error)
+{
+	return error == -ENOENT || error == -ENOTDIR || error == -ELOOP ||
+	       error == -ESTALE;
+}
+
+/*
+ * Close-to-open on a coherent mount: the host's attributes as they now are,
+ * whatever their age, from the file the name now names.  When that is not
+ * the inode's file the VFS looks the name up again.  The handle of an inode
+ * that has one stays with its file; an inode without one gets one that
+ * darwinfs_handle() checks.
+ */
 static int darwinfs_open(struct inode *inode, struct file *file)
 {
-	int handle;
+	struct dentry *dentry = file->f_path.dentry;
+	int handle = READ_ONCE(DARWINFS_I(inode)->file);
+	int error;
 
-	/* Close-to-open consistency on a share the host also changes. */
-	if (DARWINFS_M(inode->i_sb)->revalidate && S_ISREG(inode->i_mode))
-		darwinfs_refresh(file->f_path.dentry);
-	handle = darwinfs_handle(inode, file->f_path.dentry);
-	return handle < 0 ? handle : 0;
+	if (!DARWINFS_M(inode->i_sb)->coherent || !S_ISREG(inode->i_mode)) {
+		handle = darwinfs_handle(inode, dentry);
+		return handle < 0 ? handle : 0;
+	}
+	if (handle >= 0 && d_unhashed(dentry)) {
+		darwinfs_refresh_file(inode, handle);
+	} else if (handle >= 0) {
+		error = darwinfs_refresh(dentry);
+		if (error == 0 || darwinfs_name_gone(error)) {
+			darwinfs_expire(dentry);
+			return -EOPENSTALE;
+		}
+		if (error < 0)
+			return error;
+	} else {
+		handle = darwinfs_handle(inode, dentry);
+		if (darwinfs_name_gone(handle)) {
+			darwinfs_expire(dentry);
+			return -EOPENSTALE;
+		}
+		if (handle < 0)
+			return handle;
+	}
+	darwinfs_sync_data(inode);
+	return 0;
+}
+
+/* On a coherent mount, closing a file the guest may have written through a
+ * mapping writes the mapped pages back before close() returns. */
+static int darwinfs_flush(struct file *file, fl_owner_t id)
+{
+	if (!DARWINFS_M(file_inode(file)->i_sb)->coherent ||
+	    !(file->f_mode & FMODE_WRITE))
+		return 0;
+	return filemap_write_and_wait(file->f_mapping);
+}
+
+static ssize_t darwinfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	int error = darwinfs_revalidate_file(iocb->ki_filp,
+					     iocb->ki_flags & IOCB_NOWAIT);
+
+	return error ? error : generic_file_read_iter(iocb, to);
+}
+
+static ssize_t darwinfs_splice_read(struct file *in, loff_t *position,
+				    struct pipe_inode_info *pipe, size_t length,
+				    unsigned int flags)
+{
+	darwinfs_revalidate_file(in, false);
+	return filemap_splice_read(in, position, pipe, length, flags);
+}
+
+static int darwinfs_mmap_prepare(struct vm_area_desc *desc)
+{
+	darwinfs_revalidate_file(desc->file, false);
+	return generic_file_mmap_prepare(desc);
+}
+
+/* A seek from the end, or to data or a hole, needs the host's size. */
+static loff_t darwinfs_llseek(struct file *file, loff_t offset, int whence)
+{
+	if (whence == SEEK_END || whence == SEEK_DATA || whence == SEEK_HOLE)
+		darwinfs_revalidate_file(file, false);
+	return generic_file_llseek(file, offset, whence);
 }
 
 static int darwinfs_fsync(struct file *file, loff_t start, loff_t end,
@@ -1287,13 +1589,14 @@ static long darwinfs_fallocate(struct file *file, int mode, loff_t offset,
 }
 
 static const struct file_operations darwinfs_file_fops = {
-	.llseek = generic_file_llseek,
-	.read_iter = generic_file_read_iter,
+	.llseek = darwinfs_llseek,
+	.read_iter = darwinfs_read_iter,
 	.write_iter = darwinfs_write_iter,
-	.splice_read = filemap_splice_read,
+	.splice_read = darwinfs_splice_read,
 	.splice_write = iter_file_splice_write,
-	.mmap_prepare = generic_file_mmap_prepare,
+	.mmap_prepare = darwinfs_mmap_prepare,
 	.open = darwinfs_open,
+	.flush = darwinfs_flush,
 	.fsync = darwinfs_fsync,
 	.fallocate = darwinfs_fallocate,
 };
@@ -1315,6 +1618,7 @@ static int darwinfs_dir_open(struct inode *inode, struct file *file)
 		return PTR_ERR(path);
 	}
 	directory->handle = host_opendir(DARWINFS_M(inode->i_sb)->share, path);
+	directory->taken_at = jiffies;
 	darwinfs_put_path(buffer);
 	if (directory->handle < 0) {
 		int error = directory->handle;
@@ -1337,28 +1641,49 @@ static int darwinfs_dir_release(struct inode *inode, struct file *file)
 	return 0;
 }
 
+/* A coherent mount's listing names `name` with inode number `ino`: a name
+ * the guest holds that names no file, or another, is asked about again. */
+static void darwinfs_listed(struct dentry *dir, const char *name,
+			    unsigned int length, u64 ino)
+{
+	struct qstr qstr = QSTR_INIT(name, length);
+	struct dentry *child = try_lookup_noperm(&qstr, dir);
+
+	if (IS_ERR_OR_NULL(child))
+		return;
+	if (d_really_is_negative(child) || d_inode(child)->i_ino != ino)
+		darwinfs_expire(child);
+	dput(child);
+}
+
 static int darwinfs_readdir(struct file *file, struct dir_context *context)
 {
 	struct darwinfs_directory *directory = file->private_data;
 	struct inode *inode = file_inode(file);
+	struct darwinfs_mount *m = DARWINFS_M(inode->i_sb);
 	u8 *buffer;
 	long packed;
 	long at;
 
-	/* A walk that starts again reads the directory as it now is. */
-	if (context->pos == 0 && directory->read) {
+	/* A walk that starts again reads the directory as it now is, as does
+	 * one of an older listing than actimeo on a coherent mount. */
+	if (context->pos == 0 &&
+	    (directory->read ||
+	     (m->coherent &&
+	      time_after(jiffies, directory->taken_at + m->actimeo)))) {
 		char *path_buffer;
 		char *path = darwinfs_path(file->f_path.dentry, &path_buffer);
 		int handle;
 
 		if (IS_ERR(path))
 			return PTR_ERR(path);
-		handle = host_opendir(DARWINFS_M(inode->i_sb)->share, path);
+		handle = host_opendir(m->share, path);
 		darwinfs_put_path(path_buffer);
 		if (handle < 0)
 			return handle;
 		darwin_uml_hfs_closedir(directory->handle);
 		directory->handle = handle;
+		directory->taken_at = jiffies;
 	}
 	directory->read = true;
 	if (!dir_emit_dots(file, context))
@@ -1376,6 +1701,10 @@ static int darwinfs_readdir(struct file *file, struct dir_context *context)
 			struct darwin_uml_hfs_dirent entry;
 
 			memcpy(&entry, buffer + at, sizeof(entry));
+			if (m->coherent)
+				darwinfs_listed(file->f_path.dentry,
+						(char *)buffer + at + sizeof(entry),
+						entry.name_length, entry.inode);
 			if (!dir_emit(context, buffer + at + sizeof(entry),
 				      entry.name_length, entry.inode, entry.type))
 				goto out;
@@ -1879,11 +2208,22 @@ static int darwinfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 			    unsigned int flags)
 {
 	struct inode *inode = d_inode(path->dentry);
+	bool coherent = DARWINFS_M(inode->i_sb)->coherent;
 	unsigned int sync = flags & AT_STATX_SYNC_TYPE;
+	int handle = READ_ONCE(DARWINFS_I(inode)->file);
 
+	/* On a coherent mount a file the guest has opened is asked about
+	 * through its handle, a name that now names another file expires, and
+	 * the pages follow the size and times reported. */
 	if (sync == AT_STATX_FORCE_SYNC ||
-	    (sync != AT_STATX_DONT_SYNC && darwinfs_attributes_stale(inode)))
-		darwinfs_refresh(path->dentry);
+	    (sync != AT_STATX_DONT_SYNC && darwinfs_attributes_stale(inode))) {
+		if (coherent && handle >= 0)
+			darwinfs_refresh_file(inode, handle);
+		else if (darwinfs_refresh(path->dentry) == 0)
+			darwinfs_expire(path->dentry);
+	}
+	if (coherent && sync != AT_STATX_DONT_SYNC)
+		darwinfs_sync_data(inode);
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->result_mask |= STATX_BTIME;
 	stat->btime = DARWINFS_I(inode)->btime;
@@ -2008,6 +2348,7 @@ static struct dentry *darwinfs_lookup(struct inode *dir, struct dentry *dentry,
 {
 	struct darwin_uml_hfs_attributes a;
 	struct inode *inode = NULL;
+	unsigned long stamp = darwinfs_stamp(dir);
 	long label_length = 0;
 	char *label = NULL;
 	char *buffer;
@@ -2030,17 +2371,22 @@ static struct dentry *darwinfs_lookup(struct inode *dir, struct dentry *dentry,
 	else if (error != -ENOENT)
 		inode = ERR_PTR(error);
 	kfree(label);
-	dentry->d_time = jiffies;
+	darwinfs_name_checked(dentry, stamp);
 	return d_splice_alias(inode, dentry);
 }
 
-/* A name older than the share's revalidate interval asks the host again
+/*
+ * On a coherent mount, a name, or the absence of one, that is older than
+ * actimeo, or that an event of the host's expired, asks the host again
  * whether it still names the same file, or still none; otherwise the VFS
- * looks it up afresh. */
+ * looks it up afresh.  LOOKUP_REVAL, which the VFS sets when an open found
+ * the name stale, always asks.
+ */
 static int darwinfs_d_revalidate(struct inode *dir, const struct qstr *name,
 				 struct dentry *dentry, unsigned int flags)
 {
 	struct darwinfs_mount *m = DARWINFS_M(dentry->d_sb);
+	unsigned long stamp = darwinfs_stamp(dir);
 	struct darwin_uml_hfs_attributes a;
 	struct darwinfs_check check;
 	struct inode *inode;
@@ -2048,7 +2394,9 @@ static int darwinfs_d_revalidate(struct inode *dir, const struct qstr *name,
 	char *path;
 	int error;
 
-	if (time_before(jiffies, dentry->d_time + m->revalidate))
+	if (!(flags & LOOKUP_REVAL) && m->actimeo &&
+	    time_before(jiffies, READ_ONCE(dentry->d_time) + m->actimeo) &&
+	    READ_ONCE(dentry->d_fsdata) == (void *)stamp)
 		return 1;
 	if (flags & LOOKUP_RCU)
 		return -ECHILD;
@@ -2068,7 +2416,7 @@ static int darwinfs_d_revalidate(struct inode *dir, const struct qstr *name,
 			return 0;
 		darwinfs_check_end(inode, &check, &a);
 	}
-	dentry->d_time = jiffies;
+	darwinfs_name_checked(dentry, stamp);
 	return 1;
 }
 
@@ -2249,6 +2597,157 @@ static const struct inode_operations darwinfs_dir_iops = {
 	.rename = darwinfs_rename,
 };
 
+/* The host's events, on coherent mounts */
+
+/* The mounts the host's events reach, and the buffer they are moved into
+ * once the interrupt is set up. */
+static DEFINE_MUTEX(darwinfs_coherent_lock);
+static LIST_HEAD(darwinfs_coherent_mounts);
+static u8 *darwinfs_event_buffer;
+
+/*
+ * The host changed `path` beneath the share: the deepest name of it the
+ * guest holds is asked about again, as is every name in that name's
+ * directory, and when the guest holds the path itself, its attributes and,
+ * for a file with cached pages, its data at once.
+ */
+static void darwinfs_path_changed(struct super_block *sb, const char *path,
+				  size_t length)
+{
+	struct dentry *parent = dget(sb->s_root);
+	struct dentry *found = NULL;
+	const char *end = path + length;
+	const char *at = path;
+
+	while (at < end) {
+		const char *slash = memchr(at, '/', end - at);
+		struct qstr name = QSTR_INIT(at, (slash ? slash : end) - at);
+		struct dentry *child = try_lookup_noperm(&name, parent);
+
+		if (IS_ERR_OR_NULL(child))
+			break;
+		if (d_really_is_negative(child)) {
+			dput(child);
+			break;
+		}
+		if (!slash || !d_can_lookup(child)) {
+			found = child;
+			break;
+		}
+		dput(parent);
+		parent = child;
+		at = slash + 1;
+	}
+	if (!length) {
+		found = parent;
+		parent = NULL;
+	}
+	if (parent)
+		darwinfs_host_changed(d_inode(parent), true);
+	if (found) {
+		struct inode *inode = d_inode(found);
+		int handle = READ_ONCE(DARWINFS_I(inode)->file);
+
+		darwinfs_host_changed(inode, S_ISDIR(inode->i_mode));
+		if (S_ISREG(inode->i_mode) && inode->i_mapping->nrpages) {
+			if (handle >= 0)
+				darwinfs_refresh_file(inode, handle);
+			else
+				darwinfs_refresh(found);
+			darwinfs_sync_data(inode);
+		}
+		dput(found);
+	}
+	dput(parent);
+}
+
+static void darwinfs_event(const struct darwin_uml_hfs_event *event,
+			   const char *path)
+{
+	struct darwinfs_mount *m;
+	struct super_block *sb = NULL;
+
+	mutex_lock(&darwinfs_coherent_lock);
+	list_for_each_entry(m, &darwinfs_coherent_mounts, coherent_node) {
+		if (m->share == event->share &&
+		    atomic_inc_not_zero(&m->sb->s_active)) {
+			sb = m->sb;
+			break;
+		}
+	}
+	mutex_unlock(&darwinfs_coherent_lock);
+	if (!sb)
+		return;
+	if (event->flags & DARWIN_UML_HFS_EVENT_ALL)
+		atomic_inc(&m->epoch);
+	else
+		darwinfs_path_changed(sb, path, event->path_length);
+	deactivate_super(sb);
+}
+
+static void darwinfs_events(struct work_struct *work)
+{
+	u8 *buffer = darwinfs_event_buffer;
+	long packed;
+
+	while ((packed = darwin_uml_hfs_events(buffer,
+					       DARWINFS_EVENT_BUFFER)) > 0) {
+		struct darwin_uml_hfs_event event;
+		long at;
+
+		for (at = 0; at + (long)sizeof(event) <= packed;
+		     at += event.length) {
+			memcpy(&event, buffer + at, sizeof(event));
+			if (event.length < sizeof(event) ||
+			    event.length > packed - at ||
+			    event.path_length > event.length - sizeof(event))
+				break;
+			darwinfs_event(&event, (char *)buffer + at +
+						   sizeof(event));
+		}
+	}
+}
+
+static DECLARE_WORK(darwinfs_event_work, darwinfs_events);
+
+static irqreturn_t darwinfs_event_interrupt(int irq, void *data)
+{
+	/* Moving no events quiets the descriptor; the work moves them. */
+	darwin_uml_hfs_events(NULL, 0);
+	queue_work(system_unbound_wq, &darwinfs_event_work);
+	return IRQ_HANDLED;
+}
+
+/* The host's events reach the coherent mount from now on.  Without them,
+ * names and attributes still expire after actimeo. */
+static void darwinfs_listen(struct darwinfs_mount *m, struct super_block *sb)
+{
+	int descriptor;
+	int irq;
+
+	m->sb = sb;
+	mutex_lock(&darwinfs_coherent_lock);
+	if (!darwinfs_event_buffer) {
+		u8 *buffer = kmalloc(DARWINFS_EVENT_BUFFER, GFP_KERNEL);
+
+		descriptor = darwin_uml_hfs_irq_fd();
+		irq = descriptor;
+		if (buffer && descriptor >= 0)
+			irq = um_request_irq(UM_IRQ_ALLOC, descriptor, IRQ_READ,
+					     darwinfs_event_interrupt, 0,
+					     "darwinfs", NULL);
+		if (buffer && irq >= 0)
+			darwinfs_event_buffer = buffer;
+		else
+			kfree(buffer);
+		if (!darwinfs_event_buffer)
+			pr_warn("darwinfs: the host's changes reach no mount "
+				"(%d)\n", buffer ? irq : -ENOMEM);
+	}
+	list_add(&m->coherent_node, &darwinfs_coherent_mounts);
+	mutex_unlock(&darwinfs_coherent_lock);
+}
+
 /* The superblock */
 
 static struct inode *darwinfs_alloc_inode(struct super_block *sb)
@@ -2263,7 +2762,9 @@ static struct inode *darwinfs_alloc_inode(struct super_block *sb)
 	atomic_set(&info->changing, 0);
 	info->changes = 0;
 	info->checked = 0;
+	info->epoch = 0;
 	info->checked_at = jiffies;
+	info->names = 0;
 	info->write = NULL;
 	info->fileattr_known = false;
 	info->label_held = false;
@@ -2316,6 +2817,10 @@ static int darwinfs_show_options(struct seq_file *seq, struct dentry *root)
 	if (!gid_eq(m->gid, GLOBAL_ROOT_GID))
 		seq_printf(seq, ",gid=%u", from_kgid(&init_user_ns, m->gid));
 	seq_printf(seq, ",file_mode=%o,dir_mode=%o", m->file_mode, m->dir_mode);
+	if (m->escape_names)
+		seq_puts(seq, ",escape_names");
+	if (m->coherent)
+		seq_printf(seq, ",coherent,actimeo=%u", m->actimeo_ms);
 	return 0;
 }
 
@@ -2332,11 +2837,14 @@ static int darwinfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	struct darwinfs_mount *m = sb->s_fs_info;
 	struct darwin_uml_hfs_attributes a;
 	struct inode *root;
-	u32 flags = m->escape_names ? DARWIN_UML_HFS_MOUNT_ESCAPE_NAMES : 0;
+	u32 flags = (m->escape_names ? DARWIN_UML_HFS_MOUNT_ESCAPE_NAMES : 0) |
+		    (m->coherent ? DARWIN_UML_HFS_MOUNT_COHERENT : 0);
 	int error;
 
 	if (!fc->source)
 		return invalfc(fc, "darwinfs needs the tag of a host directory");
+	if (m->actimeo_set && !m->coherent)
+		return invalfc(fc, "actimeo= is an option of a coherent mount");
 	m->share = host_mount(fc->source, &flags);
 	if (m->share < 0)
 		return invalfc(fc, "the host shares no directory tagged %s",
@@ -2351,7 +2859,7 @@ static int darwinfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	sb->s_blocksize_bits = PAGE_SHIFT;
 	sb->s_maxbytes = MAX_LFS_FILESIZE;
 	sb->s_time_gran = 1;
-	if (m->revalidate)
+	if (m->coherent)
 		set_default_d_op(sb, &darwinfs_revalidating_dops);
 	error = super_setup_bdi(sb);
 	if (error)
@@ -2365,12 +2873,16 @@ static int darwinfs_fill_super(struct super_block *sb, struct fs_context *fc)
 	if (IS_ERR(root))
 		return PTR_ERR(root);
 	sb->s_root = d_make_root(root);
-	return sb->s_root ? 0 : -ENOMEM;
+	if (!sb->s_root)
+		return -ENOMEM;
+	if (m->coherent)
+		darwinfs_listen(m, sb);
+	return 0;
 }
 
 enum {
-	Opt_uid, Opt_gid, Opt_file_mode, Opt_dir_mode, Opt_revalidate,
-	Opt_escape_names,
+	Opt_uid, Opt_gid, Opt_file_mode, Opt_dir_mode, Opt_escape_names,
+	Opt_coherent, Opt_actimeo,
 };
 
 static const struct fs_parameter_spec darwinfs_parameters[] = {
@@ -2378,8 +2890,9 @@ static const struct fs_parameter_spec darwinfs_parameters[] = {
 	fsparam_u32("gid", Opt_gid),
 	fsparam_u32oct("file_mode", Opt_file_mode),
 	fsparam_u32oct("dir_mode", Opt_dir_mode),
-	fsparam_u32("revalidate", Opt_revalidate),
 	fsparam_flag("escape_names", Opt_escape_names),
+	fsparam_flag("coherent", Opt_coherent),
+	fsparam_u32("actimeo", Opt_actimeo),
 	{}
 };
 
@@ -2410,11 +2923,16 @@ static int darwinfs_parse_param(struct fs_context *fc,
 	case Opt_dir_mode:
 		m->dir_mode = result.uint_32 & 07777;
 		break;
-	case Opt_revalidate:
-		m->revalidate = msecs_to_jiffies(result.uint_32);
-		break;
 	case Opt_escape_names:
 		m->escape_names = true;
+		break;
+	case Opt_coherent:
+		m->coherent = true;
+		break;
+	case Opt_actimeo:
+		m->actimeo_ms = result.uint_32;
+		m->actimeo = msecs_to_jiffies(result.uint_32);
+		m->actimeo_set = true;
 		break;
 	}
 	return 0;
@@ -2447,6 +2965,10 @@ static int darwinfs_init_fs_context(struct fs_context *fc)
 	m->gid = GLOBAL_ROOT_GID;
 	m->file_mode = 0644;
 	m->dir_mode = 0755;
+	m->actimeo_ms = DARWINFS_ACTIMEO;
+	m->actimeo = msecs_to_jiffies(DARWINFS_ACTIMEO);
+	atomic_set(&m->epoch, 0);
+	INIT_LIST_HEAD(&m->coherent_node);
 	fc->s_fs_info = m;
 	fc->ops = &darwinfs_context_ops;
 	return 0;
@@ -2456,6 +2978,11 @@ static void darwinfs_kill_sb(struct super_block *sb)
 {
 	struct darwinfs_mount *m = sb->s_fs_info;
 
+	if (m) {
+		mutex_lock(&darwinfs_coherent_lock);
+		list_del_init(&m->coherent_node);
+		mutex_unlock(&darwinfs_coherent_lock);
+	}
 	kill_anon_super(sb);
 	if (m) {
 		if (m->share >= 0)

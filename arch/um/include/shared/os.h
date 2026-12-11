@@ -521,6 +521,7 @@ enum os_darwinfs_op {
 	OS_DARWINFS_SETXATTR,
 	OS_DARWINFS_LISTXATTR,
 	OS_DARWINFS_REMOVEXATTR,
+	OS_DARWINFS_FGETATTR,
 };
 struct os_darwinfs_call {
 	struct os_host_call call;
