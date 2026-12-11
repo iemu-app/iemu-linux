@@ -86,6 +86,28 @@ static void fault_from_ucontext(struct faultinfo *fault,
 	fault->trap_no = UML_ARM64_FAULT_PAGE;
 }
 
+/*
+ * Darwin raises SIGBUS, not SIGSEGV, for an access the host's page protection
+ * refuses.  The host holds a slot of the native kernel window read-only while
+ * it turns the slot between one shared host page and private quarters, and a
+ * kernel store another CPU makes to the slot meanwhile waits and runs again
+ * (segv_native_access_settled()).  Only a translation, access flag or
+ * permission fault of a data abort can be such an access.
+ */
+static int native_access_settled(const ucontext_t *context,
+				 struct uml_pt_regs *registers)
+{
+	unsigned int esr = context->uc_mcontext->__es.__esr;
+	unsigned int ec = esr >> 26;
+	unsigned int status = esr & 0x3f;
+
+	if ((ec != 0x24 && ec != 0x25) || status < 0x04 || status > 0x0f)
+		return 0;
+	return segv_native_access_settled(FAULT_ADDRESS(registers->faultinfo),
+					  UPT_IP(registers),
+					  FAULT_WRITE(registers->faultinfo) != 0);
+}
+
 void darwin_mc_set_rip(void *machine_context, void *target)
 {
 	ucontext_t *context = machine_context;
@@ -102,6 +124,8 @@ static void common_signal_handler(int signal, siginfo_t *info,
 	registers_from_ucontext(&registers, context);
 	if (signal == SIGSEGV || signal == SIGBUS)
 		fault_from_ucontext(&registers.faultinfo, context, info);
+	if (signal == SIGBUS && native_access_settled(context, &registers))
+		return;
 	/* A fault that segv() resumes at a nofault accessor's recovery point is
 	 * that accessor's expected result, not a report.  Report every other
 	 * signal before handling it: a handler that wedges leaves nothing else.

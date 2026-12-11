@@ -351,6 +351,36 @@ int segv_resumes_at_recovery(unsigned long address)
 	return current->pagefault_disabled &&
 	       current->thread.segv_continue != NULL;
 }
+
+/**
+ * segv_native_access_settled() - wait out the host's hold on a kernel slot
+ * @address:	the faulting address
+ * @ip:		the faulting instruction
+ * @is_write:	whether the access was a store
+ *
+ * The host holds a 16 KiB slot of the native kernel window read-only while it
+ * turns a shared host page into private 4 KiB quarters or back, and a store
+ * another CPU makes to the slot meanwhile faults.  Darwin raises SIGBUS for
+ * it, not SIGSEGV, so neither segv() nor relay_signal() may take it.  The
+ * host's answer waits for the slot to settle, and says whether the access
+ * may run again.  The host code that settles a slot holds the lock that
+ * answer waits for, so only a fault in kernel text asks.  The first waits are
+ * reported before they begin, in case one does not end.
+ *
+ * Return: 1 when the access may run again, otherwise 0.
+ */
+int segv_native_access_settled(unsigned long address, unsigned long ip,
+			       int is_write)
+{
+	static atomic_t reported = ATOMIC_INIT(0);
+
+	if (address < start_vm || address >= end_vm || !core_kernel_text(ip))
+		return 0;
+	if (atomic_inc_return(&reported) <= 8)
+		os_warn("Darwin: kernel %s at %#lx (pc %#lx) waits for the host's slot\n",
+			is_write ? "store" : "load", address, ip);
+	return darwin_uml_vm_retry_fault(address, 0, is_write) == 1;
+}
 #endif
 
 /*
