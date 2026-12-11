@@ -132,6 +132,8 @@ long os_darwinfs_call_run(struct os_host_call *host_call)
 	case OS_DARWINFS_REMOVEXATTR:
 		return darwin_uml_hfs_removexattr(call->handle, call->path,
 						  call->other);
+	case OS_DARWINFS_FGETATTR:
+		return darwin_uml_hfs_fgetattr(call->handle, call->record);
 	}
 	return -EINVAL;
 }

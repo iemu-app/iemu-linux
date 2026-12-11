@@ -28,6 +28,10 @@
 /* The mount keeps guest names that are not UTF-8, which APFS refuses, under
  * escaped host names (darwin_uml_hfs_mount's flags, on the way in). */
 #define DARWIN_UML_HFS_MOUNT_ESCAPE_NAMES 0x100u
+/* The mount hears what the host changes in the share (darwin_uml_hfs_mount's
+ * flags, on the way in): the host queues an event for it
+ * (darwin_uml_hfs_events) for each path it learns has changed. */
+#define DARWIN_UML_HFS_MOUNT_COHERENT 0x200u
 
 /* The attributes carry the guest's own type, mode, owner and device. */
 #define DARWIN_UML_HFS_GUEST_METADATA 0x1u
@@ -112,6 +116,23 @@ struct darwin_uml_hfs_dirent {
 #define DARWIN_UML_HFS_ALLOCATE_KEEP_SIZE 0x1u
 #define DARWIN_UML_HFS_ALLOCATE_PUNCH_HOLE 0x2u
 
+/* One event darwin_uml_hfs_events packs: this header, then path_length bytes
+ * of the changed path beneath the mount's share, with no terminator, padded
+ * to 8 bytes. `length` is the whole record's. The path is in the mount's own
+ * form of the names (DARWIN_UML_HFS_MOUNT_ESCAPE_NAMES), and a change of a
+ * directory's entries names the directory. DARWIN_UML_HFS_EVENT_ALL, with
+ * an empty path, says that anything in the share may have changed: the host
+ * lost track of which paths did. */
+struct darwin_uml_hfs_event {
+	int32_t share;
+	uint16_t length;
+	uint16_t path_length;
+	uint32_t flags;
+	uint32_t reserved;
+};
+
+#define DARWIN_UML_HFS_EVENT_ALL 0x1u
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -150,6 +171,9 @@ int darwin_uml_hfs_truncate(int file, uint64_t size);
 int darwin_uml_hfs_sync(int file);
 int darwin_uml_hfs_allocate(int file, unsigned int mode, uint64_t offset,
 			    uint64_t length);
+/* The attributes of the file a handle has open, wherever it now is. */
+int darwin_uml_hfs_fgetattr(int file,
+			    struct darwin_uml_hfs_attributes *attributes);
 
 /* Takes a snapshot of a directory's entries and returns its handle. */
 int darwin_uml_hfs_opendir(int share, const char *path);
@@ -169,6 +193,17 @@ int darwin_uml_hfs_setxattr(int share, const char *path, const char *name,
 long darwin_uml_hfs_listxattr(int share, const char *path, char *list,
 			      unsigned long size);
 int darwin_uml_hfs_removexattr(int share, const char *path, const char *name);
+
+/* The notification descriptor, readable while events of the coherent mounts
+ * wait, or a negated errno when the run shares no directory. */
+int darwin_uml_hfs_irq_fd(void);
+/* Moves the waiting events that fit into `buffer` and returns the bytes
+ * packed, 0 when none waits; one event never takes more than
+ * DARWIN_UML_HFS_PATH_MAX plus its header. With no buffer it moves none and
+ * makes the descriptor unreadable until another event arrives. Events of one
+ * path are merged, and an event says only that the path is worth asking
+ * about again. */
+long darwin_uml_hfs_events(void *buffer, unsigned long capacity);
 
 #ifdef __cplusplus
 }

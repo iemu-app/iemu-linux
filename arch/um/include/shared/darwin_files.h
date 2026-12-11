@@ -10,6 +10,7 @@
 #define DARWIN_UML_HFS_PATH_MAX 4096
 #define DARWIN_UML_HFS_SHARE_READ_ONLY 0x1u
 #define DARWIN_UML_HFS_MOUNT_ESCAPE_NAMES 0x100u
+#define DARWIN_UML_HFS_MOUNT_COHERENT 0x200u
 #define DARWIN_UML_HFS_GUEST_METADATA 0x1u
 
 struct darwin_uml_hfs_attributes {
@@ -77,6 +78,15 @@ struct darwin_uml_hfs_dirent {
 #define DARWIN_UML_HFS_XATTR_REPLACE 0x2u
 #define DARWIN_UML_HFS_ALLOCATE_KEEP_SIZE 0x1u
 #define DARWIN_UML_HFS_ALLOCATE_PUNCH_HOLE 0x2u
+#define DARWIN_UML_HFS_EVENT_ALL 0x1u
+
+struct darwin_uml_hfs_event {
+	s32 share;
+	u16 length;
+	u16 path_length;
+	u32 flags;
+	u32 reserved;
+};
 
 int darwin_uml_hfs_mount(const char *tag, u32 *flags);
 int darwin_uml_hfs_unmount(int share);
@@ -103,6 +113,8 @@ int darwin_uml_hfs_truncate(int file, u64 size);
 int darwin_uml_hfs_sync(int file);
 int darwin_uml_hfs_allocate(int file, unsigned int mode, u64 offset,
 			    u64 length);
+int darwin_uml_hfs_fgetattr(int file,
+			    struct darwin_uml_hfs_attributes *attributes);
 int darwin_uml_hfs_opendir(int share, const char *path);
 long darwin_uml_hfs_readdir(int directory, u64 position, void *buffer,
 			    unsigned long capacity);
@@ -115,5 +127,7 @@ int darwin_uml_hfs_setxattr(int share, const char *path, const char *name,
 long darwin_uml_hfs_listxattr(int share, const char *path, char *list,
 			      unsigned long size);
 int darwin_uml_hfs_removexattr(int share, const char *path, const char *name);
+int darwin_uml_hfs_irq_fd(void);
+long darwin_uml_hfs_events(void *buffer, unsigned long capacity);
 
 #endif
