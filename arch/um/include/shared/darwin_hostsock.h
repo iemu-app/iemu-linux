@@ -70,6 +70,18 @@ struct darwin_uml_hsock_event {
 	u32 ready;
 };
 
+/* The identifier no host socket has, whose event says the host queued
+ * inbound sockets (darwin_uml_hsock_inbound()). */
+#define DARWIN_UML_HSOCK_INBOUND_QUEUE 0
+
+struct darwin_uml_hsock_inbound {
+	s32 socket;
+	u32 type;
+	struct darwin_uml_hsock_address peer;
+	u16 port;
+	u16 reserved;
+};
+
 struct darwin_uml_hsock_error {
 	s32 error;
 	u8 icmp6;
@@ -113,5 +125,7 @@ long darwin_uml_hsock_receive_error(int socket,
 int darwin_uml_hsock_pending(int socket);
 int darwin_uml_hsock_poll(int socket);
 int darwin_uml_hsock_arm(int socket, unsigned int ready);
+int darwin_uml_hsock_inbound(struct darwin_uml_hsock_inbound *inbound,
+			     unsigned int capacity);
 
 #endif

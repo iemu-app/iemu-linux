@@ -25,18 +25,16 @@
  * packets from hostnet look up table 100, which holds a local default
  * route, and the outside's own route to everything is hostnet.
  *
- * When a TCP socket of the guest listens on hostnet0's address or on any,
- * the proxy listens on the same port on the host (where the run's reach
- * rule keeps a wildcard listener on the host's loopback unless it allows
- * the network) and turns each connection it accepts into one from the
- * peer's address that enters the guest through hostnet0; a peer on the
- * host's loopback appears as the router.  darwin_net.proxy_listeners=0
- * turns these listeners off, so that nothing outside reaches a service of
- * the guest unless the host forwards a port to it.  A forwarded connection
- * or datagram enters the same way: the guest socket driver asks for an
- * inbound socket (darwin_hostnet_inbound_socket()), the outside's
- * transparent socket bound to the host's peer and connected to the guest,
- * whose packets pass the guest's PREROUTING and INPUT as the network's do.
+ * Nothing outside reaches a service of the guest unless the host forwards
+ * a port to it.  The host's forward accepts the connection, or gives a
+ * datagram peer a socket of its own, and queues the host socket for the
+ * proxy (darwin_uml_hsock_inbound()) with the guest port it goes to; the
+ * proxy turns it into a flow the other way round: the outside's
+ * transparent socket, bound to the peer's address, connects or sends to
+ * the guest's, so the packets pass the guest's PREROUTING and INPUT as the
+ * network's do and the guest's answers return on the same flow.  A peer
+ * on the host's loopback, or at the guest's own address, appears as the
+ * router.
  *
  * hostnet0 answers DHCP with the IPv4 address of the host's primary
  * interface, as a hostmirror device does, and router solicitations with
@@ -53,7 +51,6 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/jhash.h>
-#include <linux/moduleparam.h>
 #include <linux/net.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
@@ -150,28 +147,6 @@ struct hostnet_flow {
 	bool guest_eof, host_eof, host_shut, guest_shut;
 };
 
-/* A host listener standing for guest listeners on one port. */
-struct hostnet_listener {
-	struct list_head node;
-	struct darwin_hostsock_client client;
-	struct work_struct work;
-	int id;
-	int family;
-	u16 port;
-	bool v6only;
-	unsigned int users;
-};
-
-/* A guest socket that listens through a host listener. */
-struct hostnet_guest_listener {
-	struct list_head node;
-	const struct sock *sk;
-	int family;
-	u16 port;
-	bool v6only;
-	bool listening;
-};
-
 struct hostnet_guest {
 	struct net_device *dev;
 	struct hostnet_fakedhcp dhcp;
@@ -192,13 +167,10 @@ struct hostnet_world {
 	unsigned int count;
 	struct delayed_work collect;
 	struct work_struct accept_work;
-	/* Guest listeners and their host listeners. */
-	struct mutex listen_lock;
-	struct list_head listeners;
-	struct list_head guest_listeners;
-	spinlock_t requests_lock;
-	struct list_head requests;
-	struct work_struct listen_work;
+	/* The host's queue of inbound sockets (darwin_uml_hsock_inbound()),
+	 * whose event comes as the socket DARWIN_UML_HSOCK_INBOUND_QUEUE's. */
+	struct darwin_hostsock_client inbound_client;
+	struct work_struct inbound_work;
 	/* The datagram buffer the receive work fills. */
 	struct mutex datagram_lock;
 	u8 *datagram;
@@ -206,15 +178,6 @@ struct hostnet_world {
 
 static struct hostnet_world *world;
 static struct rtnl_link_ops hostnet_link_ops;
-
-/* Whether the proxy listens on the host for the guest's TCP listeners. */
-static bool hostnet_proxy_listeners = true;
-
-#undef MODULE_PARAM_PREFIX
-#define MODULE_PARAM_PREFIX "darwin_net."
-module_param_named(proxy_listeners, hostnet_proxy_listeners, bool, 0444);
-MODULE_PARM_DESC(proxy_listeners,
-		 "In tproxy mode, listen on the host for the guest's TCP listeners");
 
 static void hostnet_flow_work(struct work_struct *work);
 static void hostnet_flow_free(struct work_struct *work);
@@ -1054,8 +1017,7 @@ static void hostnet_datagram_work(struct hostnet_flow *f)
 /* Carries a UDP datagram or an echo request on the flow's host socket. */
 static unsigned int hostnet_datagram(struct sk_buff *skb,
 				     struct hostnet_key *k,
-				     unsigned int offset, u8 protocol,
-				     const struct nf_hook_state *state)
+				     unsigned int offset, u8 protocol)
 {
 	struct darwin_uml_hsock_address to = {
 		.family = k->v6 ? DARWIN_UML_HSOCK_INET6 : DARWIN_UML_HSOCK_INET,
@@ -1063,7 +1025,6 @@ static unsigned int hostnet_datagram(struct sk_buff *skb,
 	unsigned int payload_offset = offset;
 	struct hostnet_flow *f;
 	unsigned int length;
-	struct sock *sk;
 	void *buffer;
 
 	if (k->protocol == IPPROTO_UDP) {
@@ -1077,25 +1038,6 @@ static unsigned int hostnet_datagram(struct sk_buff *skb,
 		k->remote_port = udp->dest;
 		to.port = udp->dest;
 		payload_offset += sizeof(*udp);
-		/* An answer to a peer of the host that entered through an
-		 * inbound socket (darwin_hostnet_inbound_socket()) is that
-		 * socket's. */
-		sk = k->v6 ?
-			nf_tproxy_get_sock_v6(state->net, skb, offset,
-					      IPPROTO_UDP, &k->guest,
-					      &k->remote, udp->source,
-					      udp->dest, state->in,
-					      NF_TPROXY_LOOKUP_ESTABLISHED) :
-			nf_tproxy_get_sock_v4(state->net, skb, IPPROTO_UDP,
-					      k->guest.s6_addr32[3],
-					      k->remote.s6_addr32[3],
-					      udp->source, udp->dest,
-					      state->in,
-					      NF_TPROXY_LOOKUP_ESTABLISHED);
-		if (sk) {
-			nf_tproxy_assign_sock(skb, sk);
-			return NF_ACCEPT;
-		}
 	} else {
 		struct icmphdr _icmp, *icmp = skb_header_pointer(skb, offset,
 								 sizeof(_icmp),
@@ -1209,7 +1151,7 @@ static unsigned int hostnet_hook(void *priv, struct sk_buff *skb,
 		if ((protocol == IPPROTO_ICMP) == v6 &&
 		    protocol != IPPROTO_UDP)
 			return NF_DROP;
-		return hostnet_datagram(skb, &k, offset, protocol, state);
+		return hostnet_datagram(skb, &k, offset, protocol);
 	default:
 		return NF_DROP;
 	}
@@ -1232,94 +1174,16 @@ static const struct nf_hook_ops hostnet_hooks[] = {
 
 /* --- Incoming connections ---------------------------------------------- */
 
-/* Whether a guest socket listens where hostnet0 is reached. */
-static bool hostnet_guest_reached(const struct sock *sk,
-				  const struct net_device *dev)
-{
-	struct net *net = sock_net(sk);
-	bool reached;
-
-	if (sk->sk_family == AF_INET) {
-		__be32 address = inet_sk(sk)->inet_rcv_saddr;
-
-		if (!address)
-			return true;
-		rcu_read_lock();
-		reached = __ip_dev_find(net, address, false) == dev;
-		rcu_read_unlock();
-		return reached;
-	}
-#if IS_ENABLED(CONFIG_IPV6)
-	if (ipv6_addr_any(&sk->sk_v6_rcv_saddr))
-		return true;
-	if (ipv6_addr_v4mapped(&sk->sk_v6_rcv_saddr)) {
-		__be32 address = sk->sk_v6_rcv_saddr.s6_addr32[3];
-
-		rcu_read_lock();
-		reached = !address || __ip_dev_find(net, address, false) == dev;
-		rcu_read_unlock();
-		return reached;
-	}
-	return ipv6_chk_addr(net, &sk->sk_v6_rcv_saddr, dev, 0);
-#else
-	return false;
-#endif
-}
-
-void darwin_hostnet_listening(struct sock *sk, bool listening)
-{
-	struct hostnet_guest_listener *request;
-	struct net_device *dev;
-	bool reached;
-
-	if (!world || !hostnet_proxy_listeners ||
-	    sk->sk_protocol != IPPROTO_TCP ||
-	    (sk->sk_family != AF_INET && sk->sk_family != AF_INET6))
-		return;
-	if (listening) {
-		rcu_read_lock();
-		dev = rcu_dereference(world->guest);
-		reached = dev && net_eq(sock_net(sk), dev_net(dev)) &&
-			  hostnet_guest_reached(sk, dev);
-		rcu_read_unlock();
-		if (!reached)
-			return;
-	}
-	request = kzalloc(sizeof(*request), GFP_ATOMIC);
-	if (!request)
-		return;
-	request->sk = sk;
-	request->family = sk->sk_family;
-	request->port = inet_sk(sk)->inet_num;
-	request->v6only = sk->sk_family == AF_INET6 && sk->sk_ipv6only;
-	request->listening = listening;
-	spin_lock_bh(&world->requests_lock);
-	list_add_tail(&request->node, &world->requests);
-	spin_unlock_bh(&world->requests_lock);
-	queue_work(world->wq, &world->listen_work);
-}
-
-static void hostnet_listener_event(struct darwin_hostsock_client *client,
-				   unsigned int ready)
-{
-	struct hostnet_listener *l = container_of(client,
-						  struct hostnet_listener,
-						  client);
-
-	queue_work(world->wq, &l->work);
-}
-
 /*
  * Where a peer of the host enters the guest: fills the guest's and the
  * remote's addresses of `k` and the outside's `source` and `destination`
  * for a peer at `peer` reaching the guest's `k->guest_port`.  A peer on the
  * host's loopback, or at the guest's own address, is the router; an IPv6
- * one the router's link-local address.  `family` and `v6only` are the
- * guest listener's, or AF_UNSPEC for any.  Returns the addresses' length or
- * a negated errno.
+ * one the router's link-local address.  Returns the addresses' length or a
+ * negated errno.
  */
 static int hostnet_inbound_route(const struct darwin_uml_hsock_address *peer,
-				 int family, bool v6only, struct hostnet_key *k,
+				 struct hostnet_key *k,
 				 struct sockaddr_storage *source,
 				 struct sockaddr_storage *destination)
 {
@@ -1345,8 +1209,7 @@ static int hostnet_inbound_route(const struct darwin_uml_hsock_address *peer,
 	spin_lock_bh(&g->dhcp.lock);
 	router = g->dhcp.lease.router;
 	spin_unlock_bh(&g->dhcp.lock);
-	if (!v4 && ipv6_addr_loopback((const struct in6_addr *)peer->address) &&
-	    !(family == AF_INET6 && v6only))
+	if (!v4 && ipv6_addr_loopback((const struct in6_addr *)peer->address))
 		v4 = true;
 	if (v4) {
 		__be32 remote;
@@ -1354,8 +1217,6 @@ static int hostnet_inbound_route(const struct darwin_uml_hsock_address *peer,
 		struct sockaddr_in *s = (void *)source;
 		struct sockaddr_in *d = (void *)destination;
 
-		if (family == AF_INET6 && v6only)
-			goto out;
 		memcpy(&remote, peer->family == DARWIN_UML_HSOCK_INET ?
 		       peer->address : peer->address + 12, 4);
 		if (peer->family == DARWIN_UML_HSOCK_INET6 &&
@@ -1378,8 +1239,6 @@ static int hostnet_inbound_route(const struct darwin_uml_hsock_address *peer,
 		struct sockaddr_in6 *s = (void *)source;
 		struct sockaddr_in6 *d = (void *)destination;
 
-		if (family == AF_INET)
-			goto out;
 		memcpy(&k->remote, peer->address, 16);
 		if (ipv6_addr_loopback(&k->remote)) {
 			/* The router's link-local address, which the guest
@@ -1404,45 +1263,24 @@ out:
 	return length;
 }
 
-/* The outside's transparent socket for `k`, a peer of the host's stand-in,
- * to be bound to the peer's address. */
-static int hostnet_outside_socket(const struct hostnet_key *k,
-				  struct socket **sockp)
-{
-	bool stream = k->protocol == IPPROTO_TCP;
-	struct socket *sock;
-	int error;
-
-	error = sock_create_kern(world->net, k->v6 ? AF_INET6 : AF_INET,
-				 stream ? SOCK_STREAM : SOCK_DGRAM,
-				 stream ? IPPROTO_TCP : IPPROTO_UDP, &sock);
-	if (error)
-		return error;
-	inet_set_bit(TRANSPARENT, sock->sk);
-	sock->sk->sk_reuse = SK_CAN_REUSE;
-	if (k->v6 && ipv6_addr_type(&k->remote) & IPV6_ADDR_LINKLOCAL)
-		sock->sk->sk_bound_dev_if = world->peer->ifindex;
-	*sockp = sock;
-	return 0;
-}
-
-/* Opens the outside's connection to the guest for a host connection. */
-static void hostnet_inbound(struct hostnet_listener *l, int id,
-			    const struct darwin_uml_hsock_address *peer)
+/* Opens the outside's connection to the guest's `port` for `id`, a host
+ * connection from `peer`. */
+static void hostnet_inbound_stream(int id,
+				   const struct darwin_uml_hsock_address *peer,
+				   __be16 port)
 {
 	struct sockaddr_storage source = {}, destination = {};
 	struct hostnet_flow *f;
 	struct hostnet_key k = {
 		.protocol = IPPROTO_TCP,
-		.guest_port = htons(l->port),
+		.guest_port = port,
 		.remote_port = peer->port,
 	};
 	struct socket *sock;
 	int length;
 	int error;
 
-	length = hostnet_inbound_route(peer, l->family, l->v6only, &k, &source,
-				       &destination);
+	length = hostnet_inbound_route(peer, &k, &source, &destination);
 	if (length < 0) {
 		darwin_uml_hsock_close(id);
 		return;
@@ -1459,12 +1297,17 @@ static void hostnet_inbound(struct hostnet_listener *l, int id,
 		hostnet_flow_put(f);
 		return;
 	}
-	error = hostnet_outside_socket(&k, &sock);
+	error = sock_create_kern(world->net, k.v6 ? AF_INET6 : AF_INET,
+				 SOCK_STREAM, IPPROTO_TCP, &sock);
 	if (error) {
 		hostnet_flow_close(f, true);
 		hostnet_flow_put(f);
 		return;
 	}
+	inet_set_bit(TRANSPARENT, sock->sk);
+	sock->sk->sk_reuse = SK_CAN_REUSE;
+	if (k.v6 && ipv6_addr_type(&k.remote) & IPV6_ADDR_LINKLOCAL)
+		sock->sk->sk_bound_dev_if = world->peer->ifindex;
 	hostnet_attach(f, sock);
 	error = kernel_bind(sock, (struct sockaddr *)&source, length);
 	if (!error)
@@ -1477,171 +1320,77 @@ static void hostnet_inbound(struct hostnet_listener *l, int id,
 	hostnet_flow_put(f);
 }
 
-int darwin_hostnet_inbound_socket(bool stream,
-				  const struct darwin_uml_hsock_address *peer,
-				  __be16 port, struct socket **sockp,
-				  struct sockaddr_storage *destination)
+/*
+ * Makes `id`, the host's datagram socket of one peer at `peer`, a UDP flow
+ * to the guest's `port`, as if the guest had sent first: what the peer
+ * sends enters the guest from its address, and what the guest sends back
+ * to it is the flow's.  A newer socket of the same peer replaces the flow.
+ */
+static void hostnet_inbound_datagram(int id,
+				     const struct darwin_uml_hsock_address *peer,
+				     __be16 port)
 {
-	struct sockaddr_storage source = {};
+	struct sockaddr_storage source, destination;
+	struct hostnet_flow *f, *old;
 	struct hostnet_key k = {
-		.protocol = stream ? IPPROTO_TCP : IPPROTO_UDP,
+		.protocol = IPPROTO_UDP,
 		.guest_port = port,
 		.remote_port = peer->port,
 	};
-	struct socket *sock;
-	int length;
-	int error;
 
-	if (!world)
-		return -ENETUNREACH;
-	if (!port || !peer->port)
-		return -EINVAL;
-	memset(destination, 0, sizeof(*destination));
-	length = hostnet_inbound_route(peer, AF_UNSPEC, false, &k, &source,
-				       destination);
-	if (length < 0)
-		return length;
-	error = hostnet_outside_socket(&k, &sock);
-	if (error)
-		return error;
-	error = kernel_bind(sock, (struct sockaddr *)&source, length);
-	if (error) {
-		sock_release(sock);
-		return error;
+	if (hostnet_inbound_route(peer, &k, &source, &destination) < 0) {
+		darwin_uml_hsock_close(id);
+		return;
 	}
-	*sockp = sock;
-	return length;
+	old = hostnet_flow_find(&k);
+	if (old) {
+		hostnet_flow_close(old, false);
+		hostnet_flow_put(old);
+	}
+	f = hostnet_flow_new(&k);
+	if (!f) {
+		darwin_uml_hsock_close(id);
+		return;
+	}
+	f->id = id;
+	f->state = HOSTNET_RELAYING;
+	if (darwin_hostsock_register(id, &f->client) ||
+	    !hostnet_flow_insert(f)) {
+		hostnet_flow_put(f);
+		return;
+	}
+	hostnet_flow_kick(f);
+	hostnet_flow_put(f);
 }
 
-static void hostnet_listener_work(struct work_struct *work)
+static void hostnet_inbound_event(struct darwin_hostsock_client *client,
+				  unsigned int ready)
 {
-	struct hostnet_listener *l = container_of(work, struct hostnet_listener,
-						  work);
-
-	for (;;) {
-		struct darwin_uml_hsock_address peer;
-		int id = darwin_uml_hsock_accept(l->id, &peer);
-
-		if (id == -EAGAIN) {
-			darwin_uml_hsock_arm(l->id, DARWIN_UML_HSOCK_READABLE);
-			return;
-		}
-		if (id < 0)
-			return;
-		hostnet_inbound(l, id, &peer);
-	}
+	queue_work(world->wq, &world->inbound_work);
 }
 
-static struct hostnet_listener *hostnet_listener_open(int family, u16 port,
-						      bool v6only)
+/* Takes the host's queued inbound sockets. */
+static void hostnet_inbound_work(struct work_struct *work)
 {
-	struct darwin_uml_hsock_address any = {
-		.family = family == AF_INET6 ? DARWIN_UML_HSOCK_INET6 :
-			DARWIN_UML_HSOCK_INET,
-		.port = htons(port),
-	};
-	struct hostnet_listener *l = kzalloc(sizeof(*l), GFP_KERNEL);
-	s32 on = 1;
-	s32 only = v6only;
-	int error;
+	struct darwin_uml_hsock_inbound batch[16];
+	int count;
+	int index;
 
-	if (!l)
-		return NULL;
-	l->family = family;
-	l->port = port;
-	l->v6only = v6only;
-	l->client.event = hostnet_listener_event;
-	INIT_WORK(&l->work, hostnet_listener_work);
-	l->id = darwin_uml_hsock_open(any.family, DARWIN_UML_HSOCK_STREAM);
-	if (l->id < 0) {
-		kfree(l);
-		return NULL;
-	}
-	darwin_uml_hsock_set_option(l->id, DARWIN_UML_HSOCK_OPT_REUSEADDR, &on,
-				    sizeof(on));
-	if (family == AF_INET6)
-		darwin_uml_hsock_set_option(l->id,
-					    DARWIN_UML_HSOCK_OPT_IPV6_V6ONLY,
-					    &only, sizeof(only));
-	error = darwin_uml_hsock_bind(l->id, &any);
-	if (!error)
-		error = darwin_uml_hsock_listen(l->id, 128);
-	if (!error)
-		error = darwin_hostsock_register(l->id, &l->client);
-	if (error) {
-		pr_notice_ratelimited("Darwin host network: cannot listen on "
-				      "the host's port %u (%d)\n", port, error);
-		darwin_uml_hsock_close(l->id);
-		kfree(l);
-		return NULL;
-	}
-	darwin_uml_hsock_arm(l->id, DARWIN_UML_HSOCK_READABLE);
-	return l;
-}
+	do {
+		count = darwin_uml_hsock_inbound(batch, ARRAY_SIZE(batch));
+		for (index = 0; index < count; ++index) {
+			const struct darwin_uml_hsock_inbound *in = &batch[index];
 
-static void hostnet_listener_close(struct hostnet_listener *l)
-{
-	darwin_hostsock_unregister(l->id);
-	synchronize_rcu();
-	cancel_work_sync(&l->work);
-	darwin_uml_hsock_close(l->id);
-	kfree(l);
-}
-
-static void hostnet_listen_work(struct work_struct *work)
-{
-	LIST_HEAD(requests);
-	struct hostnet_guest_listener *request, *next;
-
-	spin_lock_bh(&world->requests_lock);
-	list_splice_init(&world->requests, &requests);
-	spin_unlock_bh(&world->requests_lock);
-
-	mutex_lock(&world->listen_lock);
-	list_for_each_entry_safe(request, next, &requests, node) {
-		struct hostnet_guest_listener *known = NULL, *g;
-		struct hostnet_listener *l, *found = NULL;
-
-		list_del(&request->node);
-		list_for_each_entry(g, &world->guest_listeners, node)
-			if (g->sk == request->sk)
-				known = g;
-		if (!request->listening) {
-			kfree(request);
-			if (!known)
-				continue;
-			request = known;
-			list_del(&known->node);
+			if (in->type == DARWIN_UML_HSOCK_STREAM)
+				hostnet_inbound_stream(in->socket, &in->peer,
+						       in->port);
+			else if (in->type == DARWIN_UML_HSOCK_DGRAM)
+				hostnet_inbound_datagram(in->socket, &in->peer,
+							 in->port);
+			else
+				darwin_uml_hsock_close(in->socket);
 		}
-		list_for_each_entry(l, &world->listeners, node)
-			if (l->family == request->family &&
-			    l->port == request->port &&
-			    l->v6only == request->v6only)
-				found = l;
-		if (request->listening) {
-			if (known) {
-				kfree(request);
-				continue;
-			}
-			if (!found) {
-				found = hostnet_listener_open(request->family,
-							      request->port,
-							      request->v6only);
-				if (found)
-					list_add(&found->node, &world->listeners);
-			}
-			if (found)
-				found->users++;
-			list_add(&request->node, &world->guest_listeners);
-			continue;
-		}
-		if (found && !--found->users) {
-			list_del(&found->node);
-			hostnet_listener_close(found);
-		}
-		kfree(request);
-	}
-	mutex_unlock(&world->listen_lock);
+	} while (count == ARRAY_SIZE(batch));
 }
 
 /* --- hostnet0 ---------------------------------------------------------- */
@@ -2053,13 +1802,9 @@ int hostnet_proxy_init(const struct hostnet_snapshot *snapshot)
 		return -ENOMEM;
 	spin_lock_init(&w->lock);
 	hash_init(w->flows);
-	mutex_init(&w->listen_lock);
-	INIT_LIST_HEAD(&w->listeners);
-	INIT_LIST_HEAD(&w->guest_listeners);
-	spin_lock_init(&w->requests_lock);
-	INIT_LIST_HEAD(&w->requests);
-	INIT_WORK(&w->listen_work, hostnet_listen_work);
 	INIT_WORK(&w->accept_work, hostnet_accept_work);
+	INIT_WORK(&w->inbound_work, hostnet_inbound_work);
+	w->inbound_client.event = hostnet_inbound_event;
 	INIT_DELAYED_WORK(&w->collect, hostnet_collect);
 	mutex_init(&w->datagram_lock);
 	w->datagram = kvmalloc(HOSTNET_DATAGRAM, GFP_KERNEL);
@@ -2113,6 +1858,14 @@ int hostnet_proxy_init(const struct hostnet_snapshot *snapshot)
 		return error;
 	}
 	queue_delayed_work(w->wq, &w->collect, HOSTNET_COLLECT_INTERVAL);
+	/* What the host queued before the proxy was here has no event to
+	 * come: the first work takes it. */
+	error = darwin_hostsock_register(DARWIN_UML_HSOCK_INBOUND_QUEUE,
+					 &w->inbound_client);
+	if (error)
+		pr_warn("Darwin host network: no port forwards (%d)\n", error);
+	else
+		queue_work(w->wq, &w->inbound_work);
 
 	error = rtnl_link_register(&hostnet_link_ops);
 	if (error)

@@ -5,7 +5,6 @@
 #include <linux/netdevice.h>
 #include <linux/in6.h>
 
-struct sock;
 struct fib6_config;
 
 /*
@@ -52,39 +51,6 @@ int darwin_hostnet_route6_del(struct fib6_config *cfg);
 static inline bool darwin_hostnet_mirror(const struct net_device *dev)
 {
 	return false;
-}
-#endif
-
-struct darwin_uml_hsock_address;
-struct sockaddr_storage;
-struct socket;
-
-#if IS_ENABLED(CONFIG_UML_DARWIN_HOST_PROXY)
-/* A TCP socket of the guest starts or stops listening: the proxy listens on
- * the host for it, unless darwin_net.proxy_listeners=0.  Called with the
- * socket locked. */
-void darwin_hostnet_listening(struct sock *sk, bool listening);
-/* An unconnected TCP (`stream`) or UDP socket of the proxy's namespace that
- * stands for `peer`, a peer of the host, bound to its address (the router's
- * for one on the host's loopback); connecting it to `destination` reaches
- * `port` of the guest's address through hostnet0.  Returns the address
- * length, or -ENETUNREACH outside tproxy mode or another negated errno. */
-int darwin_hostnet_inbound_socket(bool stream,
-				  const struct darwin_uml_hsock_address *peer,
-				  __be16 port, struct socket **sockp,
-				  struct sockaddr_storage *destination);
-#else
-static inline void darwin_hostnet_listening(struct sock *sk, bool listening)
-{
-}
-
-static inline int
-darwin_hostnet_inbound_socket(bool stream,
-			      const struct darwin_uml_hsock_address *peer,
-			      __be16 port, struct socket **sockp,
-			      struct sockaddr_storage *destination)
-{
-	return -ENETUNREACH;
 }
 #endif
 

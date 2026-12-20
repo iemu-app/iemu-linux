@@ -128,6 +128,7 @@ static_assert(sizeof(struct darwin_uml_hsock_address) == 28);
 static_assert(sizeof(struct darwin_uml_hsock_linger) == 8);
 static_assert(sizeof(struct darwin_uml_hsock_event) == 8);
 static_assert(sizeof(struct darwin_uml_hsock_error) == 68);
+static_assert(sizeof(struct darwin_uml_hsock_inbound) == 40);
 
 static struct darwin_hostsock *hostsock_of(struct socket *sock)
 {

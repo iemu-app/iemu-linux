@@ -16,13 +16,6 @@
  * guest's policy need not grant the kernel's domain sockets.  It lives in
  * the initial network namespace.
  *
- * An inbound socket (DARWIN_UML_GSOCK_INBOUND) is no user's: it carries a
- * peer of the host into the guest, as the host's port forwards do.  It is
- * the tproxy proxy's socket in its own namespace, bound to the peer's
- * address and connected to the guest's address through hostnet0
- * (darwin_hostnet_inbound_socket()), so the guest receives the connection
- * or datagrams as it receives the network's.
- *
  * The host queues an open; this driver reads the request, opens and
  * connects the socket and reports the connect's end, then moves bytes both
  * ways, passes on each side's end of stream, and closes once both ended or
@@ -43,13 +36,12 @@
 #include <linux/uidgid.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
-#include <net/darwin_hostnet.h>
 #include <net/sock.h>
 #include <net/tcp.h>
 #include <darwin_guestsock.h>
 #include <irq_kern.h>
 
-static_assert(sizeof(struct darwin_uml_gsock_request) == 68);
+static_assert(sizeof(struct darwin_uml_gsock_request) == 36);
 
 #define GSOCK_EVENTS 64
 #define GSOCK_BUFFER (64 * 1024)
@@ -354,22 +346,19 @@ static void gsock_open(int id)
 {
 	struct darwin_uml_gsock_request request;
 	struct sockaddr_storage address;
-	const struct cred *old = NULL;
+	const struct cred *old;
 	struct socket *sock;
 	struct file *file;
 	struct gsock *g;
-	bool inbound;
 	int length;
 	int error;
 
 	error = darwin_uml_gsock_request(id, &request);
 	if (error)
 		return;
-	inbound = request.flags & DARWIN_UML_GSOCK_INBOUND;
-	length = inbound ? 0 : gsock_address(&request.peer, &address);
-	if (length < 0 || (request.flags & ~DARWIN_UML_GSOCK_INBOUND) ||
-	    (request.type != DARWIN_UML_HSOCK_STREAM &&
-	     request.type != DARWIN_UML_HSOCK_DGRAM)) {
+	length = gsock_address(&request.peer, &address);
+	if (length < 0 || (request.type != DARWIN_UML_HSOCK_STREAM &&
+			   request.type != DARWIN_UML_HSOCK_DGRAM)) {
 		darwin_uml_gsock_connected(id, -EINVAL);
 		return;
 	}
@@ -383,12 +372,11 @@ static void gsock_open(int id)
 	g->stream = request.type == DARWIN_UML_HSOCK_STREAM;
 	INIT_WORK(&g->work, gsock_work);
 	INIT_WORK(&g->free_work, gsock_free);
-	g->cred = inbound ? NULL : gsock_cred(request.uid);
+	g->cred = gsock_cred(request.uid);
 	g->up = kvmalloc(GSOCK_BUFFER, GFP_KERNEL);
 	g->down = kvmalloc(GSOCK_BUFFER, GFP_KERNEL);
-	if ((!inbound && !g->cred) || !g->up || !g->down) {
-		darwin_uml_gsock_connected(id, inbound || g->cred ? -ENOMEM :
-					   -EINVAL);
+	if (!g->cred || !g->up || !g->down) {
+		darwin_uml_gsock_connected(id, g->cred ? -ENOMEM : -EINVAL);
 		gsock_put(g);
 		return;
 	}
@@ -398,25 +386,15 @@ static void gsock_open(int id)
 		return;
 	}
 
-	if (inbound) {
-		/* The proxy's stand-in for the host's peer. */
-		length = darwin_hostnet_inbound_socket(g->stream,
-						       &request.source,
-						       request.peer.port, &sock,
-						       &address);
-		error = min(length, 0);
-	} else {
-		/* The socket, its file and its connect are the user's. */
-		old = override_creds(g->cred);
-		error = sock_create_kern(&init_net, address.ss_family,
-					 g->stream ? SOCK_STREAM : SOCK_DGRAM,
-					 g->stream ? IPPROTO_TCP : IPPROTO_UDP,
-					 &sock);
-		if (!error) {
-			error = BPF_CGROUP_RUN_PROG_INET_SOCK(sock->sk);
-			if (error)
-				sock_release(sock);
-		}
+	/* The socket, its file and its connect are the user's. */
+	old = override_creds(g->cred);
+	error = sock_create_kern(&init_net, address.ss_family,
+				 g->stream ? SOCK_STREAM : SOCK_DGRAM,
+				 g->stream ? IPPROTO_TCP : IPPROTO_UDP, &sock);
+	if (!error) {
+		error = BPF_CGROUP_RUN_PROG_INET_SOCK(sock->sk);
+		if (error)
+			sock_release(sock);
 	}
 	if (!error) {
 		file = sock_alloc_file(sock, O_NONBLOCK, NULL);
@@ -437,8 +415,7 @@ static void gsock_open(int id)
 					       length, O_NONBLOCK);
 		}
 	}
-	if (old)
-		revert_creds(old);
+	revert_creds(old);
 
 	if (error == -EINPROGRESS) {
 		gsock_kick(g);
