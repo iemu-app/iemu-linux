@@ -57,7 +57,8 @@ static inline bool darwin_hostnet_mirror(const struct net_device *dev)
 
 #if IS_ENABLED(CONFIG_UML_DARWIN_HOST_PROXY)
 /* A TCP socket of the guest starts or stops listening: the proxy listens on
- * the host for it.  Called with the socket locked. */
+ * the host for it, unless darwin_net.proxy_listeners=0.  Called with the
+ * socket locked. */
 void darwin_hostnet_listening(struct sock *sk, bool listening);
 #else
 static inline void darwin_hostnet_listening(struct sock *sk, bool listening)

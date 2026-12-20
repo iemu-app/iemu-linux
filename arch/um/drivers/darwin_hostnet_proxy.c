@@ -30,7 +30,9 @@
  * rule keeps a wildcard listener on the host's loopback unless it allows
  * the network) and turns each connection it accepts into one from the
  * peer's address that enters the guest through hostnet0; a peer on the
- * host's loopback appears as the router.
+ * host's loopback appears as the router.  darwin_net.proxy_listeners=0
+ * turns these listeners off, so that nothing outside reaches a service of
+ * the guest unless the host forwards a port to it.
  *
  * hostnet0 answers DHCP with the IPv4 address of the host's primary
  * interface, as a hostmirror device does, and router solicitations with
@@ -47,6 +49,7 @@
 #include <linux/ip.h>
 #include <linux/ipv6.h>
 #include <linux/jhash.h>
+#include <linux/moduleparam.h>
 #include <linux/net.h>
 #include <linux/netfilter.h>
 #include <linux/netfilter_ipv4.h>
@@ -199,6 +202,15 @@ struct hostnet_world {
 
 static struct hostnet_world *world;
 static struct rtnl_link_ops hostnet_link_ops;
+
+/* Whether the proxy listens on the host for the guest's TCP listeners. */
+static bool hostnet_proxy_listeners = true;
+
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "darwin_net."
+module_param_named(proxy_listeners, hostnet_proxy_listeners, bool, 0444);
+MODULE_PARM_DESC(proxy_listeners,
+		 "In tproxy mode, listen on the host for the guest's TCP listeners");
 
 static void hostnet_flow_work(struct work_struct *work);
 static void hostnet_flow_free(struct work_struct *work);
@@ -1235,7 +1247,8 @@ void darwin_hostnet_listening(struct sock *sk, bool listening)
 	struct net_device *dev;
 	bool reached;
 
-	if (!world || sk->sk_protocol != IPPROTO_TCP ||
+	if (!world || !hostnet_proxy_listeners ||
+	    sk->sk_protocol != IPPROTO_TCP ||
 	    (sk->sk_family != AF_INET && sk->sk_family != AF_INET6))
 		return;
 	if (listening) {
