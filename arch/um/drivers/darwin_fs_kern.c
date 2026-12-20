@@ -148,6 +148,8 @@ struct darwinfs_inode {
 	/* Serializes opening the host handle. */
 	struct mutex lock;
 	int file;
+	/* The host file's birth time, part of its identity; under i_lock, since
+	 * a change of the guest's can move it (darwinfs_follow_btime()). */
 	struct timespec64 btime;
 	/* The guest's changes to the host's file under way; those begun, and
 	 * as many as had begun when the host's attributes were last taken, at
@@ -687,15 +689,24 @@ static umode_t darwinfs_file_type(const struct darwin_uml_hfs_attributes *a)
 	return S_ISDIR(a->mode) ? S_IFDIR : S_IFREG;
 }
 
+static struct timespec64 darwinfs_btime(struct inode *inode)
+{
+	struct timespec64 btime;
+
+	spin_lock(&inode->i_lock);
+	btime = DARWINFS_I(inode)->btime;
+	spin_unlock(&inode->i_lock);
+	return btime;
+}
+
 static int darwinfs_test(struct inode *inode, void *data)
 {
 	const struct darwin_uml_hfs_attributes *a = data;
-	const struct darwinfs_inode *info = DARWINFS_I(inode);
+	struct timespec64 btime = darwinfs_btime(inode);
 
 	return inode->i_ino == a->inode &&
 	       (inode->i_mode & S_IFMT) == darwinfs_file_type(a) &&
-	       info->btime.tv_sec == a->btime_sec &&
-	       info->btime.tv_nsec == a->btime_nsec;
+	       btime.tv_sec == a->btime_sec && btime.tv_nsec == a->btime_nsec;
 }
 
 static int darwinfs_set(struct inode *inode, void *data)
@@ -1961,6 +1972,41 @@ static int darwinfs_change(struct dentry *dentry,
 	return error;
 }
 
+/*
+ * The host moves a file's birth time back to any earlier modification time it
+ * is given.  A guest whose clock is behind the host's gives one when it first
+ * truncates a file it has just made, and a guest that copies a file's times
+ * gives older ones.  The inode takes the host's new birth time, or the next
+ * open would find the name naming another file (-EOPENSTALE).  An open that
+ * can look the name up again survives that; the backing file of a FUSE
+ * passthrough open, which the kernel reopens by its path, does not.
+ */
+static void darwinfs_follow_btime(struct inode *inode, struct dentry *dentry,
+				  int handle)
+{
+	struct darwin_uml_hfs_attributes a;
+	char *buffer;
+	char *path;
+	int error;
+
+	if (handle >= 0) {
+		error = host_fgetattr(handle, &a);
+	} else {
+		path = darwinfs_path(dentry, &buffer);
+		if (IS_ERR(path))
+			return;
+		error = host_getattr(DARWINFS_M(inode->i_sb)->share, path, &a);
+		darwinfs_put_path(buffer);
+	}
+	if (error || inode->i_ino != a.inode ||
+	    (inode->i_mode & S_IFMT) != darwinfs_file_type(&a))
+		return;
+	spin_lock(&inode->i_lock);
+	DARWINFS_I(inode)->btime.tv_sec = a.btime_sec;
+	DARWINFS_I(inode)->btime.tv_nsec = a.btime_nsec;
+	spin_unlock(&inode->i_lock);
+}
+
 /* The full mode, owner and group a change of any of them stores. */
 static void darwinfs_ownership(struct inode *inode,
 			       struct darwin_uml_hfs_change *change,
@@ -2189,9 +2235,14 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		}
 	}
 	if (change.valid) {
+		struct timespec64 btime = darwinfs_btime(inode);
+
 		error = darwinfs_change(dentry, &change);
 		if (error)
 			goto out;
+		if ((change.valid & DARWIN_UML_HFS_CHANGE_MTIME) &&
+		    timespec64_compare(&attr->ia_mtime, &btime) < 0)
+			darwinfs_follow_btime(inode, dentry, handle);
 	}
 	if ((valid & ATTR_SIZE) && attr->ia_size != i_size_read(inode))
 		truncate_setsize(inode, attr->ia_size);
@@ -2226,7 +2277,7 @@ static int darwinfs_getattr(struct mnt_idmap *idmap, const struct path *path,
 		darwinfs_sync_data(inode);
 	generic_fillattr(idmap, request_mask, inode, stat);
 	stat->result_mask |= STATX_BTIME;
-	stat->btime = DARWINFS_I(inode)->btime;
+	stat->btime = darwinfs_btime(inode);
 	return 0;
 }
 
