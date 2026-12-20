@@ -105,6 +105,15 @@ static inline long seccomp_get_metadata(struct task_struct *task,
 }
 #endif /* CONFIG_SECCOMP_FILTER && CONFIG_CHECKPOINT_RESTORE */
 
+#ifdef CONFIG_SECCOMP_FILTER
+extern bool seccomp_cached_allow(int this_syscall);
+#else
+static inline bool seccomp_cached_allow(int this_syscall)
+{
+	return false;
+}
+#endif
+
 #ifdef CONFIG_SECCOMP_CACHE_DEBUG
 struct seq_file;
 struct pid_namespace;

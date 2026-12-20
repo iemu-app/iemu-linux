@@ -430,6 +430,34 @@ static u32 seccomp_run_filters(const struct seccomp_data *sd,
 	}
 	return ret;
 }
+
+/**
+ * seccomp_cached_allow - whether current's filters allow a system call
+ *			  whatever its arguments
+ * @this_syscall: the system call's number in the task's current ABI
+ *
+ * For a port that answers some system calls outside the system call path:
+ * true only when the task is in SECCOMP_MODE_FILTER and the action cache
+ * allows @this_syscall for the task's architecture, so that
+ * seccomp_run_filters() would allow it without running a filter. The caller
+ * has found SYSCALL_WORK_SECCOMP set.
+ */
+bool seccomp_cached_allow(int this_syscall)
+{
+	struct seccomp_data sd = {
+		.nr = this_syscall,
+		.arch = syscall_get_arch(current),
+	};
+	struct seccomp_filter *f;
+
+	/* The mode, and the filter set before it, are visible once the work
+	 * flag is (seccomp_assign_mode()). */
+	smp_rmb();
+	if (READ_ONCE(current->seccomp.mode) != SECCOMP_MODE_FILTER)
+		return false;
+	f = READ_ONCE(current->seccomp.filter);
+	return f && seccomp_cache_check_allow(f, &sd);
+}
 #endif /* CONFIG_SECCOMP_FILTER */
 
 static inline bool seccomp_may_assign_mode(unsigned long seccomp_mode)
