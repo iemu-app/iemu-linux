@@ -14,10 +14,14 @@
 #define DARWIN_UML_GSOCK_WRITABLE 0x04u
 #define DARWIN_UML_GSOCK_HANGUP 0x08u
 
+#define DARWIN_UML_GSOCK_INBOUND 0x1u
+
 struct darwin_uml_gsock_request {
 	u32 uid;
 	u32 type;
 	struct darwin_uml_hsock_address peer;
+	u32 flags;
+	struct darwin_uml_hsock_address source;
 };
 
 int darwin_uml_gsock_irq_fd(void);

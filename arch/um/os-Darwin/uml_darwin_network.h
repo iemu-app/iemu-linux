@@ -229,12 +229,28 @@ struct darwin_uml_hnet_route {
 /* The host closed its side: the guest socket closes. */
 #define DARWIN_UML_GSOCK_HANGUP 0x08u
 
+/* The request's socket carries a peer of the host into the guest
+ * (darwin_uml_gsock_request.flags). */
+#define DARWIN_UML_GSOCK_INBOUND 0x1u
+
 /* `type` is DARWIN_UML_HSOCK_STREAM or _DGRAM; `uid` the Linux user the
- * socket belongs to, its group the same number. */
+ * socket belongs to, its group the same number.
+ *
+ * With DARWIN_UML_GSOCK_INBOUND in `flags` the socket is no user's: it
+ * carries a connection or the datagrams that `source`, a peer of the host,
+ * sent to the host into the guest through hostnet0 (tproxy mode), as the
+ * network's own packets enter. They come from source's address (the
+ * router's, for a peer on the host's loopback or at the guest's own
+ * address) to `peer.port` of the guest's address of source's family, so the
+ * guest's PREROUTING, INPUT and listening socket see a peer of the network.
+ * `uid` and peer's address are ignored; a run without the proxy refuses the
+ * request with -ENETUNREACH. Without it `source` is ignored. */
 struct darwin_uml_gsock_request {
 	uint32_t uid;
 	uint32_t type;
 	struct darwin_uml_hsock_address peer;
+	uint32_t flags;
+	struct darwin_uml_hsock_address source;
 };
 
 #ifdef __cplusplus
