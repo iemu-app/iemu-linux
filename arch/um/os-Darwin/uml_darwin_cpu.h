@@ -38,6 +38,24 @@ unsigned long darwin_uml_guest_sme_vector_length(void);
 const char *darwin_uml_guest_cpu_model_name(void);
 int darwin_uml_static_guest_interrupt_sequence(
 	const unsigned int *sequence, unsigned int snapshot);
+/* Names the kernel's answerer of quick system calls (struct
+ * darwin_uml_quick_system_call), from bridge ABI 37; null stops the asking.
+ * Returns 0.
+ *
+ * At an SVC of an AArch64 or AArch32 task the host calls the handler before
+ * it ends the run, unless the run retires one instruction at a time or the
+ * task is in streaming mode. The handler runs on the calling vCPU's thread,
+ * inside the darwin_uml_enter_guest() of the task that made the call, between
+ * that call and the next instruction: it must not block, enter the guest or
+ * call darwin_uml_static_guest_interrupt_sequence(). When it returns 1 the
+ * host makes the stores, all or none: if the task cannot write every byte of
+ * them without a fault, it makes none and the call takes the ordinary path,
+ * so an answer is only a proposal and the kernel's state must not change for
+ * it. Otherwise it sets the return register (R0 to the low 32 bits of an
+ * AArch32 task's result, zero above) and continues at the next instruction.
+ * When it returns 0 the run ends with DARWIN_UML_EVENT_SYSCALL. */
+int darwin_uml_static_guest_quick_system_calls(
+	darwin_uml_quick_system_call_handler handler);
 
 #ifdef __cplusplus
 }

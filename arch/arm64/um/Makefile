@@ -3,7 +3,7 @@
 obj-y := bugs.o delay.o fault.o mem.o mmap.o ptrace.o registers.o setjmp.o \
 	signal.o subarch.o syscall_table.o syscalls.o sysrq.o tls.o
 ifeq ($(CONFIG_UML_X86_64_USERSPACE_ONLY),)
-obj-y += pauth.o
+obj-y += pauth.o quick_syscall.o
 endif
 obj-$(CONFIG_UML_ARM64_SME) += sme.o sme_signal.o
 obj-$(CONFIG_UML_ARM64_TAGGED_ADDR_ABI) += tagged_addr.o

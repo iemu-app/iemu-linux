@@ -218,6 +218,42 @@ struct darwin_uml_guest_sme_registers {
 #define DARWIN_UML_GUEST_SME_STATE_SIZE(svl) \
 	(DARWIN_UML_GUEST_SME_ZT0_OFFSET(svl) + DARWIN_UML_GUEST_SME_ZT0_SIZE)
 
+/* A system call that the host asks the kernel to answer at the SVC, without
+ * ending the engine's run (darwin_uml_static_guest_quick_system_calls()),
+ * from bridge ABI 37.
+ *
+ * The host fills number (x8, or R7 of an AArch32 task), arguments (x0-x5, or
+ * R0-R5 zero-extended) and aarch32 (1 for an AArch32 task, else 0). A kernel
+ * that answers sets result, the value of the return register, and the
+ * store_count stores the call makes to the task's memory, in order: size
+ * bytes (1 to DARWIN_UML_QUICK_STORE_BYTES) of bytes at the task's virtual
+ * address. */
+enum {
+	DARWIN_UML_QUICK_STORES = 2,
+	DARWIN_UML_QUICK_STORE_BYTES = 16,
+};
+
+struct darwin_uml_quick_store {
+	darwin_uml_abi_u64 address;
+	darwin_uml_abi_u32 size;
+	darwin_uml_abi_u32 padding;
+	darwin_uml_abi_u8 bytes[DARWIN_UML_QUICK_STORE_BYTES];
+};
+
+struct darwin_uml_quick_system_call {
+	darwin_uml_abi_u64 number;
+	darwin_uml_abi_u64 arguments[6];
+	darwin_uml_abi_u32 aarch32;
+	darwin_uml_abi_u32 store_count;
+	darwin_uml_abi_u64 result;
+	struct darwin_uml_quick_store stores[DARWIN_UML_QUICK_STORES];
+};
+
+/* Returns 1 when the kernel answers the call, 0 when the call must take the
+ * ordinary path (DARWIN_UML_EVENT_SYSCALL). */
+typedef int (*darwin_uml_quick_system_call_handler)(
+	struct darwin_uml_quick_system_call *call);
+
 /* Layout constants make the native and kernel-side checks independent of a
  * compiler's spelling of the corresponding structures. */
 #define DARWIN_UML_ABI_GUEST_REGISTERS_DISPATCH_FLAGS_OFFSET 268U
@@ -234,6 +270,10 @@ struct darwin_uml_guest_sme_registers {
 #define DARWIN_UML_ABI_GUEST_SME_REGISTERS_SIZE 24U
 /* The fp_size an arm64 task passes to darwin_uml_enter_guest(). */
 #define DARWIN_UML_ABI_GUEST_ARM64_TAIL_SIZE 552U
+#define DARWIN_UML_ABI_QUICK_STORE_SIZE 32U
+#define DARWIN_UML_ABI_QUICK_SYSTEM_CALL_RESULT_OFFSET 64U
+#define DARWIN_UML_ABI_QUICK_SYSTEM_CALL_STORES_OFFSET 72U
+#define DARWIN_UML_ABI_QUICK_SYSTEM_CALL_SIZE 136U
 
 #if defined(__cplusplus)
 #include <stddef.h>
@@ -275,6 +315,14 @@ static_assert(DARWIN_UML_ABI_GUEST_ARM64_TAIL_SIZE ==
 		DARWIN_UML_ABI_GUEST_SME_REGISTERS_OFFSET +
 		DARWIN_UML_ABI_GUEST_SME_REGISTERS_SIZE);
 static_assert(DARWIN_UML_GUEST_SME_STATE_SIZE(64) == 6336);
+static_assert(sizeof(struct darwin_uml_quick_store) ==
+		DARWIN_UML_ABI_QUICK_STORE_SIZE);
+static_assert(offsetof(struct darwin_uml_quick_system_call, result) ==
+		DARWIN_UML_ABI_QUICK_SYSTEM_CALL_RESULT_OFFSET);
+static_assert(offsetof(struct darwin_uml_quick_system_call, stores) ==
+		DARWIN_UML_ABI_QUICK_SYSTEM_CALL_STORES_OFFSET);
+static_assert(sizeof(struct darwin_uml_quick_system_call) ==
+		DARWIN_UML_ABI_QUICK_SYSTEM_CALL_SIZE);
 #endif
 
 #endif
