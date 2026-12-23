@@ -277,6 +277,7 @@ struct virtio_video_device {
 	wait_queue_head_t wq;
 
 	struct kmem_cache *vbufs;
+	char vbufs_name[48];	/* SLUB may read it until the end of the boot */
 	struct virtio_video_event *evts;
 
 	struct idr resource_idr;

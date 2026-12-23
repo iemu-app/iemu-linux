@@ -336,17 +336,17 @@ virtio_video_get_vbuf(struct virtio_video_device *vvd, int size, int resp_size,
 
 int virtio_video_alloc_vbufs(struct virtio_video_device *vvd)
 {
-	char name[48];
-
 	/*
 	 * A decoder and an encoder are two devices of this driver, and a slab
 	 * cache that does not merge with another, as with slab_debug, needs a
-	 * name of its own.
+	 * name of its own. When the cache does merge while the kernel boots,
+	 * SLUB keeps the pointer to the name and reads it once sysfs is up, so
+	 * the name lives as long as the device.
 	 */
-	snprintf(name, sizeof(name), "virtio-video-%s-vbufs",
-		 dev_name(&vvd->vdev->dev));
+	snprintf(vvd->vbufs_name, sizeof(vvd->vbufs_name),
+		 "virtio-video-%s-vbufs", dev_name(&vvd->vdev->dev));
 	vvd->vbufs =
-		kmem_cache_create(name, VBUFFER_SIZE,
+		kmem_cache_create(vvd->vbufs_name, VBUFFER_SIZE,
 				  __alignof__(struct virtio_video_vbuffer), 0,
 				  NULL);
 	if (!vvd->vbufs)
