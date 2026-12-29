@@ -18,7 +18,9 @@
  * created in a directory with FS_PROJINHERIT_FL takes the directory's project.
  *
  * Every operation names its file by its path beneath the share, as hostfs
- * does, and the host resolves it without following a host symbolic link.
+ * does, and the host resolves it without following a host symbolic link.  A
+ * file that was removed while it is open has no path: its data stays the host
+ * handle's, and what the guest changes of its attributes the inode's alone.
  * Data goes through the page cache: write() writes through to the host before
  * it returns, and mapped pages are written back.  An inode keeps one host
  * handle from its first open until it is evicted, so it outlives renames and
@@ -214,6 +216,8 @@ struct darwinfs_write {
 };
 
 static struct kmem_cache *darwinfs_inode_cache;
+
+static int darwinfs_test(struct inode *inode, void *data);
 
 static const struct inode_operations darwinfs_file_iops;
 static const struct inode_operations darwinfs_dir_iops;
@@ -502,7 +506,7 @@ static int host_removexattr(int share, const char *path, const char *name)
 
 /* The dentry's path beneath the share in a __getname() buffer, without the
  * leading '/': the empty string for the root. */
-static char *darwinfs_path(struct dentry *dentry, char **buffer)
+static char *darwinfs_name(struct dentry *dentry, char **buffer)
 {
 	char *path;
 
@@ -522,6 +526,46 @@ static void darwinfs_put_path(char *buffer)
 {
 	if (buffer)
 		__putname(buffer);
+}
+
+/*
+ * The path of the file `dentry` names.  A file that is open outlives its name:
+ * once it is removed, or a rename puts another in its place, the dentry's path
+ * names no file, or that other one.  The path is then another link's that the
+ * guest holds, or the dentry's own where the host says it is still the file's,
+ * since the VFS also drops a name that could not be checked; without either
+ * the file has no path to use, which is -ENOENT.
+ */
+static char *darwinfs_path(struct dentry *dentry, char **buffer)
+{
+	struct inode *inode = d_inode(dentry);
+	struct darwin_uml_hfs_attributes a;
+	struct dentry *alias = NULL;
+	char *path;
+
+	if (!inode || !d_unlinked(dentry))
+		return darwinfs_name(dentry, buffer);
+	*buffer = NULL;
+	if (!inode->i_nlink)
+		return ERR_PTR(-ENOENT);
+	/* A directory has one dentry, which d_find_alias() finds unhashed. */
+	if (!S_ISDIR(inode->i_mode))
+		alias = d_find_alias(inode);
+	if (alias) {
+		path = darwinfs_name(alias, buffer);
+		dput(alias);
+		return path;
+	}
+	path = darwinfs_name(dentry, buffer);
+	if (IS_ERR(path))
+		return path;
+	if (host_getattr(DARWINFS_M(dentry->d_sb)->share, path, &a) ||
+	    !darwinfs_test(inode, &a)) {
+		darwinfs_put_path(*buffer);
+		*buffer = NULL;
+		return ERR_PTR(-ENOENT);
+	}
+	return path;
 }
 
 /* Attributes */
@@ -1957,6 +2001,10 @@ static int darwinfs_store_acl(struct inode *inode, struct dentry *dentry,
 	return error;
 }
 
+/*
+ * Changes the host's file.  A removed file has nobody left to read the
+ * attributes from the host, so they are the inode's alone.
+ */
 static int darwinfs_change(struct dentry *dentry,
 			   const struct darwin_uml_hfs_change *change)
 {
@@ -1965,6 +2013,9 @@ static int darwinfs_change(struct dentry *dentry,
 	int error;
 
 	path = darwinfs_path(dentry, &buffer);
+	if (path == ERR_PTR(-ENOENT) && !d_inode(dentry)->i_nlink &&
+	    !(change->valid & DARWIN_UML_HFS_CHANGE_SIZE))
+		return 0;
 	if (IS_ERR(path))
 		return PTR_ERR(path);
 	error = host_setattr(DARWINFS_M(dentry->d_sb)->share, path, change);
@@ -2229,6 +2280,9 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 					i_size_write(inode, size);
 				goto out;
 			}
+			/* The size holds even if the rest fails. */
+			if (attr->ia_size != i_size_read(inode))
+				truncate_setsize(inode, attr->ia_size);
 		} else {
 			change.valid |= DARWIN_UML_HFS_CHANGE_SIZE;
 			change.size = attr->ia_size;
@@ -2238,6 +2292,14 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		struct timespec64 btime = darwinfs_btime(inode);
 
 		error = darwinfs_change(dentry, &change);
+		/*
+		 * Without a path, as when the only link left is one the guest
+		 * does not hold, the file has the time the host cut it.
+		 */
+		if (error == -ENOENT && (valid & ATTR_SIZE) && handle >= 0 &&
+		    !(valid & (ATTR_MODE | ATTR_UID | ATTR_GID |
+			       ATTR_ATIME_SET | ATTR_MTIME_SET)))
+			error = 0;
 		if (error)
 			goto out;
 		if ((change.valid & DARWIN_UML_HFS_CHANGE_MTIME) &&
