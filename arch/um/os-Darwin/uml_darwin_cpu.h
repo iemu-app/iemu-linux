@@ -39,7 +39,7 @@ const char *darwin_uml_guest_cpu_model_name(void);
 int darwin_uml_static_guest_interrupt_sequence(
 	const unsigned int *sequence, unsigned int snapshot);
 /* Names the kernel's answerer of quick system calls (struct
- * darwin_uml_quick_system_call), from bridge ABI 37; null stops the asking.
+ * darwin_uml_quick_system_call), from bridge ABI 31; null stops the asking.
  * Returns 0.
  *
  * At an SVC of an AArch64 or AArch32 task the host calls the handler before

@@ -220,7 +220,7 @@ struct darwin_uml_guest_sme_registers {
 
 /* A system call that the host asks the kernel to answer at the SVC, without
  * ending the engine's run (darwin_uml_static_guest_quick_system_calls()),
- * from bridge ABI 37.
+ * from bridge ABI 31.
  *
  * The host fills number (x8, or R7 of an AArch32 task), arguments (x0-x5, or
  * R0-R5 zero-extended) and aarch32 (1 for an AArch32 task, else 0). A kernel
