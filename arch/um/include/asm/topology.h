@@ -16,6 +16,15 @@
 #define topology_core_cpumask(cpu)		cpu_possible_mask
 #endif
 
+/*
+ * The vCPUs share the host's cache as far as the guest can tell.  Saying so
+ * gives the scheduler a domain in which a woken task is put on an idle vCPU:
+ * without one it waits behind the vCPU it last ran on, whatever else is idle.
+ */
+#ifdef CONFIG_SCHED_MC
+#define cpu_coregroup_mask(cpu)			((void)(cpu), cpu_possible_mask)
+#endif
+
 #include <asm-generic/topology.h>
 
 #endif /* __UM_TOPOLOGY_H */
