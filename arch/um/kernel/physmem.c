@@ -5,19 +5,23 @@
 
 #include <linux/module.h>
 #include <linux/bitmap.h>
+#include <linux/blkdev.h>
 #include <linux/memblock.h>
 #include <linux/mm.h>
 #include <linux/page_reporting.h>
 #include <linux/pfn.h>
 #include <linux/scatterlist.h>
+#include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
+#include <asm/image_window.h>
 #include <asm/page.h>
 #include <asm/sections.h>
 #include <as-layout.h>
 #include <init.h>
 #include <kern.h>
 #include <kern_util.h>
+#include <mem.h>
 #include <mem_user.h>
 #include <os.h>
 
@@ -289,6 +293,138 @@ void map_memory(unsigned long virt, unsigned long phys, unsigned long len,
 	}
 }
 
+#ifdef UML_HOST_DARWIN
+/*
+ * The system disk's file in guest-physical memory.
+ *
+ * image_window=<size>,<file> adds <size> to the memory of mem= and maps <file>
+ * there, shared and read-only. Its pages have struct pages and kernel addresses
+ * as RAM has, are reserved, and hold what the file holds: a file system on the
+ * disk can give them to user space instead of reading them into RAM first. The
+ * host keeps them in its own file cache, which it can take back, and they are no
+ * part of what the guest commits. Without the file the addresses stay unused.
+ */
+static char *image_window_file __initdata;
+static unsigned long image_window_room;
+static unsigned long image_window_phys;
+static unsigned long image_window_pages;
+
+static int __init uml_image_window_setup(char *line, int *add)
+{
+	char *rest;
+
+	*add = 0;
+	/* The memory map ends with a whole block of the page allocator. */
+	image_window_room = ALIGN(memparse(line, &rest), SZ_4M);
+	if (*rest == ',')
+		image_window_file = rest + 1;
+	return 0;
+}
+
+__uml_setup("image_window=", uml_image_window_setup,
+"image_window=<size>,<file>\n"
+"    Map <file>, which a ubd device reads, into <size> bytes behind the\n"
+"    memory of mem=, so that its file system can use its pages in place.\n\n"
+);
+
+/* How much of physmem_size is the window and not RAM. */
+unsigned long uml_image_window_room(void)
+{
+	return image_window_room;
+}
+
+static void __init uml_image_window_map(unsigned long start, unsigned long len)
+{
+	unsigned long phys = len - image_window_room;
+	unsigned long long size;
+	int err;
+
+	if (!image_window_room)
+		return;
+	image_window_phys = __pa(start) + phys;
+	memblock_reserve(image_window_phys, image_window_room);
+	if (!image_window_file)
+		return;
+	err = os_file_size(image_window_file, &size);
+	if (err < 0 || !size || ALIGN(size, SZ_16K) > len - phys) {
+		os_warn("image_window: cannot hold \"%s\" (%d)\n",
+			image_window_file, err);
+		return;
+	}
+	err = os_map_image((void *)(start + phys), image_window_file,
+			   ALIGN(size, SZ_16K));
+	if (err < 0) {
+		os_warn("image_window: cannot map \"%s\" (%d)\n",
+			image_window_file, err);
+		return;
+	}
+	image_window_pages = DIV_ROUND_UP(size, PAGE_SIZE);
+	os_info("image_window: %lu MiB at %#lx\n",
+		image_window_pages >> (20 - PAGE_SHIFT), image_window_phys);
+}
+
+/* The window is none of the RAM the host commits. */
+static void __init uml_image_window_forget(unsigned long *uncommitted,
+					   unsigned long chunks,
+					   unsigned int chunk_shift)
+{
+	unsigned long first = image_window_phys >> chunk_shift;
+
+	if (image_window_room && first < chunks)
+		bitmap_clear(uncommitted, first, chunks - first);
+}
+
+/*
+ * The pages are always up to date and on no LRU list, where "unevictable" is
+ * what keeps the kernel from looking for them each time they are used.
+ */
+static int __init uml_image_window_init(void)
+{
+	struct page *page = pfn_to_page(PHYS_PFN(image_window_phys));
+	unsigned long index;
+
+	for (index = 0; index < image_window_pages; index++, page++) {
+		struct folio *folio = page_folio(page);
+
+		folio_mark_uptodate(folio);
+		folio_set_unevictable(folio);
+		folio_set_referenced(folio);
+	}
+	return 0;
+}
+core_initcall(uml_image_window_init);
+
+struct page *uml_image_window(struct block_device *bdev, unsigned long *pages)
+{
+	unsigned long long first = get_start_sect(bdev);
+
+	if (!image_window_pages || strcmp(bdev->bd_disk->disk_name, "ubda") ||
+	    !IS_ALIGNED(first, PAGE_SECTORS))
+		return NULL;
+	first >>= PAGE_SECTORS_SHIFT;
+	if (first >= image_window_pages)
+		return NULL;
+	*pages = min_t(unsigned long long, image_window_pages - first,
+		       bdev_nr_sectors(bdev) >> PAGE_SECTORS_SHIFT);
+	return pfn_to_page(PHYS_PFN(image_window_phys) + first);
+}
+
+bool uml_image_window_has(unsigned long pfn)
+{
+	return pfn - PHYS_PFN(image_window_phys) < image_window_pages;
+}
+#else
+struct page *uml_image_window(struct block_device *bdev, unsigned long *pages)
+{
+	return NULL;
+}
+
+bool uml_image_window_has(unsigned long pfn)
+{
+	return false;
+}
+#endif
+
 /**
  * setup_physmem() - Setup physical memory for UML
  * @start:	Start address of the physical kernel memory,
@@ -341,6 +477,9 @@ void __init setup_physmem(unsigned long start, unsigned long reserve_end,
 
 	memblock_add(__pa(start), len);
 	memblock_reserve(__pa(start), reserve);
+#ifdef UML_HOST_DARWIN
+	uml_image_window_map(start, len);
+#endif
 
 	min_low_pfn = PFN_UP(__pa(reserve_end));
 	max_low_pfn = min_low_pfn + (map_size >> PAGE_SHIFT);
@@ -451,6 +590,8 @@ void __init uml_physmem_commit_init(void)
 		panic("Darwin guest RAM: no chunk map for %lu chunks\n",
 		      physmem_chunks);
 	bitmap_fill(physmem_uncommitted, physmem_chunks);
+	uml_image_window_forget(physmem_uncommitted, physmem_chunks,
+				PAGE_SHIFT + UML_PHYSMEM_CHUNK_ORDER);
 }
 
 /*

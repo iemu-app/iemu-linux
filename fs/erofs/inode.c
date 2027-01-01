@@ -254,6 +254,10 @@ static int erofs_fill_inode(struct inode *inode)
 		if (erofs_is_fileio_mode(EROFS_SB(inode->i_sb)))
 			inode->i_mapping->a_ops = &erofs_fileio_aops;
 #endif
+#ifdef CONFIG_UML
+		if (S_ISREG(inode->i_mode) && erofs_inode_in_window(inode))
+			inode->i_fop = &erofs_window_file_fops;
+#endif
 	}
 
 	return err;

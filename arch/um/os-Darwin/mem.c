@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #include <os.h>
 #include "bridge.h"
@@ -17,6 +18,28 @@ int create_mem_file(unsigned long long length)
 		return -errno;
 	if (ftruncate(fd, (off_t)length) < 0) {
 		int error = -errno;
+		close(fd);
+		return error;
+	}
+	return fd;
+}
+
+/*
+ * Puts the first @length bytes of a host file in place of guest RAM at
+ * @address, shared and read-only. The range stays guest RAM to the rest of the
+ * host, which reaches it as it reaches the pages around it. Returns the
+ * descriptor the mapping holds on to, or a negative errno.
+ */
+int os_map_image(void *address, const char *file, unsigned long length)
+{
+	int fd = darwin_uml_open(file, O_RDONLY, 0);
+
+	if (fd < 0)
+		return -errno;
+	if (mmap(address, length, PROT_READ, MAP_FIXED | MAP_SHARED, fd, 0) ==
+	    MAP_FAILED) {
+		int error = -errno;
+
 		close(fd);
 		return error;
 	}

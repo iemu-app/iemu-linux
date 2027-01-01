@@ -99,6 +99,11 @@ struct erofs_xattr_prefix_item {
 
 struct erofs_sb_info {
 	struct erofs_device_info dif0;
+#ifdef CONFIG_UML
+	/* the image's blocks in guest-physical memory (window.c), or NULL */
+	struct page *window;
+	unsigned long window_blocks;
+#endif
 	struct erofs_mount_opts opt;	/* options */
 #ifdef CONFIG_EROFS_FS_ZIP
 	/* list for all registered superblocks, mainly for shrinker */
@@ -397,6 +402,12 @@ extern const struct inode_operations erofs_fast_symlink_iops;
 extern const struct inode_operations erofs_dir_iops;
 
 extern const struct file_operations erofs_file_fops;
+
+#ifdef CONFIG_UML
+extern const struct file_operations erofs_window_file_fops;
+void erofs_window_init(struct super_block *sb);
+bool erofs_inode_in_window(struct inode *inode);
+#endif
 extern const struct file_operations erofs_dir_fops;
 
 extern const struct iomap_ops z_erofs_iomap_report_ops;

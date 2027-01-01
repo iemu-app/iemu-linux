@@ -12,6 +12,7 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 
+#include <asm/image_window.h>
 #include <asm/tlbflush.h>
 #include <asm/cacheflush.h>
 #include <asm/mmu_context.h>
@@ -108,8 +109,9 @@ static unsigned int darwin_vma_protection(const struct vm_area_struct *vma)
  * is read-only, and a write through a private mapping copies the page first,
  * which leaves that mapping on an anonymous page.  The host shares what it
  * verified about the bytes of such a page between address spaces and about
- * no other.  The default is false: kernel mappings, absent or special PTEs,
- * anonymous pages, any other file system and DAX.
+ * no other.  A page of the system image itself (asm/image_window.h) is such a
+ * page without a page cache.  The default is false: kernel mappings, absent or
+ * special PTEs, anonymous pages, any other file system and DAX.
  *
  * The caller holds the page-table lock of @pteval and the mmap lock for
  * reading, and the decision is made from the PTE it read under that lock,
@@ -129,6 +131,8 @@ static bool darwin_pte_immutable(struct vm_area_struct *vma,
 	page = vm_normal_page(vma, address, pteval);
 	if (page == NULL)
 		return false;
+	if (uml_image_window_has(page_to_pfn(page)))
+		return true;
 	folio = page_folio(page);
 	if (folio_test_anon(folio) || !folio_test_uptodate(folio))
 		return false;

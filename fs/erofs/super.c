@@ -721,6 +721,9 @@ static int erofs_fc_fill_super(struct super_block *sb, struct fs_context *fc)
 		clear_opt(&sbi->opt, DAX_ALWAYS);
 	}
 
+#ifdef CONFIG_UML
+	erofs_window_init(sb);
+#endif
 	sb->s_time_gran = 1;
 	sb->s_xattr = erofs_xattr_handlers;
 	sb->s_export_op = &erofs_export_ops;

@@ -33,6 +33,7 @@
 #include <asm/dmi.h>
 #include <asm/page.h>
 #include <as-layout.h>
+#include <mem.h>
 #include <os.h>
 
 /* The address and size of the window the DMI core's legacy scan maps. */
@@ -301,7 +302,8 @@ static const char *__init uml_dmi_cpu_model_name(void)
 
 static bool __init uml_dmi_build(struct uml_dmi_table *table)
 {
-	u64 memory = physmem_size & ~((u64)SZ_1M - 1);
+	u64 memory = (physmem_size - uml_image_window_room()) &
+		~((u64)SZ_1M - 1);
 	u64 memory_kib = memory >> 10;
 	u64 memory_mib = memory >> 20;
 	unsigned int cpus = num_possible_cpus();

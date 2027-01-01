@@ -7,6 +7,9 @@
 #define __MEM_H__
 
 extern int phys_mapping(unsigned long phys, unsigned long long *offset_out);
+#ifdef UML_HOST_DARWIN
+extern unsigned long uml_image_window_room(void);
+#endif
 
 #ifdef UML_HOST_DARWIN
 #define UML_VHOST_USER_SHMEM_ALIGNMENT	(16ULL * 1024ULL)

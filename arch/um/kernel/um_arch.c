@@ -543,6 +543,9 @@ int __init __no_stack_protector linux_main(int argc, char **argv, char **envp)
 	if (have_console == 0)
 		add_arg(DEFAULT_COMMAND_LINE_CONSOLE);
 
+#ifdef UML_HOST_DARWIN
+	physmem_size += uml_image_window_room();
+#endif
 	host_task_size = get_top_address(envp);
 	/* reserve a few pages for the stubs */
 	stub_start = host_task_size - STUB_SIZE;
