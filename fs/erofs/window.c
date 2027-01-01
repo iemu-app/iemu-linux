@@ -7,24 +7,15 @@
  * no page cache: a fault maps the image's own page, and a read copies from it.
  * The last, partial block of a file can lie among the metadata instead
  * (EROFS_INODE_FLAT_INLINE); only that one is read into the page cache.
+ *
+ * The same holds for an image that is such a file itself (an APEX payload,
+ * mounted straight from its file), and metadata is read from the pages too.
  */
 #include <linux/pagemap.h>
 #include <linux/uio.h>
 #include <asm/image_window.h>
 #include "internal.h"
 #include "../../mm/internal.h"
-
-void erofs_window_init(struct super_block *sb)
-{
-	struct erofs_sb_info *sbi = EROFS_SB(sb);
-
-	sbi->window = NULL;
-	if (!sb->s_bdev || sbi->blkszbits != PAGE_SHIFT || sbi->dif0.fsoff)
-		return;
-	sbi->window = uml_image_window(sb->s_bdev, &sbi->window_blocks);
-	if (sbi->window)
-		erofs_info(sb, "uncompressed files are used in place");
-}
 
 /* How many of the file's blocks, from its first on, are whole pages of the image. */
 static pgoff_t erofs_window_blocks(struct inode *inode)
@@ -36,6 +27,32 @@ static pgoff_t erofs_window_blocks(struct inode *inode)
 static struct page *erofs_window_page(struct inode *inode, pgoff_t index)
 {
 	return EROFS_I_SB(inode)->window + EROFS_I(inode)->startblk + index;
+}
+
+void erofs_window_init(struct super_block *sb)
+{
+	struct erofs_sb_info *sbi = EROFS_SB(sb);
+	pgoff_t first = sbi->dif0.fsoff >> PAGE_SHIFT;
+	unsigned long blocks = 0;
+	struct page *window = NULL;
+
+	if (sbi->blkszbits != PAGE_SHIFT || offset_in_page(sbi->dif0.fsoff))
+		return;
+	if (erofs_is_fileio_mode(sbi)) {
+		struct inode *image = file_inode(sbi->dif0.file);
+
+		if (image->i_fop == &erofs_window_file_fops) {
+			window = erofs_window_page(image, 0);
+			blocks = erofs_window_blocks(image);
+		}
+	} else if (sb->s_bdev) {
+		window = uml_image_window(sb->s_bdev, &blocks);
+	}
+	if (!window || first >= blocks)
+		return;
+	sbi->window = window + first;
+	sbi->window_blocks = blocks - first;
+	erofs_info(sb, "uncompressed files are used in place");
 }
 
 bool erofs_inode_in_window(struct inode *inode)
@@ -72,6 +89,16 @@ static vm_fault_t erofs_window_fault(struct vm_fault *vmf)
 	}
 	vmf->page = page;
 	return 0;
+}
+
+/* The page of the image that holds a byte of its metadata, or NULL. */
+struct page *erofs_window_meta(struct erofs_buf *buf, erofs_off_t offset)
+{
+	pgoff_t index = offset >> PAGE_SHIFT;
+
+	if (!buf->window || index >= buf->window_blocks)
+		return NULL;
+	return buf->window + index;
 }
 
 /* As filemap_map_pages(), under rcu_read_lock(). */

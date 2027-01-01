@@ -199,6 +199,11 @@ enum {
 };
 
 struct erofs_buf {
+#ifdef CONFIG_UML
+	/* the image's blocks in guest-physical memory (window.c), or NULL */
+	struct page *window;
+	unsigned long window_blocks;
+#endif
 	struct address_space *mapping;
 	struct file *file;
 	u64 off;
@@ -407,6 +412,7 @@ extern const struct file_operations erofs_file_fops;
 extern const struct file_operations erofs_window_file_fops;
 void erofs_window_init(struct super_block *sb);
 bool erofs_inode_in_window(struct inode *inode);
+struct page *erofs_window_meta(struct erofs_buf *buf, erofs_off_t offset);
 #endif
 extern const struct file_operations erofs_dir_fops;
 

@@ -7,6 +7,9 @@
 #include "internal.h"
 #include <linux/sched/mm.h>
 #include <trace/events/erofs.h>
+#ifdef CONFIG_UML
+#include <asm/image_window.h>
+#endif
 
 void erofs_unmap_metabuf(struct erofs_buf *buf)
 {
@@ -29,6 +32,23 @@ void *erofs_bread(struct erofs_buf *buf, erofs_off_t offset, bool need_kmap)
 {
 	pgoff_t index = (buf->off + offset) >> PAGE_SHIFT;
 	struct folio *folio = NULL;
+#ifdef CONFIG_UML
+	struct page *page = erofs_window_meta(buf, offset);
+
+	if (page) {
+		if (buf->page != page) {
+			erofs_put_metabuf(buf);
+			uml_image_window_use(page, 1);
+			get_page(page);
+			buf->page = page;
+		}
+		if (!need_kmap)
+			return NULL;
+		if (!buf->base)
+			buf->base = kmap_local_page(page);
+		return buf->base + offset_in_page(offset);
+	}
+#endif
 
 	if (buf->page) {
 		folio = page_folio(buf->page);
@@ -57,6 +77,10 @@ int erofs_init_metabuf(struct erofs_buf *buf, struct super_block *sb,
 {
 	struct erofs_sb_info *sbi = EROFS_SB(sb);
 
+#ifdef CONFIG_UML
+	buf->window = in_metabox ? NULL : sbi->window;
+	buf->window_blocks = sbi->window_blocks;
+#endif
 	buf->file = NULL;
 	if (in_metabox) {
 		if (unlikely(!sbi->metabox_inode))
