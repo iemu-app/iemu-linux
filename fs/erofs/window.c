@@ -101,27 +101,23 @@ struct page *erofs_window_meta(struct erofs_buf *buf, erofs_off_t offset)
 	return buf->window + index;
 }
 
-/* As filemap_map_pages(), under rcu_read_lock(). */
-static vm_fault_t erofs_window_map_pages(struct vm_fault *vmf,
-					 pgoff_t start, pgoff_t end)
+/*
+ * Maps the pages from @page on at the file's pages @start to @end, where nothing
+ * is mapped yet: as filemap_map_pages(), under rcu_read_lock().
+ */
+vm_fault_t erofs_window_map(struct vm_fault *vmf, struct page *page,
+			    pgoff_t start, pgoff_t end)
 {
 	struct vm_area_struct *vma = vmf->vma;
-	struct inode *inode = file_inode(vma->vm_file);
-	pgoff_t blocks = erofs_window_blocks(inode);
-	struct page *page;
 	unsigned long addr, mapped = 0;
 	vm_fault_t ret = 0;
 
-	if (start >= blocks)
-		return 0;
-	end = min(end, blocks - 1);
 	if (pmd_none(*vmf->pmd) && vmf->prealloc_pte)
 		pmd_install(vma->vm_mm, vmf->pmd, &vmf->prealloc_pte);
 	addr = vma->vm_start + ((start - vma->vm_pgoff) << PAGE_SHIFT);
 	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, addr, &vmf->ptl);
 	if (!vmf->pte)
 		return 0;
-	page = erofs_window_page(inode, start);
 	uml_image_window_use(page, end - start + 1);
 	for (; start <= end; start++, page++, vmf->pte++, addr += PAGE_SIZE) {
 		if (!pte_none(ptep_get(vmf->pte)))
@@ -135,6 +131,18 @@ static vm_fault_t erofs_window_map_pages(struct vm_fault *vmf,
 	add_mm_counter(vma->vm_mm, MM_FILEPAGES, mapped);
 	pte_unmap_unlock(vmf->pte - 1, vmf->ptl);
 	return ret;
+}
+
+static vm_fault_t erofs_window_map_pages(struct vm_fault *vmf,
+					 pgoff_t start, pgoff_t end)
+{
+	struct inode *inode = file_inode(vmf->vma->vm_file);
+	pgoff_t blocks = erofs_window_blocks(inode);
+
+	if (start >= blocks)
+		return 0;
+	return erofs_window_map(vmf, erofs_window_page(inode, start), start,
+				min(end, blocks - 1));
 }
 
 static const struct vm_operations_struct erofs_window_vm_ops = {

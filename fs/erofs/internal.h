@@ -303,6 +303,12 @@ struct erofs_inode {
 		};
 #endif	/* CONFIG_EROFS_FS_ZIP */
 	};
+#ifdef CONFIG_UML
+	/* pieces the host has decompressed (unpacked.c), and whether it takes more */
+	const struct uml_unpacked_chunk *unpacked;
+	unsigned int nr_unpacked;
+	bool unpack;
+#endif
 	/* the corresponding vfs inode */
 	struct inode vfs_inode;
 };
@@ -413,6 +419,11 @@ extern const struct file_operations erofs_window_file_fops;
 void erofs_window_init(struct super_block *sb);
 bool erofs_inode_in_window(struct inode *inode);
 struct page *erofs_window_meta(struct erofs_buf *buf, erofs_off_t offset);
+vm_fault_t erofs_window_map(struct vm_fault *vmf, struct page *page,
+			    pgoff_t start, pgoff_t end);
+void erofs_unpacked_init_inode(struct inode *inode);
+void erofs_unpacked_note(struct inode *inode, loff_t pos, size_t len);
+void erofs_unpacked_forget(struct super_block *sb);
 #endif
 extern const struct file_operations erofs_dir_fops;
 

@@ -94,6 +94,11 @@ int darwin_uml_physmem_commit(unsigned long long offset,
  * (the system disk), which the host sees no read of. */
 void darwin_uml_image_used(int fd, unsigned long long offset,
 			   unsigned long long length);
+/* A piece (64 KiB, or the rest of the file) of a compressed file of the system
+ * disk, whose inode lies at `position` of it, for the host to keep for the next
+ * guest. Returns 1 when the host has it, 0 when it wants no more of the file. */
+int darwin_uml_image_unpacked(unsigned long long position, unsigned int chunk,
+			      const void *data, unsigned int length);
 
 #ifdef __cplusplus
 }

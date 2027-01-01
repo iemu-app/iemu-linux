@@ -241,6 +241,10 @@ static int erofs_fill_inode(struct inode *inode)
 			  erofs_info, inode->i_sb,
 			  "EXPERIMENTAL EROFS subpage compressed block support in use. Use at your own risk!");
 		inode->i_mapping->a_ops = &z_erofs_aops;
+#ifdef CONFIG_UML
+		if (S_ISREG(inode->i_mode))
+			erofs_unpacked_init_inode(inode);
+#endif
 #else
 		err = -EOPNOTSUPP;
 #endif

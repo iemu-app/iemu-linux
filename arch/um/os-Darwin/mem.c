@@ -52,6 +52,13 @@ void os_image_used(int fd, unsigned long long offset, unsigned long long length)
 	darwin_uml_image_used(fd, offset, length);
 }
 
+/* Returns whether the host has the piece now. */
+int os_image_unpacked(unsigned long long position, unsigned int chunk,
+		      const void *data, unsigned int length)
+{
+	return darwin_uml_image_unpacked(position, chunk, data, length);
+}
+
 /*
  * Hand a free range of guest RAM back to the host, or take a released one
  * back before the guest uses it. The offsets are physical addresses, which is

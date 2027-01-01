@@ -296,7 +296,7 @@ void map_memory(unsigned long virt, unsigned long phys, unsigned long len,
 
 #ifdef UML_HOST_DARWIN
 /*
- * The system disk's file in guest-physical memory.
+ * Files of the host in guest-physical memory.
  *
  * image_window=<size>,<file> adds <size> to the memory of mem= and maps <file>
  * there, shared and read-only. Its pages have struct pages and kernel addresses
@@ -304,29 +304,50 @@ void map_memory(unsigned long virt, unsigned long phys, unsigned long len,
  * disk can give them to user space instead of reading them into RAM first. The
  * host keeps them in its own file cache, which it can take back, and they are no
  * part of what the guest commits. Without the file the addresses stay unused.
+ *
+ * unpacked_window=<size>,<folder> does the same with <folder>/data, where the
+ * host keeps what guests before this one decompressed of that disk's files, in
+ * pieces that <folder>/index lists.
  */
-static char *image_window_file __initdata;
-static unsigned long image_window_room;
-static unsigned long image_window_phys;
-static unsigned long image_window_pages;
-static int image_window_fd = -1;
+struct uml_window {
+	const char *file;
+	unsigned long room;
+	unsigned long phys;
+	unsigned long pages;
+	int fd;
+	/* What was used so far and what the host knows of it, a bit for 64 KiB. */
+	unsigned long *used;
+	unsigned long *reported;
+};
 
-/* What was used so far and what the host knows of it, a bit for 64 KiB. */
-#define UML_IMAGE_WINDOW_USE_SHIFT	(16 - PAGE_SHIFT)
-#define UML_IMAGE_WINDOW_REPORT_DELAY	(HZ / 20)
-static unsigned long *image_window_used;
-static unsigned long *image_window_reported;
+#define UML_WINDOW_USE_SHIFT	(16 - PAGE_SHIFT)
+#define UML_WINDOW_REPORT_DELAY	(HZ / 20)
 
-static int __init uml_image_window_setup(char *line, int *add)
+static struct uml_window image_window = { .fd = -1 };
+static struct uml_window unpacked_window = { .fd = -1 };
+static struct uml_window *const uml_windows[] = {
+	&image_window, &unpacked_window,
+};
+
+static const char *unpacked_folder;
+static struct uml_unpacked_chunk *unpacked_index;
+static unsigned int unpacked_entries;
+
+static int __init uml_window_setup(struct uml_window *window, char *line)
 {
 	char *rest;
 
-	*add = 0;
 	/* The memory map ends with a whole block of the page allocator. */
-	image_window_room = ALIGN(memparse(line, &rest), SZ_4M);
+	window->room = ALIGN(memparse(line, &rest), SZ_4M);
 	if (*rest == ',')
-		image_window_file = rest + 1;
+		window->file = rest + 1;
 	return 0;
+}
+
+static int __init uml_image_window_setup(char *line, int *add)
+{
+	*add = 0;
+	return uml_window_setup(&image_window, line);
 }
 
 __uml_setup("image_window=", uml_image_window_setup,
@@ -335,102 +356,196 @@ __uml_setup("image_window=", uml_image_window_setup,
 "    memory of mem=, so that its file system can use its pages in place.\n\n"
 );
 
-/* How much of physmem_size is the window and not RAM. */
+static int __init uml_unpacked_window_setup(char *line, int *add)
+{
+	static char data[1024] __initdata;
+
+	*add = 0;
+	uml_window_setup(&unpacked_window, line);
+	unpacked_folder = unpacked_window.file;
+	unpacked_window.file = NULL;
+	if (unpacked_folder && unpacked_window.room &&
+	    snprintf(data, sizeof(data), "%s/data", unpacked_folder) <
+		    sizeof(data))
+		unpacked_window.file = data;
+	return 0;
+}
+
+__uml_setup("unpacked_window=", uml_unpacked_window_setup,
+"unpacked_window=<size>,<folder>\n"
+"    Map what the host keeps of the decompressed files of image_window='s\n"
+"    disk in <folder> into <size> bytes more, and give it what is missing.\n\n"
+);
+
+/* How much of physmem_size is windows and not RAM. */
 unsigned long uml_image_window_room(void)
 {
-	return image_window_room;
+	return image_window.room + unpacked_window.room;
+}
+
+static void __init uml_window_map(struct uml_window *window,
+				  unsigned long start, unsigned long phys)
+{
+	unsigned long long size;
+	int err;
+
+	if (!window->room)
+		return;
+	window->phys = __pa(start) + phys;
+	memblock_reserve(window->phys, window->room);
+	if (!window->file)
+		return;
+	err = os_file_size(window->file, &size);
+	/* The host may have added pieces since it said how many there are. */
+	if (window == &unpacked_window && err >= 0)
+		size = min_t(unsigned long long, size, window->room);
+	if (err < 0 || !size || ALIGN(size, SZ_16K) > window->room) {
+		os_warn("image_window: cannot hold \"%s\" (%d)\n",
+			window->file, err);
+		return;
+	}
+	err = os_map_image((void *)(start + phys), window->file,
+			   ALIGN(size, SZ_16K));
+	if (err < 0) {
+		os_warn("image_window: cannot map \"%s\" (%d)\n",
+			window->file, err);
+		return;
+	}
+	window->fd = err;
+	window->pages = DIV_ROUND_UP(size, PAGE_SIZE);
+	os_info("image_window: %lu MiB at %#lx\n",
+		window->pages >> (20 - PAGE_SHIFT), window->phys);
 }
 
 static void __init uml_image_window_map(unsigned long start, unsigned long len)
 {
-	unsigned long phys = len - image_window_room;
-	unsigned long long size;
-	int err;
+	unsigned long phys = len - uml_image_window_room();
 
-	if (!image_window_room)
-		return;
-	image_window_phys = __pa(start) + phys;
-	memblock_reserve(image_window_phys, image_window_room);
-	if (!image_window_file)
-		return;
-	err = os_file_size(image_window_file, &size);
-	if (err < 0 || !size || ALIGN(size, SZ_16K) > len - phys) {
-		os_warn("image_window: cannot hold \"%s\" (%d)\n",
-			image_window_file, err);
-		return;
-	}
-	err = os_map_image((void *)(start + phys), image_window_file,
-			   ALIGN(size, SZ_16K));
-	if (err < 0) {
-		os_warn("image_window: cannot map \"%s\" (%d)\n",
-			image_window_file, err);
-		return;
-	}
-	image_window_fd = err;
-	image_window_pages = DIV_ROUND_UP(size, PAGE_SIZE);
-	os_info("image_window: %lu MiB at %#lx\n",
-		image_window_pages >> (20 - PAGE_SHIFT), image_window_phys);
+	uml_window_map(&image_window, start, phys);
+	uml_window_map(&unpacked_window, start, phys + image_window.room);
 }
 
-/* The window is none of the RAM the host commits. */
+/* The windows are none of the RAM the host commits. */
 static void __init uml_image_window_forget(unsigned long *uncommitted,
 					   unsigned long chunks,
 					   unsigned int chunk_shift)
 {
-	unsigned long first = image_window_phys >> chunk_shift;
+	unsigned long first = (image_window.room ? image_window.phys :
+			       unpacked_window.phys) >> chunk_shift;
 
-	if (image_window_room && first < chunks)
+	if (uml_image_window_room() && first < chunks)
 		bitmap_clear(uncommitted, first, chunks - first);
 }
 
-static unsigned long uml_image_window_chunks(void)
+static unsigned long uml_window_chunks(const struct uml_window *window)
 {
-	return DIV_ROUND_UP(image_window_pages,
-			    1UL << UML_IMAGE_WINDOW_USE_SHIFT);
+	return DIV_ROUND_UP(window->pages, 1UL << UML_WINDOW_USE_SHIFT);
 }
 
-static void uml_image_window_report(struct work_struct *work)
+static void uml_window_report(struct uml_window *window)
 {
-	unsigned long first, last, chunks = uml_image_window_chunks();
+	unsigned long first, last, chunks = uml_window_chunks(window);
 
-	if (!image_window_reported)
+	if (!window->reported)
 		return;
 	for (first = 0; first < chunks; first = last) {
 		for (; first < chunks; first++)
-			if (test_bit(first, image_window_used) &&
-			    !test_bit(first, image_window_reported))
+			if (test_bit(first, window->used) &&
+			    !test_bit(first, window->reported))
 				break;
 		for (last = first; last < chunks; last++) {
-			if (!test_bit(last, image_window_used) ||
-			    test_bit(last, image_window_reported))
+			if (!test_bit(last, window->used) ||
+			    test_bit(last, window->reported))
 				break;
-			__set_bit(last, image_window_reported);
+			__set_bit(last, window->reported);
 		}
 		if (last > first)
-			os_image_used(image_window_fd, (u64)first << 16,
+			os_image_used(window->fd, (u64)first << 16,
 				      (u64)(last - first) << 16);
 		cond_resched();
 	}
 }
+
+static void uml_image_window_report(struct work_struct *work)
+{
+	int index;
+
+	for (index = 0; index < ARRAY_SIZE(uml_windows); index++)
+		uml_window_report(uml_windows[index]);
+}
 static DECLARE_DELAYED_WORK(image_window_work, uml_image_window_report);
+
+static struct uml_window *uml_window_of(unsigned long pfn)
+{
+	int index;
+
+	for (index = 0; index < ARRAY_SIZE(uml_windows); index++)
+		if (pfn - PHYS_PFN(uml_windows[index]->phys) <
+		    uml_windows[index]->pages)
+			return uml_windows[index];
+	return NULL;
+}
 
 void uml_image_window_use(struct page *page, unsigned long pages)
 {
-	unsigned long first = page_to_pfn(page) - PHYS_PFN(image_window_phys);
-	unsigned long last = (first + pages - 1) >> UML_IMAGE_WINDOW_USE_SHIFT;
-	unsigned long *used = smp_load_acquire(&image_window_used);
+	struct uml_window *window = uml_window_of(page_to_pfn(page));
+	unsigned long first, last, *used;
 	bool news = false;
 
+	if (!window)
+		return;
+	used = smp_load_acquire(&window->used);
 	if (!used)
 		return;
-	for (first >>= UML_IMAGE_WINDOW_USE_SHIFT; first <= last; first++)
+	first = page_to_pfn(page) - PHYS_PFN(window->phys);
+	last = (first + pages - 1) >> UML_WINDOW_USE_SHIFT;
+	for (first >>= UML_WINDOW_USE_SHIFT; first <= last; first++)
 		if (!test_bit(first, used)) {
 			set_bit(first, used);
 			news = true;
 		}
 	if (news)
 		schedule_delayed_work(&image_window_work,
-				      UML_IMAGE_WINDOW_REPORT_DELAY);
+				      UML_WINDOW_REPORT_DELAY);
+}
+
+/* More than the host keeps. */
+#define UML_UNPACKED_ENTRIES	(1U << 18)
+
+/*
+ * A guest that restarts finds pieces it added itself, behind the window that was
+ * made for it. The index names them, and uml_unpacked_pages() has none of them.
+ */
+static void __init uml_unpacked_read_index(void)
+{
+	struct uml_unpacked_header header;
+	unsigned long long size;
+	char *path;
+	int fd;
+
+	if (!unpacked_window.pages)
+		return;
+	path = kasprintf(GFP_KERNEL, "%s/index", unpacked_folder);
+	if (!path)
+		return;
+	if (os_file_size(path, &size) < 0 || size < sizeof(header))
+		goto out;
+	fd = os_open_file(path, of_read(OPENFLAGS()), 0);
+	if (fd < 0)
+		goto out;
+	if (os_read_file(fd, &header, sizeof(header)) == sizeof(header) &&
+	    !memcmp(header.magic, UML_UNPACKED_MAGIC, sizeof(header.magic)) &&
+	    header.entries <= UML_UNPACKED_ENTRIES &&
+	    size == sizeof(header) + header.entries * sizeof(*unpacked_index)) {
+		size -= sizeof(header);
+		unpacked_index = kvmalloc(size, GFP_KERNEL);
+		if (unpacked_index &&
+		    os_read_file(fd, unpacked_index, size) == size)
+			unpacked_entries = header.entries;
+	}
+	os_close_file(fd);
+out:
+	kfree(path);
 }
 
 /*
@@ -439,20 +554,27 @@ void uml_image_window_use(struct page *page, unsigned long pages)
  */
 static int __init uml_image_window_init(void)
 {
-	struct page *page = pfn_to_page(PHYS_PFN(image_window_phys));
-	unsigned long index, chunks = uml_image_window_chunks();
+	int which;
 
-	if (!image_window_pages)
-		return 0;
-	image_window_reported = bitmap_zalloc(chunks, GFP_KERNEL);
-	smp_store_release(&image_window_used, bitmap_zalloc(chunks, GFP_KERNEL));
-	for (index = 0; index < image_window_pages; index++, page++) {
-		struct folio *folio = page_folio(page);
+	for (which = 0; which < ARRAY_SIZE(uml_windows); which++) {
+		struct uml_window *window = uml_windows[which];
+		unsigned long index, chunks = uml_window_chunks(window);
+		struct page *page = pfn_to_page(PHYS_PFN(window->phys));
 
-		folio_mark_uptodate(folio);
-		folio_set_unevictable(folio);
-		folio_set_referenced(folio);
+		if (!window->pages)
+			continue;
+		window->reported = bitmap_zalloc(chunks, GFP_KERNEL);
+		smp_store_release(&window->used,
+				  bitmap_zalloc(chunks, GFP_KERNEL));
+		for (index = 0; index < window->pages; index++, page++) {
+			struct folio *folio = page_folio(page);
+
+			folio_mark_uptodate(folio);
+			folio_set_unevictable(folio);
+			folio_set_referenced(folio);
+		}
 	}
+	uml_unpacked_read_index();
 	return 0;
 }
 core_initcall(uml_image_window_init);
@@ -461,20 +583,65 @@ struct page *uml_image_window(struct block_device *bdev, unsigned long *pages)
 {
 	unsigned long long first = get_start_sect(bdev);
 
-	if (!image_window_pages || strcmp(bdev->bd_disk->disk_name, "ubda") ||
+	if (!image_window.pages || strcmp(bdev->bd_disk->disk_name, "ubda") ||
 	    !IS_ALIGNED(first, PAGE_SECTORS))
 		return NULL;
 	first >>= PAGE_SECTORS_SHIFT;
-	if (first >= image_window_pages)
+	if (first >= image_window.pages)
 		return NULL;
-	*pages = min_t(unsigned long long, image_window_pages - first,
+	*pages = min_t(unsigned long long, image_window.pages - first,
 		       bdev_nr_sectors(bdev) >> PAGE_SECTORS_SHIFT);
-	return pfn_to_page(PHYS_PFN(image_window_phys) + first);
+	return pfn_to_page(PHYS_PFN(image_window.phys) + first);
 }
 
 bool uml_image_window_has(unsigned long pfn)
 {
-	return pfn - PHYS_PFN(image_window_phys) < image_window_pages;
+	return uml_window_of(pfn) != NULL;
+}
+
+u64 uml_image_window_position(struct page *page)
+{
+	return (u64)(page_to_pfn(page) - PHYS_PFN(image_window.phys))
+		<< PAGE_SHIFT;
+}
+
+bool uml_unpacked_kept(void)
+{
+	return unpacked_folder != NULL;
+}
+
+const struct uml_unpacked_chunk *uml_unpacked_find(u64 position,
+						   unsigned int *count)
+{
+	unsigned int low = 0, high = unpacked_entries, first;
+
+	while (low < high) {
+		unsigned int middle = low + (high - low) / 2;
+
+		if (unpacked_index[middle].position < position)
+			low = middle + 1;
+		else
+			high = middle;
+	}
+	for (first = low; low < unpacked_entries &&
+	     unpacked_index[low].position == position; low++)
+		;
+	*count = low - first;
+	return low > first ? unpacked_index + first : NULL;
+}
+
+struct page *uml_unpacked_pages(unsigned int slot)
+{
+	if (slot >= unpacked_window.pages >> UML_WINDOW_USE_SHIFT)
+		return NULL;
+	return pfn_to_page(PHYS_PFN(unpacked_window.phys) +
+			   ((unsigned long)slot << UML_WINDOW_USE_SHIFT));
+}
+
+bool uml_unpacked_store(u64 position, unsigned int chunk, const void *data,
+			unsigned int length)
+{
+	return os_image_unpacked(position, chunk, data, length) > 0;
 }
 #else
 struct page *uml_image_window(struct block_device *bdev, unsigned long *pages)
@@ -489,6 +656,34 @@ bool uml_image_window_has(unsigned long pfn)
 
 void uml_image_window_use(struct page *page, unsigned long pages)
 {
+}
+
+u64 uml_image_window_position(struct page *page)
+{
+	return 0;
+}
+
+bool uml_unpacked_kept(void)
+{
+	return false;
+}
+
+const struct uml_unpacked_chunk *uml_unpacked_find(u64 position,
+						   unsigned int *count)
+{
+	*count = 0;
+	return NULL;
+}
+
+struct page *uml_unpacked_pages(unsigned int slot)
+{
+	return NULL;
+}
+
+bool uml_unpacked_store(u64 position, unsigned int chunk, const void *data,
+			unsigned int length)
+{
+	return false;
 }
 #endif
 

@@ -220,6 +220,8 @@ extern int create_mem_file(unsigned long long len);
 extern int os_map_image(void *address, const char *file, unsigned long length);
 extern void os_image_used(int fd, unsigned long long offset,
 			  unsigned long long length);
+extern int os_image_unpacked(unsigned long long position, unsigned int chunk,
+			     const void *data, unsigned int length);
 extern int os_physmem_release(unsigned long long offset,
 			      unsigned long long length);
 extern int os_physmem_commit(unsigned long long offset,

@@ -25,4 +25,46 @@ bool uml_image_window_has(unsigned long pfn);
  */
 void uml_image_window_use(struct page *page, unsigned long pages);
 
+/* Where a page of image_window= lies on the disk. */
+u64 uml_image_window_position(struct page *page);
+
+/*
+ * Pieces of the disk's compressed files that an earlier guest decompressed and
+ * the host kept (unpacked_window=). A file is known by the position of its
+ * inode on the disk, and a piece is 64 KiB of its data, or what is left of it
+ * with zeros behind.
+ */
+#define UML_UNPACKED_SHIFT	16
+#define UML_UNPACKED_MAGIC	"umlunpi1"
+
+struct uml_unpacked_header {
+	char magic[8];
+	u32 entries;
+	u32 reserved;
+};
+
+/* Sorted by position and chunk. */
+struct uml_unpacked_chunk {
+	u64 position;
+	u32 chunk;
+	u32 slot;
+};
+
+/* Whether the host keeps any. */
+bool uml_unpacked_kept(void);
+
+/* What it has of a file, for as long as the guest runs, or NULL. */
+const struct uml_unpacked_chunk *uml_unpacked_find(u64 position,
+						   unsigned int *count);
+
+/* A piece's pages, the same kind as those of uml_image_window(), or NULL. */
+struct page *uml_unpacked_pages(unsigned int slot);
+
+/*
+ * Gives the host a piece for the next guest. It takes none but what the disk's
+ * release vouches for. False when it wants no more of this file.
+ */
+bool uml_unpacked_store(u64 position, unsigned int chunk, const void *data,
+			unsigned int length);
+
 #endif

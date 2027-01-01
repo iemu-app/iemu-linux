@@ -1860,6 +1860,9 @@ static int z_erofs_read_folio(struct file *file, struct folio *folio)
 	int err;
 
 	trace_erofs_read_folio(folio, false);
+#ifdef CONFIG_UML
+	erofs_unpacked_note(inode, folio_pos(folio), folio_size(folio));
+#endif
 	z_erofs_pcluster_readmore(&f, NULL, true);
 	err = z_erofs_scan_folio(&f, folio, false);
 	z_erofs_pcluster_readmore(&f, NULL, false);
@@ -1885,6 +1888,9 @@ static void z_erofs_readahead(struct readahead_control *rac)
 	int err;
 
 	trace_erofs_readahead(inode, readahead_index(rac), nrpages, false);
+#ifdef CONFIG_UML
+	erofs_unpacked_note(inode, readahead_pos(rac), readahead_length(rac));
+#endif
 	z_erofs_pcluster_readmore(&f, rac, true);
 	while ((folio = readahead_folio(rac))) {
 		folio->private = head;
