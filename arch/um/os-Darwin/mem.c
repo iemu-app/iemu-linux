@@ -46,6 +46,12 @@ int os_map_image(void *address, const char *file, unsigned long length)
 	return fd;
 }
 
+/* The guest uses this part of the image now: its next start reads it ahead. */
+void os_image_used(int fd, unsigned long long offset, unsigned long long length)
+{
+	darwin_uml_image_used(fd, offset, length);
+}
+
 /*
  * Hand a free range of guest RAM back to the host, or take a released one
  * back before the guest uses it. The offsets are physical addresses, which is

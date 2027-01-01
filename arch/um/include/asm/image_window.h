@@ -19,4 +19,10 @@ struct page *uml_image_window(struct block_device *bdev, unsigned long *pages);
 /* Whether the page is one of them. */
 bool uml_image_window_has(unsigned long pfn);
 
+/*
+ * Says that @pages of them from @page on are about to be used. The host reads
+ * ahead at the next start what this one used, and sees no read of these pages.
+ */
+void uml_image_window_use(struct page *page, unsigned long pages);
+
 #endif

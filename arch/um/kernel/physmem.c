@@ -12,6 +12,7 @@
 #include <linux/pfn.h>
 #include <linux/scatterlist.h>
 #include <linux/sizes.h>
+#include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include <asm/image_window.h>
@@ -308,6 +309,13 @@ static char *image_window_file __initdata;
 static unsigned long image_window_room;
 static unsigned long image_window_phys;
 static unsigned long image_window_pages;
+static int image_window_fd = -1;
+
+/* What was used so far and what the host knows of it, a bit for 64 KiB. */
+#define UML_IMAGE_WINDOW_USE_SHIFT	(16 - PAGE_SHIFT)
+#define UML_IMAGE_WINDOW_REPORT_DELAY	(HZ / 20)
+static unsigned long *image_window_used;
+static unsigned long *image_window_reported;
 
 static int __init uml_image_window_setup(char *line, int *add)
 {
@@ -358,6 +366,7 @@ static void __init uml_image_window_map(unsigned long start, unsigned long len)
 			image_window_file, err);
 		return;
 	}
+	image_window_fd = err;
 	image_window_pages = DIV_ROUND_UP(size, PAGE_SIZE);
 	os_info("image_window: %lu MiB at %#lx\n",
 		image_window_pages >> (20 - PAGE_SHIFT), image_window_phys);
@@ -374,6 +383,56 @@ static void __init uml_image_window_forget(unsigned long *uncommitted,
 		bitmap_clear(uncommitted, first, chunks - first);
 }
 
+static unsigned long uml_image_window_chunks(void)
+{
+	return DIV_ROUND_UP(image_window_pages,
+			    1UL << UML_IMAGE_WINDOW_USE_SHIFT);
+}
+
+static void uml_image_window_report(struct work_struct *work)
+{
+	unsigned long first, last, chunks = uml_image_window_chunks();
+
+	if (!image_window_reported)
+		return;
+	for (first = 0; first < chunks; first = last) {
+		for (; first < chunks; first++)
+			if (test_bit(first, image_window_used) &&
+			    !test_bit(first, image_window_reported))
+				break;
+		for (last = first; last < chunks; last++) {
+			if (!test_bit(last, image_window_used) ||
+			    test_bit(last, image_window_reported))
+				break;
+			__set_bit(last, image_window_reported);
+		}
+		if (last > first)
+			os_image_used(image_window_fd, (u64)first << 16,
+				      (u64)(last - first) << 16);
+		cond_resched();
+	}
+}
+static DECLARE_DELAYED_WORK(image_window_work, uml_image_window_report);
+
+void uml_image_window_use(struct page *page, unsigned long pages)
+{
+	unsigned long first = page_to_pfn(page) - PHYS_PFN(image_window_phys);
+	unsigned long last = (first + pages - 1) >> UML_IMAGE_WINDOW_USE_SHIFT;
+	unsigned long *used = smp_load_acquire(&image_window_used);
+	bool news = false;
+
+	if (!used)
+		return;
+	for (first >>= UML_IMAGE_WINDOW_USE_SHIFT; first <= last; first++)
+		if (!test_bit(first, used)) {
+			set_bit(first, used);
+			news = true;
+		}
+	if (news)
+		schedule_delayed_work(&image_window_work,
+				      UML_IMAGE_WINDOW_REPORT_DELAY);
+}
+
 /*
  * The pages are always up to date and on no LRU list, where "unevictable" is
  * what keeps the kernel from looking for them each time they are used.
@@ -381,8 +440,12 @@ static void __init uml_image_window_forget(unsigned long *uncommitted,
 static int __init uml_image_window_init(void)
 {
 	struct page *page = pfn_to_page(PHYS_PFN(image_window_phys));
-	unsigned long index;
+	unsigned long index, chunks = uml_image_window_chunks();
 
+	if (!image_window_pages)
+		return 0;
+	image_window_reported = bitmap_zalloc(chunks, GFP_KERNEL);
+	smp_store_release(&image_window_used, bitmap_zalloc(chunks, GFP_KERNEL));
 	for (index = 0; index < image_window_pages; index++, page++) {
 		struct folio *folio = page_folio(page);
 
@@ -422,6 +485,10 @@ struct page *uml_image_window(struct block_device *bdev, unsigned long *pages)
 bool uml_image_window_has(unsigned long pfn)
 {
 	return false;
+}
+
+void uml_image_window_use(struct page *page, unsigned long pages)
+{
 }
 #endif
 

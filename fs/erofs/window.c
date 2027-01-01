@@ -63,6 +63,7 @@ static vm_fault_t erofs_window_fault(struct vm_fault *vmf)
 		return VM_FAULT_SIGBUS;
 	if (vmf->pgoff < erofs_window_blocks(inode)) {
 		page = erofs_window_page(inode, vmf->pgoff);
+		uml_image_window_use(page, 1);
 		get_page(page);
 	} else {
 		page = read_mapping_page(inode->i_mapping, vmf->pgoff, file);
@@ -94,6 +95,7 @@ static vm_fault_t erofs_window_map_pages(struct vm_fault *vmf,
 	if (!vmf->pte)
 		return 0;
 	page = erofs_window_page(inode, start);
+	uml_image_window_use(page, end - start + 1);
 	for (; start <= end; start++, page++, vmf->pte++, addr += PAGE_SIZE) {
 		if (!pte_none(ptep_get(vmf->pte)))
 			continue;
@@ -135,9 +137,13 @@ static ssize_t erofs_window_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	left = min_t(loff_t, left, size - pos);
 	while (left) {
 		if (pos < end) {
+			struct page *page = erofs_window_page(inode,
+							      pos >> PAGE_SHIFT);
+
 			part = min_t(loff_t, min_t(size_t, left, SZ_1M), end - pos);
-			copied = copy_to_iter(page_address(erofs_window_page(
-						inode, pos >> PAGE_SHIFT)) +
+			uml_image_window_use(page, PFN_UP(offset_in_page(pos) +
+							  part));
+			copied = copy_to_iter(page_address(page) +
 					      offset_in_page(pos), part, to);
 		} else {
 			struct folio *folio = read_mapping_folio(

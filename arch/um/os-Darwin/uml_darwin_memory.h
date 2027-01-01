@@ -90,6 +90,11 @@ int darwin_uml_physmem_release(unsigned long long offset,
 int darwin_uml_physmem_commit(unsigned long long offset,
 			      unsigned long long length);
 
+/* The guest uses this part of a file it has mapped over guest RAM itself
+ * (the system disk), which the host sees no read of. */
+void darwin_uml_image_used(int fd, unsigned long long offset,
+			   unsigned long long length);
+
 #ifdef __cplusplus
 }
 #endif
