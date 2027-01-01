@@ -54,6 +54,7 @@
  */
 
 #include <linux/dcache.h>
+#include <linux/fadvise.h>
 #include <linux/falloc.h>
 #include <linux/fs.h>
 #include <linux/fileattr.h>
@@ -80,6 +81,7 @@
 #include <darwin_files.h>
 #include <irq_kern.h>
 #include <os.h>
+#include "darwin_fs_window.h"
 
 #define DARWINFS_MAGIC 0x64617277 /* "darw" */
 /* No handler serves system.darwinfs.*, and listxattr leaves it out. */
@@ -172,6 +174,8 @@ struct darwinfs_inode {
 	unsigned int names;
 	/* The write() under way (darwinfs_write_iter()), under i_rwsem. */
 	struct darwinfs_write *write;
+	/* The host's pages of the file in use (darwin_fs_window.c). */
+	struct darwinfs_window_file window;
 	/* DARWINFS_FILEATTR once read, under i_lock. */
 	bool fileattr_known;
 	u32 fileattr_flags;
@@ -235,6 +239,11 @@ static struct darwinfs_inode *DARWINFS_I(struct inode *inode)
 static struct darwinfs_mount *DARWINFS_M(struct super_block *sb)
 {
 	return sb->s_fs_info;
+}
+
+struct darwinfs_window_file *darwinfs_window_of(struct inode *inode)
+{
+	return &DARWINFS_I(inode)->window;
 }
 
 /* Host calls.  The task sleeps while a host worker makes each. */
@@ -1527,7 +1536,11 @@ static int darwinfs_open(struct inode *inode, struct file *file)
 
 	if (!DARWINFS_M(inode->i_sb)->coherent || !S_ISREG(inode->i_mode)) {
 		handle = darwinfs_handle(inode, dentry);
-		return handle < 0 ? handle : 0;
+		if (handle < 0)
+			return handle;
+		if (file->f_mode & FMODE_WRITE)
+			darwinfs_window_stop(inode);
+		return 0;
 	}
 	if (handle >= 0 && d_unhashed(dentry)) {
 		darwinfs_refresh_file(inode, handle);
@@ -1567,7 +1580,12 @@ static ssize_t darwinfs_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	int error = darwinfs_revalidate_file(iocb->ki_filp,
 					     iocb->ki_flags & IOCB_NOWAIT);
 
-	return error ? error : generic_file_read_iter(iocb, to);
+	if (error)
+		return error;
+	if (darwinfs_window_started(file_inode(iocb->ki_filp)) &&
+	    !(iocb->ki_flags & IOCB_DIRECT))
+		return darwinfs_window_read_iter(iocb, to);
+	return generic_file_read_iter(iocb, to);
 }
 
 static ssize_t darwinfs_splice_read(struct file *in, loff_t *position,
@@ -1575,13 +1593,38 @@ static ssize_t darwinfs_splice_read(struct file *in, loff_t *position,
 				    unsigned int flags)
 {
 	darwinfs_revalidate_file(in, false);
+	if (darwinfs_window_started(file_inode(in)))
+		return copy_splice_read(in, position, pipe, length, flags);
 	return filemap_splice_read(in, position, pipe, length, flags);
+}
+
+/* What is used in place is read ahead into the host's memory alone. */
+static int darwinfs_fadvise(struct file *file, loff_t offset, loff_t length,
+			    int advice)
+{
+	if (advice == POSIX_FADV_WILLNEED && offset >= 0 && length >= 0 &&
+	    darwinfs_window_started(file_inode(file))) {
+		darwinfs_window_read_ahead(file_inode(file), offset, length);
+		return 0;
+	}
+	return generic_fadvise(file, offset, length, advice);
 }
 
 static int darwinfs_mmap_prepare(struct vm_area_desc *desc)
 {
+	struct inode *inode = file_inode(desc->file);
+	int handle = READ_ONCE(DARWINFS_I(inode)->file);
+	int error;
+
 	darwinfs_revalidate_file(desc->file, false);
-	return generic_file_mmap_prepare(desc);
+	error = generic_file_mmap_prepare(desc);
+	if (error || handle < 0 || DARWINFS_M(inode->i_sb)->coherent ||
+	    !S_ISREG(inode->i_mode) ||
+	    ((desc->vm_flags & VM_SHARED) && (desc->vm_flags & VM_MAYWRITE)))
+		return error;
+	if (darwinfs_window_start(inode, handle))
+		desc->vm_ops = &darwinfs_window_vm_ops;
+	return 0;
 }
 
 /* A seek from the end, or to data or a hole, needs the host's size. */
@@ -1654,6 +1697,7 @@ static const struct file_operations darwinfs_file_fops = {
 	.flush = darwinfs_flush,
 	.fsync = darwinfs_fsync,
 	.fallocate = darwinfs_fallocate,
+	.fadvise = darwinfs_fadvise,
 };
 
 /* Directories */
@@ -2261,6 +2305,8 @@ static int darwinfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
 		change.mtime_sec = attr->ia_mtime.tv_sec;
 		change.mtime_nsec = attr->ia_mtime.tv_nsec;
 	}
+	if (valid & ATTR_SIZE)
+		darwinfs_window_stop(inode);
 	darwinfs_change_begin(inode);
 	if (valid & ATTR_SIZE) {
 		if (handle >= 0) {
@@ -2879,6 +2925,7 @@ static struct inode *darwinfs_alloc_inode(struct super_block *sb)
 	info->checked_at = jiffies;
 	info->names = 0;
 	info->write = NULL;
+	darwinfs_window_init_file(&info->window);
 	info->fileattr_known = false;
 	info->label_held = false;
 	info->label = NULL;
@@ -2894,6 +2941,7 @@ static void darwinfs_free_inode(struct inode *inode)
 static void darwinfs_evict_inode(struct inode *inode)
 {
 	truncate_inode_pages_final(&inode->i_data);
+	darwinfs_window_evict(inode);
 	clear_inode(inode);
 	if (DARWINFS_I(inode)->file >= 0) {
 		host_close(DARWINFS_I(inode)->file);

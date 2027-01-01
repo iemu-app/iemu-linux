@@ -116,6 +116,9 @@ struct darwin_uml_hfs_dirent {
 #define DARWIN_UML_HFS_ALLOCATE_KEEP_SIZE 0x1u
 #define DARWIN_UML_HFS_ALLOCATE_PUNCH_HOLE 0x2u
 
+/* darwin_uml_hfs_map flags. */
+#define DARWIN_UML_HFS_MAP_KEEP 0x1u
+
 /* One event darwin_uml_hfs_events packs: this header, then path_length bytes
  * of the changed path beneath the mount's share, with no terminator, padded
  * to 8 bytes. `length` is the whole record's. The path is in the mount's own
@@ -171,6 +174,23 @@ int darwin_uml_hfs_truncate(int file, uint64_t size);
 int darwin_uml_hfs_sync(int file);
 int darwin_uml_hfs_allocate(int file, unsigned int mode, uint64_t offset,
 			    uint64_t length);
+/* Puts the file's pages from `offset` in guest RAM at `address`, in place of
+ * what is there, shared and read-only; what lies past the file's end in its last
+ * page reads as zeros. With DARWIN_UML_HFS_MAP_KEEP they become a copy, at no
+ * moment different from the file as it is now, which nothing done to the file
+ * afterwards changes. A negative `file` leaves the range without access. Address,
+ * length and offset are whole host pages. */
+int darwin_uml_hfs_map(int file, void *address, unsigned long length,
+		       uint64_t offset, unsigned int flags);
+/* Whether the host has the file's `length` bytes from `offset` in memory, which
+ * are mapped at `address`: 1, or 0 when to touch them would wait for the disk.
+ * Does not wait itself. */
+int darwin_uml_hfs_resident(int file, const void *address, unsigned long length,
+			    uint64_t offset);
+/* Reads the bytes into the host's memory alone and returns how many there are. */
+long darwin_uml_hfs_load(int file, unsigned long length, uint64_t offset);
+/* Asks the host to begin reading them, and does not wait until it has. */
+int darwin_uml_hfs_advise(int file, unsigned long length, uint64_t offset);
 /* The attributes of the file a handle has open, wherever it now is. */
 int darwin_uml_hfs_fgetattr(int file,
 			    struct darwin_uml_hfs_attributes *attributes);

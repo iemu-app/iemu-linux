@@ -500,8 +500,9 @@ long os_host_file_call_run(struct os_host_call *call);
  * directories: struct os_darwinfs_call's run is os_darwinfs_call_run()
  * (os-Darwin/darwinfs.c), which makes one darwin_uml_hfs_* call, for READ
  * and WRITE one per buffer of a vector, and for LOOKUP a GETATTR and then,
- * for a file that is there and a buffer, a GETXATTR of `other`.  Results are
- * the bridge's: a count or a negated Linux errno.
+ * for a file that is there and a buffer, a GETXATTR of `other`.  LOAD reads
+ * `length` bytes from `offset` into the host's own memory and no further, and
+ * ADVISE only has it begin to.  Results are the bridge's: a count or a negated Linux errno.
  */
 enum os_darwinfs_op {
 	OS_DARWINFS_MOUNT,
@@ -527,6 +528,8 @@ enum os_darwinfs_op {
 	OS_DARWINFS_LISTXATTR,
 	OS_DARWINFS_REMOVEXATTR,
 	OS_DARWINFS_FGETATTR,
+	OS_DARWINFS_LOAD,
+	OS_DARWINFS_ADVISE,
 };
 struct os_darwinfs_call {
 	struct os_host_call call;
@@ -557,6 +560,12 @@ struct os_darwinfs_call {
 	long error;
 };
 long os_darwinfs_call_run(struct os_host_call *call);
+/* A file's pages in guest RAM, which its caller reserved (a negative file ends
+ * that), and whether the host has them in memory.  Neither waits for a disk. */
+int os_darwinfs_map(int file, void *address, unsigned long length,
+		    unsigned long long offset, int keep);
+int os_darwinfs_resident(int file, const void *address, unsigned long length,
+			 unsigned long long offset);
 
 /* smp.c */
 #if IS_ENABLED(CONFIG_SMP)

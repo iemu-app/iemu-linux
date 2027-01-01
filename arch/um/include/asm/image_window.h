@@ -2,10 +2,12 @@
 #ifndef __UM_IMAGE_WINDOW_H
 #define __UM_IMAGE_WINDOW_H
 
+#include <linux/mm_types.h>
 #include <linux/types.h>
 
 struct block_device;
 struct page;
+struct vm_fault;
 
 /*
  * The pages that are @bdev's bytes, from its first on, and how many there are;
@@ -24,6 +26,20 @@ bool uml_image_window_has(unsigned long pfn);
  * ahead at the next start what this one used, and sees no read of these pages.
  */
 void uml_image_window_use(struct page *page, unsigned long pages);
+
+/*
+ * Maps the pages from @page on at a file's pages @start to @end, which lie in
+ * one page table, wherever nothing is mapped yet: for a vm_operations_struct's
+ * map_pages, under rcu_read_lock().
+ */
+vm_fault_t uml_window_map_pages(struct vm_fault *vmf, struct page *page,
+				pgoff_t start, pgoff_t end);
+
+/*
+ * The addresses of files_window=: reserved pages without anything behind them,
+ * in which a file system shows files of the host.
+ */
+struct page *uml_files_window(unsigned long *pages);
 
 /* Where a page of image_window= lies on the disk. */
 u64 uml_image_window_position(struct page *page);

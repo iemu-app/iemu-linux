@@ -78,6 +78,7 @@ struct darwin_uml_hfs_dirent {
 #define DARWIN_UML_HFS_XATTR_REPLACE 0x2u
 #define DARWIN_UML_HFS_ALLOCATE_KEEP_SIZE 0x1u
 #define DARWIN_UML_HFS_ALLOCATE_PUNCH_HOLE 0x2u
+#define DARWIN_UML_HFS_MAP_KEEP 0x1u
 #define DARWIN_UML_HFS_EVENT_ALL 0x1u
 
 struct darwin_uml_hfs_event {

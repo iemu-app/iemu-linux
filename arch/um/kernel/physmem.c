@@ -308,6 +308,10 @@ void map_memory(unsigned long virt, unsigned long phys, unsigned long len,
  * unpacked_window=<size>,<folder> does the same with <folder>/data, where the
  * host keeps what guests before this one decompressed of that disk's files, in
  * pieces that <folder>/index lists.
+ *
+ * files_window=<size> sets only the addresses aside.  darwinfs shows files of
+ * the host's folders there, each while the guest uses it
+ * (drivers/darwin_fs_window.c).
  */
 struct uml_window {
 	const char *file;
@@ -325,6 +329,7 @@ struct uml_window {
 
 static struct uml_window image_window = { .fd = -1 };
 static struct uml_window unpacked_window = { .fd = -1 };
+static struct uml_window files_window = { .fd = -1 };
 static struct uml_window *const uml_windows[] = {
 	&image_window, &unpacked_window,
 };
@@ -377,10 +382,22 @@ __uml_setup("unpacked_window=", uml_unpacked_window_setup,
 "    disk in <folder> into <size> bytes more, and give it what is missing.\n\n"
 );
 
+static int __init uml_files_window_setup(char *line, int *add)
+{
+	*add = 0;
+	return uml_window_setup(&files_window, line);
+}
+
+__uml_setup("files_window=", uml_files_window_setup,
+"files_window=<size>\n"
+"    Set <size> bytes of addresses behind the memory of mem= aside, in which\n"
+"    darwinfs shows files of the host that the guest only reads.\n\n"
+);
+
 /* How much of physmem_size is windows and not RAM. */
 unsigned long uml_image_window_room(void)
 {
-	return image_window.room + unpacked_window.room;
+	return image_window.room + unpacked_window.room + files_window.room;
 }
 
 static void __init uml_window_map(struct uml_window *window,
@@ -422,7 +439,10 @@ static void __init uml_image_window_map(unsigned long start, unsigned long len)
 	unsigned long phys = len - uml_image_window_room();
 
 	uml_window_map(&image_window, start, phys);
-	uml_window_map(&unpacked_window, start, phys + image_window.room);
+	phys += image_window.room;
+	uml_window_map(&unpacked_window, start, phys);
+	phys += unpacked_window.room;
+	uml_window_map(&files_window, start, phys);
 }
 
 /* The windows are none of the RAM the host commits. */
@@ -430,11 +450,10 @@ static void __init uml_image_window_forget(unsigned long *uncommitted,
 					   unsigned long chunks,
 					   unsigned int chunk_shift)
 {
-	unsigned long first = (image_window.room ? image_window.phys :
-			       unpacked_window.phys) >> chunk_shift;
+	unsigned long room = uml_image_window_room() >> chunk_shift;
 
-	if (uml_image_window_room() && first < chunks)
-		bitmap_clear(uncommitted, first, chunks - first);
+	if (room && room < chunks)
+		bitmap_clear(uncommitted, chunks - room, room);
 }
 
 static unsigned long uml_window_chunks(const struct uml_window *window)
@@ -599,6 +618,12 @@ bool uml_image_window_has(unsigned long pfn)
 	return uml_window_of(pfn) != NULL;
 }
 
+struct page *uml_files_window(unsigned long *pages)
+{
+	*pages = files_window.room >> PAGE_SHIFT;
+	return *pages ? pfn_to_page(PHYS_PFN(files_window.phys)) : NULL;
+}
+
 u64 uml_image_window_position(struct page *page)
 {
 	return (u64)(page_to_pfn(page) - PHYS_PFN(image_window.phys))
@@ -652,6 +677,12 @@ struct page *uml_image_window(struct block_device *bdev, unsigned long *pages)
 bool uml_image_window_has(unsigned long pfn)
 {
 	return false;
+}
+
+struct page *uml_files_window(unsigned long *pages)
+{
+	*pages = 0;
+	return NULL;
 }
 
 void uml_image_window_use(struct page *page, unsigned long pages)

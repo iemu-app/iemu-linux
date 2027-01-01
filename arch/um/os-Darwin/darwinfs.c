@@ -134,6 +134,25 @@ long os_darwinfs_call_run(struct os_host_call *host_call)
 						  call->other);
 	case OS_DARWINFS_FGETATTR:
 		return darwin_uml_hfs_fgetattr(call->handle, call->record);
+	case OS_DARWINFS_LOAD:
+		return darwin_uml_hfs_load(call->handle, call->length,
+					   call->offset);
+	case OS_DARWINFS_ADVISE:
+		return darwin_uml_hfs_advise(call->handle, call->length,
+					     call->offset);
 	}
 	return -EINVAL;
+}
+
+int os_darwinfs_map(int file, void *address, unsigned long length,
+		    unsigned long long offset, int keep)
+{
+	return darwin_uml_hfs_map(file, address, length, offset,
+				  keep ? DARWIN_UML_HFS_MAP_KEEP : 0);
+}
+
+int os_darwinfs_resident(int file, const void *address, unsigned long length,
+			 unsigned long long offset)
+{
+	return darwin_uml_hfs_resident(file, address, length, offset);
 }
